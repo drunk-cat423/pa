@@ -11,6 +11,7 @@ import { MemoryError } from '../memory-types.js';
 import { TaskDeliveryStore } from './delivery-store.js';
 import { TaskDeliveryWorker, type ChannelDeliveryPart } from './delivery.js';
 import { createTaskExecutionHost, TASK_TEXT_CAPABILITY, TASK_TEXT_RESULT_FORMAT, type TaskTextGenerator } from './execution-host.js';
+import { inImmediateTransaction } from './schema.js';
 import { TaskCoordinatorError, TaskCoordinatorStore, type TaskReceipt } from './store.js';
 
 type Binding = HarnessPolicy['ownerBindings'][number];
@@ -39,15 +40,6 @@ const usage = [
   '/task 重领 <任务号> <版本>',
   '/task 历史 [旧任务号]',
 ].join('\n');
-
-function formatReceipt(receipt: TaskReceipt): string {
-  return '任务 ' + receipt.taskId + '（第 ' + receipt.revision + ' 版）';
-}
-
-function requiredId(value: unknown): string {
-  if (typeof value !== 'string' || !taskIdPattern.test(value)) throw new MemoryError('请填写完整的任务号。');
-  return value.toLowerCase();
-}
 
 function requiredVersion(value: unknown): number {
   const revision = typeof value === 'string' && /^[1-9]\d*$/.test(value) ? Number(value) : value;
@@ -104,6 +96,7 @@ export class QQTaskRouter {
   private sending: Promise<boolean> | undefined;
   private closed = false;
   private failed = false;
+  private numbersAvailable = false;
   private executionFaults = 0;
 
   constructor(
@@ -138,6 +131,8 @@ export class QQTaskRouter {
       if (!this.configured) {
         this.store = new TaskCoordinatorStore(this.databasePath, { readOnly: true });
         this.deliveryStore = new TaskDeliveryStore(this.databasePath, { readOnly: true });
+        this.evidence = new DatabaseSync(this.databasePath, { readOnly: true });
+        this.numbersAvailable = !!this.evidence.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qq_task_numbers'").get();
         return;
       }
       mkdirSync(this.config.dataDir, { recursive: true });
@@ -160,6 +155,20 @@ export class QQTaskRouter {
         sendPart: (part, signal) => this.sendPart(part, signal),
       });
       this.evidence.exec('CREATE TABLE IF NOT EXISTS qq_task_sources (source_key TEXT PRIMARY KEY, owner TEXT NOT NULL, recorded_at INTEGER NOT NULL) STRICT;');
+      const db = this.evidence;
+      inImmediateTransaction(db, () => {
+        if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='qq_task_numbers'").get()) {
+          db.exec(`CREATE TABLE qq_task_numbers (
+              number INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL UNIQUE REFERENCES tasks(task_id)
+            ) STRICT;
+            INSERT INTO qq_task_numbers(task_id) SELECT t.task_id FROM tasks t JOIN qq_task_sources s
+              ON t.origin_source_key=s.source_key AND t.owner=s.owner ORDER BY t.created_at,t.rowid;
+            CREATE TRIGGER qq_number_new_task AFTER INSERT ON tasks
+              WHEN EXISTS (SELECT 1 FROM qq_task_sources WHERE source_key=NEW.origin_source_key AND owner=NEW.owner)
+              BEGIN INSERT INTO qq_task_numbers(task_id) VALUES(NEW.task_id); END;`);
+        }
+      });
+      this.numbersAvailable = true;
       this.timer = setInterval(() => this.tick(), 100);
       this.timer.unref();
     } catch (error) {
@@ -231,6 +240,27 @@ export class QQTaskRouter {
     return { key, deadlineAt: recordedAt + Math.max(600_000, this.config.timeoutMs) };
   }
 
+  private displayId(taskId: string): string {
+    if (!this.numbersAvailable) return taskId;
+    const row = this.evidence!.prepare('SELECT number FROM qq_task_numbers WHERE task_id=?').get(taskId);
+    return String(row?.number ?? taskId);
+  }
+
+  private formatReceipt(receipt: TaskReceipt): string {
+    return '任务 ' + this.displayId(receipt.taskId) + '（第 ' + receipt.revision + ' 版）';
+  }
+
+  private requiredId(value: unknown): string {
+    if (typeof value === 'string' && taskIdPattern.test(value)) return value.toLowerCase();
+    if (typeof value !== 'string' || !/^#?[1-9]\d{0,15}$/.test(value)) throw new MemoryError('请填写回执里的任务号，例如 1。');
+    const number = value.replace(/^#/, '');
+    const row = this.numbersAvailable && this.evidence!.prepare(
+      'SELECT n.task_id FROM qq_task_numbers n JOIN tasks t USING(task_id) WHERE n.number=? AND t.owner=?'
+    ).get(number, this.owner);
+    if (!row) throw new MemoryError('这条私聊下没有找到该任务。');
+    return String(row.task_id);
+  }
+
   private queue(sourceId: string, goal: string, delivery: 'text' | 'markdown'): string {
     const { key, deadlineAt } = this.source(sourceId);
     const formats = delivery === 'markdown' ? [TASK_TEXT_RESULT_FORMAT] : [];
@@ -238,7 +268,7 @@ export class QQTaskRouter {
       goal, capability: TASK_TEXT_CAPABILITY, materials: [], deadlineAt, budget: 1,
       outputFormats: formats, ...(formats.length ? { requiredArtifactFormats: formats } : {}),
     });
-    return '已接下后台' + formatReceipt(receipt) + '。完成后会发到这条私聊。用 /task 查询 ' + receipt.taskId + ' 可查进度。';
+    return '已接下后台' + this.formatReceipt(receipt) + '。完成后会发到这条私聊。用 /task 查询 ' + this.displayId(receipt.taskId) + ' 可查进度。';
   }
 
   private status(taskId: string, revision?: number): string {
@@ -250,7 +280,7 @@ export class QQTaskRouter {
     const report = deliveries.find(entry => entry.purpose === 'automatic');
     const files = result?.artifacts.map(item => item.reference + (item.available ? '' : '（暂不可领取）')).join('、');
     return [
-      formatReceipt(status) + ' · ' + label(status.conclusion?.status ?? status.phase),
+      this.formatReceipt(status) + ' · ' + label(status.conclusion?.status ?? status.phase),
       ...(!this.configured && status.phase !== 'closed' ? ['后台执行当前已暂停。'] : []),
       ...(status.cancelRequestedAt !== undefined && status.phase !== 'closed' ? ['已请求取消，等待确认。'] : []),
       ...(status.conclusion ? [[...safeText(status.conclusion.summary)].slice(0, 650).join('')] : []),
@@ -262,13 +292,13 @@ export class QQTaskRouter {
   private revise(sourceId: string, taskId: string, revision: number, goal: string): string {
     const { key, deadlineAt } = this.source(sourceId);
     const receipt = this.store!.revise(this.owner, key, taskId, revision, goal, { deadlineAt });
-    return '已接下' + formatReceipt(receipt) + '的续办。完成后会发到这条私聊。';
+    return '已接下' + this.formatReceipt(receipt) + '的续办。完成后会发到这条私聊。';
   }
 
   private reclaim(sourceId: string, taskId: string, revision: number): string {
     const { key } = this.source(sourceId);
     this.deliveryStore!.reclaim(this.owner, key, { taskId, revision });
-    return '已登记重领' + formatReceipt({ taskId, revision }) + '。会发送保存的结果。';
+    return '已登记重领' + this.formatReceipt({ taskId, revision }) + '。会发送保存的结果。';
   }
 
   private async sendPart(part: ChannelDeliveryPart, signal: AbortSignal) {
@@ -276,7 +306,8 @@ export class QQTaskRouter {
       || part.route.roomKey !== this.roomKey || part.route.recipientKey !== this.senderId) return { status: 'rejected' as const };
     const body = part.body;
     const text = body.kind === 'text'
-      ? safeText(body.text.replace(/^(任务 \S+（第 \d+ 版） · )([a-z_]+)(?=\n)/, (_, heading: string, status: string) => heading + label(status)))
+      ? safeText(part.partNumber !== 1 ? body.text : body.text.replace(/^任务 ([0-9a-f-]{36})(（第 \d+ 版） · )([a-z_]+)(?=\n)/,
+        (_, id: string, version: string, status: string) => '任务 ' + this.displayId(id) + version + label(status)))
       : '';
     if (body.kind === 'artifact' && (body.artifact.format !== TASK_TEXT_RESULT_FORMAT || body.artifact.byteCount > 1024 * 1024
       || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,170}\.md$/i.test(body.artifact.reference))) return { status: 'rejected' as const };
@@ -304,24 +335,24 @@ export class QQTaskRouter {
       }
       if (action === '查询') {
         if (goal) return usage;
-        return this.status(requiredId(id), version === undefined ? undefined : requiredVersion(version));
+        return this.status(this.requiredId(id), version === undefined ? undefined : requiredVersion(version));
       }
       if (!this.configured) return '后台任务当前只开放查询。用 /task 查询 查看任务，用 /task 历史 查看已配置的旧任务。';
       if (message.images?.length || message.imageSources?.length) return '目前的后台文字任务只处理文字要求，请把所需信息写在消息里。';
       switch (action) {
         case '新建':
         case '发起': return this.queue(sourceId, requiredGoal(args), 'markdown');
-        case '续办': return this.revise(sourceId, requiredId(id), requiredVersion(version), requiredGoal(goal));
+        case '续办': return this.revise(sourceId, this.requiredId(id), requiredVersion(version), requiredGoal(goal));
         case '取消': {
           if (goal) return usage;
           if (!this.store || this.failed) throw new MemoryError('后台任务服务暂不可用。');
-          const result = this.store.cancel(this.owner, requiredId(id), requiredVersion(version));
+          const result = this.store.cancel(this.owner, this.requiredId(id), requiredVersion(version));
           if (result.disposition === 'already_closed') return '这版任务已经结案。';
           return result.disposition === 'cancelled' ? '这版任务已取消。' : '已请求取消，执行方是否停止还在核对。';
         }
         case '重领':
           if (goal) return usage;
-          return this.reclaim(sourceId, requiredId(id), requiredVersion(version));
+          return this.reclaim(sourceId, this.requiredId(id), requiredVersion(version));
         default: return usage;
       }
     } catch (error) { return businessError(error).message; }
@@ -344,7 +375,7 @@ export class QQTaskRouter {
     const fields = { delegate_task: ['prompt', 'delivery'], continue_coding_task: ['id', 'revision', 'prompt'],
       coding_status: ['id', 'revision'], send_coding_result: ['id', 'revision'] }[name];
     if (!fields || Object.keys(input).some(key => !fields.includes(key))) throw new MemoryError('任务参数包含未允许字段。');
-    if (name === 'coding_status') return { status: this.status(requiredId(input.id),
+    if (name === 'coding_status') return { status: this.status(this.requiredId(input.id),
       input.revision === undefined ? undefined : requiredVersion(input.revision)) };
     if (hasImages) throw new MemoryError('后台文字任务只处理文字要求。');
     if (name === 'delegate_task') {
@@ -354,7 +385,7 @@ export class QQTaskRouter {
       }
       return { saved: true, confirmation: this.queue(sourceId, requiredGoal(input.prompt), input.delivery === 'text' ? 'text' : 'markdown') };
     }
-    const id = requiredId(input.id);
+    const id = this.requiredId(input.id);
     const version = requiredVersion(input.revision);
     if (name === 'continue_coding_task') {
       if (!/续办|继续|再做|再写|再改|修改/u.test(currentText)) throw new MemoryError('需由本人当前私聊明确续办。');

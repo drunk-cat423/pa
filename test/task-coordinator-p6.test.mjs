@@ -189,7 +189,7 @@ test('V11 QQ task entry preserves authorized versioned delivery across cutover a
   const userReply = id => sent.find(({ body }) => body.msg_id === id);
   const taskReceipt = id => {
     const reply = userReply(id);
-    const taskId = renderText(reply?.body).match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i)?.[0];
+    const taskId = renderText(reply?.body).match(/任务 (\d+)（第 1 版）/)?.[1];
     assert.ok(taskId, JSON.stringify(reply));
     return taskId;
   };
@@ -254,6 +254,7 @@ test('V11 QQ task entry preserves authorized versioned delivery across cutover a
   assert.equal(await receive('independent-status', '/task 查询 ' + independentId + ' 1'), 'sent');
   assert.match(renderText(userReply('independent-status')?.body), /已完成[\s\S]*已送达/);
 
+  assert.ok(sent.some(({body}) => !body.msg_id && renderText(body).includes('任务 1（第 1 版）')));
   const revise = '/task 续办 ' + taskId + ' 1 ' + revisedGoal;
   assert.equal(await receive('revise-2', revise), 'sent');
   const revisionStart = await observe(() => workerStarts.find(attempt => attempt.goal === revisedGoal), '第二版开始执行');
@@ -264,6 +265,10 @@ test('V11 QQ task entry preserves authorized versioned delivery across cutover a
   assert.deepEqual(await expectFileDelivery(3), Buffer.from(revisedFile));
   await stop();
 
+  // A pre-numbering QQ database has tasks and source bindings but no number table.
+  const existing = new DatabaseSync(tasksDb);
+  try { existing.exec('DROP TRIGGER qq_number_new_task; DROP TABLE qq_task_numbers'); }
+  finally { existing.close(); }
   await run(true);
   assert.equal(await receive('revise-2', revise), 'duplicate');
   assert.equal(await receive('cancel-closed', '/task 取消 ' + taskId + ' 2'), 'sent');
@@ -301,11 +306,16 @@ test('V11 QQ task entry preserves authorized versioned delivery across cutover a
   assert.deepEqual(readLegacy(), oldState);
   assert.equal(countTasks(), 2);
   assert.deepEqual(workerStarts, [{ goal: initialGoal }, { goal: independentGoal }, { goal: revisedGoal, priorResult: originalFile }]);
+  assert.equal(taskId, '1');
+  assert.equal(independentId, '2');
+  const fullId = number => readDb(tasksDb, db => db.prepare('SELECT task_id FROM qq_task_numbers WHERE number=?').get(number).task_id);
+  assert.equal(await receive('old-long-id', '/task 查询 ' + fullId(taskId)), 'sent');
+  assert.match(renderText(userReply('old-long-id')?.body), /任务 1（第 2 版）/);
   const attempts = readDb(tasksDb, db => db.prepare('SELECT task_id, revision FROM task_attempts ORDER BY rowid').all()
     .map(({ task_id, revision }) => [task_id, revision]));
-  assert.deepEqual(attempts, [[taskId, 1], [independentId, 1], [taskId, 2]]);
+  assert.deepEqual(attempts, [[fullId(taskId), 1], [fullId(independentId), 1], [fullId(taskId), 2]]);
   const delivery = readDelivery();
-  assert.deepEqual(delivery, [[taskId, 1, 'unknown'], [independentId, 1, 'sent'], [taskId, 2, 'sent'], [taskId, 1, 'sent']]);
+  assert.deepEqual(delivery, [[fullId(taskId), 1, 'unknown'], [fullId(independentId), 1, 'sent'], [fullId(taskId), 2, 'sent'], [fullId(taskId), 1, 'sent']]);
   t.diagnostic(JSON.stringify({ taskId, independentId, attempts,
     delivery, uploads: uploads.map(file => ({ name: file.name, size: file.bytes.length })),
     legacyWrites: legacyWrites.length, legacyUnknownPreserved: true }));
