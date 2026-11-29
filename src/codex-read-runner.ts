@@ -79,6 +79,7 @@ export function cliReadRunner(config: CodexBinary): CodexReadRunner {
         if (signal.aborted || !pid) { permit.end(); killGroup(); return; }
         try { recordGroup(pid); }
         catch { permit.end(); killGroup(); return; }
+        if (Date.now() >= deadline) { permit.end(); killGroup(); return; }
         permit.end('go\n');
         child.stdin!.end(prompt);
       });

@@ -17,26 +17,44 @@ function forkCount(): string | undefined {
   return /^processes (\d+)$/m.exec(readFileSync('/proc/stat','utf8'))?.[1];
 }
 
+function statFields(pid:string): string[] | undefined {
+  try {
+    const stat=readFileSync('/proc/'+pid+'/stat','utf8');
+    // comm may contain spaces and ')'; the remaining fields start with state (field 3).
+    const fields=stat.slice(stat.lastIndexOf(')')+2).split(' ');
+    if (fields.length < 18) throw new Error('Invalid process status.');
+    return fields;
+  } catch (error) {
+    const code=(error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ESRCH') return undefined;
+    throw error;
+  }
+}
+
+function dead(fields:string[]): boolean {
+  return (fields[0] === 'Z' || fields[0] === 'X') && fields[17] === '1';
+}
+
 // In a container whose init does not reap orphans, kill(0) can continue to
 // find a dead group. Prove there were no new children during enumeration.
 function onlyDeadMembers(group: number): boolean {
   try {
+    // A procfs mounted by a parent PID namespace reports multiple NSpid values.
+    const namespacePids = /^NSpid:[ \t]*(.+)$/m.exec(readFileSync('/proc/self/status','utf8'))?.[1]?.trim();
+    if (namespacePids !== String(process.pid)) return false;
+    const leader = statFields(String(group));
+    if (leader && Number(leader[2]) === group && !dead(leader)) return false;
     const before = forkCount();
     if (!before) return false;
+    let foundMember = false;
     for (const pid of readdirSync('/proc')) {
       if (!/^\d+$/.test(pid)) continue;
-      let stat:string;
-      try { stat=readFileSync('/proc/'+pid+'/stat','utf8'); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT' || (error as NodeJS.ErrnoException).code === 'ESRCH') continue;
-        return false;
-      }
-      // comm may contain spaces and ')'; fields below start at state (field 3).
-      const fields=stat.slice(stat.lastIndexOf(')')+2).split(' ');
-      if (fields.length < 18) return false;
-      if (Number(fields[2]) === group && (!(fields[0] === 'Z' || fields[0] === 'X') || fields[17] !== '1')) return false;
+      const fields=statFields(pid);
+      if (!fields || Number(fields[2]) !== group) continue;
+      if (!dead(fields)) return false;
+      foundMember = true;
     }
-    return before === forkCount();
+    return foundMember && before === forkCount();
   } catch { return false; }
 }
 

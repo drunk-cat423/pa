@@ -100,7 +100,7 @@ export async function startCodexReadService(config: CodexReadServiceConfig, inje
     return row;
   }
   function view(row:Stored) { return {state:row.state,...(row.text ? {text:row.text} : {}),...(row.state === 'unknown' && row.stopped ? {stopped:true} : {})}; }
-  async function execute(input:RequestData, project:CodexReadProject, signal:AbortSignal) {
+  async function execute(input:RequestData, project:CodexReadProject, signal:AbortSignal, deadline:number) {
     let stopped = false;
     let state:Stored['state'] = 'failed';
     let text: string | null = '未能读取登记版本的允许文件，未启动 Codex。';
@@ -112,7 +112,7 @@ export async function startCodexReadService(config: CodexReadServiceConfig, inje
         const change = db.prepare("UPDATE attempts SET process_group=? WHERE attempt_key=? AND state='running' AND process_group=0")
           .run(pid,input.attemptKey);
         if (change.changes !== 1) throw new Error('Lost launch ownership.');
-      },Math.min(Date.now()+300_000,input.deadlineAt));
+      },deadline);
       stopped = true;
       if (!signal.aborted) {
         const valid = typeof result === 'string' && !!result.trim() && !/[\0\p{Surrogate}]/u.test(result)
@@ -145,7 +145,9 @@ export async function startCodexReadService(config: CodexReadServiceConfig, inje
       }
       const project = projects.get(input.project);
       if (!project || project.commit !== input.commit) throw new Refusal(403,'unregistered_project_or_commit');
-      const remaining = Math.min(input.deadlineAt - Date.now(),300_000);
+      const now = Date.now();
+      const deadline = Math.min(input.deadlineAt, now+300_000);
+      const remaining = deadline-now;
       if (remaining <= 0) throw new Refusal(422,'expired');
       if (work) throw new Refusal(409,'worker_busy');
       for (const {attempt_key} of db.prepare("SELECT attempt_key FROM attempts WHERE state='unknown' AND stopped=0").all()) {
@@ -155,7 +157,7 @@ export async function startCodexReadService(config: CodexReadServiceConfig, inje
       db.prepare("INSERT INTO attempts(attempt_key,input_hash,state,boot_id,pid_namespace,process_group) VALUES(?,?,'running',?,?,?)")
         .run(input.attemptKey,hash,scope?.bootId ?? null,scope?.namespace ?? null,gated ? 0 : null);
       abort = new AbortController();
-      work = execute(input,project,AbortSignal.any([abort.signal,AbortSignal.timeout(remaining)]))
+      work = execute(input,project,AbortSignal.any([abort.signal,AbortSignal.timeout(remaining)]),deadline)
         .catch(() => { healthy = false; }).finally(() => { work=undefined; abort=undefined; });
       send(202,{state:'running'});
     } catch (error) {
