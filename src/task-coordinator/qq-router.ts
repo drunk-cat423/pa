@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { PaConfig } from '../config.js';
 import type { ChannelRoute, DeliveryResult, InboundMessage, OutboundMessage } from '../channel-types.js';
-import type { CodexToolContext, CodexToolName } from '../codex-tools.js';
+import type { TaskToolContext, TaskToolName } from '../codex-tools.js';
 import { codexOwnerKey } from '../codex-service.js';
 import type { HarnessPolicy } from '../harness-policy.js';
 import { MemoryError } from '../memory-types.js';
@@ -129,6 +129,7 @@ export class QQTaskRouter {
     if (this.store || this.closed || !this.available()) return;
     try {
       if (!this.configured) {
+        if (!hasQQCoordinatorCutover(this.config.dataDir)) return;
         this.store = new TaskCoordinatorStore(this.databasePath, { readOnly: true });
         this.deliveryStore = new TaskDeliveryStore(this.databasePath, { readOnly: true });
         this.evidence = new DatabaseSync(this.databasePath, { readOnly: true });
@@ -323,7 +324,10 @@ export class QQTaskRouter {
   }
 
   async command(message: InboundMessage, sourceId: string): Promise<string | undefined> {
-    const command = taskCommand.exec(message.text.trim());
+    const text = message.text.trim();
+    if (/^(?:可以[，,\s]*)?(?:把这版上线|把任务\s+[A-Za-z0-9_-]{1,100}\s*第\s*[1-9]\d{0,5}\s*版上线)[。！!]?$/u.test(text)
+        && this.canUse(message.route, message.senderId)) return '旧 Codex 任务的 QQ 发布入口已停用。';
+    const command = taskCommand.exec(text);
     if (!command) return undefined;
     if (!this.canUse(message.route, message.senderId)) return '此入口仅对已配置的本人 QQ 私聊开放。';
     const [, action = '', args = ''] = /^(\S+)(?:\s+([\s\S]*))?$/u.exec(command[1]?.trim() ?? '') ?? [];
@@ -359,7 +363,7 @@ export class QQTaskRouter {
   }
 
   context(route: ChannelRoute, senderId: string, sourceId: string, currentText: string,
-    hasImages: boolean): CodexToolContext | undefined {
+    hasImages: boolean): TaskToolContext | undefined {
     if (!this.configured || !this.canUse(route, senderId)) return undefined;
     return { execute: async (name, params) => {
       try {
@@ -369,7 +373,7 @@ export class QQTaskRouter {
     } };
   }
 
-  private execute(name: CodexToolName, params: unknown, sourceId: string, currentText: string, hasImages: boolean) {
+  private execute(name: TaskToolName, params: unknown, sourceId: string, currentText: string, hasImages: boolean) {
     if (!params || typeof params !== 'object' || Array.isArray(params)) throw new MemoryError('任务参数无效。');
     const input = params as Record<string, unknown>;
     const fields = { delegate_task: ['prompt', 'delivery'], continue_coding_task: ['id', 'revision', 'prompt'],

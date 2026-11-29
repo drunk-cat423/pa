@@ -16,7 +16,7 @@ import { ImageAssets, ImageAssetError } from './image-assets.js';
 import { ResearchService } from './research-service.js';
 import {ReminderService} from './reminder-service.js';
 import {TrendingService} from './trending-service.js';
-import { CodexService, codexPrivateOwner, findTaskPrivateOwner } from './codex-service.js';
+import { codexOwnerKey, codexPrivateOwner, findTaskPrivateOwner, readLegacyCodexHistory } from './codex-service.js';
 import { hasQQCoordinatorCutover, QQTaskRouter } from './task-coordinator/qq-router.js';
 import type { TaskTextGenerator } from './task-coordinator/execution-host.js';
 
@@ -61,7 +61,6 @@ export class ChannelHarness {
   private readonly research?: ResearchService;
   private readonly reminders: ReminderService;
   private readonly trending?: TrendingService;
-  private readonly codex?: CodexService;
   private readonly coordinator?: QQTaskRouter;
 
   constructor(private readonly config: PaConfig, private readonly routes: ChannelRoute[],
@@ -79,21 +78,18 @@ export class ChannelHarness {
     this.policy = validateHarnessPolicy(policy);
     this.imageAssets = new ImageAssets(config);
     const coordinatorEnabled = config.taskCoordinator?.enabled === true;
-    const coordinatorMode = coordinatorEnabled || hasQQCoordinatorCutover(config.dataDir);
-    const owner = coordinatorEnabled || (config.codex && !coordinatorMode)
-      ? codexPrivateOwner(this.policy, routes) : coordinatorMode ? findTaskPrivateOwner(this.policy, routes) : undefined;
+    const owner = coordinatorEnabled ? codexPrivateOwner(this.policy, routes)
+      : config.codex || hasQQCoordinatorCutover(config.dataDir) ? findTaskPrivateOwner(this.policy, routes) : undefined;
     if (owner) {
       const key = channelConversationKey(owner.route);
       const available = () => {
         return this.started && this.runAllowed() && !this.closed && !this.fatal
           && this.conversations.get(key)?.persistenceStatus().status === 'ready';
       };
-      if (config.codex) this.codex = new CodexService(config, owner, available,
-        message => this.output(message.route, () => this.closed ? Promise.resolve({ status: 'rejected' as const }) : this.transport.send(message)),
-        coordinatorMode);
-      if (coordinatorMode) this.coordinator = new QQTaskRouter(config, owner, available, (message, signal) => this.transport.send(message, signal),
+      const socket = config.codex?.socketPath;
+      this.coordinator = new QQTaskRouter(config, owner, available, (message, signal) => this.transport.send(message, signal),
         operation => this.output(owner.route, operation), startup.taskDeliveryAvailable ?? (() => true), startup.taskGenerator,
-        this.codex ? id => this.codex!.legacyStatus(owner.route, owner.senderId, id) : undefined, startup.onCoordinatorFailure);
+        socket ? id => readLegacyCodexHistory(socket, codexOwnerKey(owner), id) : undefined, startup.onCoordinatorFailure);
     }
     this.reminders=new ReminderService(config,
       ()=>this.routes.filter(route=>{
@@ -120,7 +116,6 @@ export class ChannelHarness {
     ...(this.research ? { research: this.research.info() } : {}),
     reminders:this.reminders.info(),
     ...(this.trending?{trending:this.trending.info()}:{}),
-    ...(this.codex ? { codex: this.codex.info() } : {}),
     ...(this.coordinator ? { taskCoordinator: this.coordinator.info() } : {}),
     memory: [...this.conversations].map(([key, conversation]) => ({ conversation: key, ...conversation.memoryStatus() })) }; }
 
@@ -145,7 +140,6 @@ export class ChannelHarness {
       this.research?.prepare();
       this.reminders.prepare();
       this.trending?.prepare();
-      this.codex?.prepare();
     }
   }
 
@@ -159,7 +153,6 @@ export class ChannelHarness {
       if (!this.closed) this.research?.start();
       if (!this.closed) this.reminders.start();
       if (!this.closed) this.trending?.start();
-      if (!this.closed) this.codex?.start();
     }
   }
 
@@ -172,10 +165,8 @@ export class ChannelHarness {
           ...(this.memoryProvider ? { memoryProvider: this.memoryProvider } : {}),
           reminderContext:(conversationId,sourceId)=>this.reminders.context(conversationId,sourceId),
           ...(this.coordinator?.enabled && this.coordinator.matches(route) ? {
-            codexContext: (sourceId: string, senderId: string, text: string, hasImages: boolean) =>
+            taskToolContext: (sourceId: string, senderId: string, text: string, hasImages: boolean) =>
               this.coordinator!.context(route, senderId, sourceId, text, hasImages),
-          } : !this.coordinator && this.codex?.matches(route) ? {
-            codexContext: (sourceId: string, senderId: string) => this.codex!.context(route, senderId, sourceId),
           } : {}),
           ...(this.research ? { researchContext: (conversationId, sourceId, send) => this.research!.context(conversationId, sourceId, send) } : {}) });
       this.opening.set(key, pending);
@@ -323,15 +314,6 @@ export class ChannelHarness {
       release();
       return this.deliver(conversation, message, control, 0, taskId);
     }
-    const publication = await this.codex?.confirmPublication(message);
-    if (publication) {
-      const control = conversation.control(message.text, { ...sender, modelInputText: message.text }, () => publication.text);
-      conversation.finishTask(taskId, 'completed', control.deliveryId);
-      release();
-      const outcome = await this.deliver(conversation, message, control, 0, taskId);
-      await publication.acknowledge(outcome === 'sent');
-      return outcome;
-    }
     if (resultRequest) {
       const result = conversation.taskResult(message.senderId, resultRequest[1]);
       const control = conversation.control(message.text, { ...sender, modelInputText: message.text }, () => result?.text ?? '没有找到你在本会话中已完成的结果。');
@@ -462,7 +444,6 @@ export class ChannelHarness {
     const researchClosing = this.research?.abort();
     const reminderClosing=this.reminders.close();
     const trendingClosing=this.trending?.close();
-    const codexClosing=this.codex?.close();
     for (const [id,waiting] of this.waiters) if(this.busyRooms.get(waiting.key)!==id) {
       waiting.resolve('ignored'); this.waiters.delete(id);
     }
@@ -477,7 +458,6 @@ export class ChannelHarness {
     await this.research?.close();
     await reminderClosing;
     await trendingClosing;
-    await codexClosing;
     await Promise.allSettled(this.outputs.values());
     // An open operation already in progress may have completed after the first close pass.
     await Promise.all([...this.conversations.values()].map(conversation => conversation.close()));

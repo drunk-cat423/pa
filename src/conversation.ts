@@ -17,7 +17,7 @@ import { ImageAssets, ImageAssetError } from './image-assets.js';
 import { DiagnosticLog } from './diagnostics.js';
 import type { ResearchToolContext } from './research-tools.js';
 import type {ReminderToolContext} from './reminder-tools.js';
-import type { CodexToolContext } from './codex-tools.js';
+import type { TaskToolContext } from './codex-tools.js';
 import type { ResearchSender } from './research-service.js';
 import { researchUrls } from './research-target.js';
 import type { AnswerGroundingContext, GroundingSource } from './answer-grounding.js';
@@ -115,10 +115,10 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
   options: { persons?: readonly PrimaryPerson[]; memoryProvider?: MemoryProvider; policy?: HarnessPolicy; backgroundAllowed?: () => boolean;
     storeInitialization?:StoreInitializationScope;
     reminderContext?: (conversationId:string,sourceMessageId:string)=>ReminderToolContext;
-    codexContext?: (sourceMessageId: string, senderId: string, text: string, hasImages: boolean) => CodexToolContext | undefined;
+    taskToolContext?: (sourceMessageId: string, senderId: string, text: string, hasImages: boolean) => TaskToolContext | undefined;
     researchContext?: (conversationId: string, sourceMessageId: string, send?: ResearchSender) => ResearchToolContext } = {}): Promise<RecordedConversation> {
   // The lock serializes this conversation; Pi itself is an ephemeral executor.
-  const runtime = await openConversation(config, conversationKey, { enableSearch: Boolean(route), enableCodex: Boolean(options.codexContext), contextCalibrationScope: conversationKey });
+  const runtime = await openConversation(config, conversationKey, { enableSearch: Boolean(route), enableTaskCoordinator: Boolean(options.taskToolContext), contextCalibrationScope: conversationKey });
   let store: ConversationStore | undefined;
   let broken = false;
   function persist<T>(operation: () => T, input = ''): T {
@@ -297,7 +297,7 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
           persist(() => openedStore.refreshExpiredContext(conversation.id));
           applyContextReset();
           if (external) {
-            isolated = await openConversation(config, `${conversationKey}:task:${external.existingMessageId}`, { enableSearch: true, enableCodex: Boolean(options.codexContext), contextCalibrationScope: conversationKey });
+            isolated = await openConversation(config, `${conversationKey}:task:${external.existingMessageId}`, { enableSearch: true, enableTaskCoordinator: Boolean(options.taskToolContext), contextCalibrationScope: conversationKey });
             taskRuntimes.add(isolated);
           }
           const runtime = isolated ?? baseRuntime;
@@ -544,7 +544,7 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
                   && researchUrls(text).length === 1 ? { verifyLink: researchUrls(text)[0] } : {}),
                 ...(options.researchContext ? { research: options.researchContext(conversation.id, run.inputMessageId, sendResearch) } : {}),
                 ...(options.reminderContext ? {reminders:options.reminderContext(conversation.id,run.inputMessageId)} : {}),
-                ...(options.codexContext ? { codex: options.codexContext(run.inputMessageId, inputExternal.senderId, text, Boolean(imageProjections.length)) } : {}),
+                ...(options.taskToolContext ? { tasks: options.taskToolContext(run.inputMessageId, inputExternal.senderId, text, Boolean(imageProjections.length)) } : {}),
                 prepareTurn: (plan: import('./turn-plan.js').TurnPlan) => persist(()=>openedStore.prepareTurn(
                   conversation.id,run.inputMessageId,plan,policy,inputExternal.mentionedSenderIds,
                   selfProfileBudget(runtime.estimate('').contextWindow)),text),

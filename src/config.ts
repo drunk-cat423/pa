@@ -20,7 +20,7 @@ export interface PaConfig {
   fetch?: WebFetchConfig;
   research?: { enabled: boolean; maxModelCalls: number; maxToolCalls: number; maxSearchCalls: number };
   trending?: { enabled: boolean; groupIds: string[] };
-  codex?: { socketPath: string; publishSocketPath?: string };
+  codex?: { socketPath: string };
   taskCoordinator?: { enabled: boolean };
 }
 
@@ -94,12 +94,8 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
   const codexSocket = env.PA_CODEX_SOCKET?.trim();
   const taskCoordinatorFlag = env.PA_TASK_COORDINATOR_ENABLED?.trim() || 'false';
   if (!['true', 'false'].includes(taskCoordinatorFlag)) throw new Error('PA_TASK_COORDINATOR_ENABLED 必须为 true 或 false。');
-  const publishSocket = env.PA_PUBLISH_SOCKET?.trim();
   if (codexSocket && (!codexSocket.startsWith('/') || codexSocket.length > 100 || codexSocket.includes('\0'))) {
     throw new Error('PA_CODEX_SOCKET 必须是长度不超过100的本机绝对Unix socket路径。');
-  }
-  if (publishSocket && (!codexSocket || !publishSocket.startsWith('/') || publishSocket.length > 100 || publishSocket.includes('\0'))) {
-    throw new Error('PA_PUBLISH_SOCKET 需要已启用的 Codex 和本机绝对 Unix socket 路径。');
   }
   // Pi treats these Vertex values as ADC selectors, rather than explicit API keys.
   if (!baseUrl && provider === 'google-vertex'
@@ -127,7 +123,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
     loop,
     research,
     trending: readTrendingConfig(env),
-    ...(codexSocket ? { codex: { socketPath: codexSocket, ...(publishSocket ? { publishSocketPath: publishSocket } : {}) } } : {}),
+    ...(codexSocket ? { codex: { socketPath: codexSocket } } : {}),
     ...(taskCoordinatorFlag === 'true' ? { taskCoordinator: { enabled: true } } : {}),
     memory: readAutoMemoryConfig(env),
     search: readWebSearchConfig(env, provider!, baseUrl),
