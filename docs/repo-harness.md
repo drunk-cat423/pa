@@ -26,6 +26,7 @@
 | 研究清单、材料、报告和清理 | `research-*.ts`、`scripts/deployment/research-retention.mjs` | [研究](research.md)、[正文保留](research-retention.md) | `research` |
 | QQ 私聊派单、切换和只读运维 | `src/task-coordinator/`、`src/channel-harness.ts` | [本人 QQ 操作](../README.md#本人-qq-私聊的后台文字任务) | `node scripts/verify-pa-tasks.mjs run P6` |
 | 任务协调器 P1 接单、修订与结案 | `src/task-coordinator/` | [协调器设计](design/task-coordinator-plan.md) | `node scripts/verify-pa-tasks.mjs run P1` |
+| 登记项目的 Codex 只读分析 | `codex-read-service.ts`、`task-coordinator/` | [配置与限制](codex-project-read.md) | `node scripts/verify-pa-tasks.mjs run CODEX-READ` |
 | 旧 Codex 任务和发布历史查询 | `codex-service.ts`、`codex-worker.ts`、`pa-publisher.mjs` | [退役与历史读取](codex-tasks.md) | `delegation`；工具投影变动另跑 `cache` |
 | 搜索、抓网页、代理、图片 | `web-search.ts`、`web-fetch*.ts`、`image-assets.ts`、`image-context.ts` | [开发说明](development.md)、[网页代理](deployment.md#pa-网页读取代理) | `web` |
 | schema、迁移、原文与任务状态 | `store.ts`、`auto-memory-store.ts`、`research-store.ts` | [存储](storage.md) | `storage`，再加受影响业务范围 |
