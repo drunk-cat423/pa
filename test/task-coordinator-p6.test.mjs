@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
+import { codexOwnerKey } from '../dist/codex-service.js';
 import { ChannelHarness } from '../dist/channel-harness.js';
 import { QQChannel } from '../dist/qq-channel.js';
 import { isPreparationRequest, preparationDelta } from './fixtures/turn-preparation.mjs';
@@ -60,11 +62,10 @@ test('V11 QQ task entry preserves authorized versioned delivery across cutover a
   const tasksDb = join(dataDir, 'task-coordinator.sqlite');
   const socketPath = process.platform === 'win32' ? '\\\\.\\pipe\\pa-p6-' + randomUUID() : join(directory, 'legacy.sock');
   const sent = [], uploads = [], modelRequests = [], legacyWrites = [], legacyReads = [], workerStarts = [], errors = [];
-  const originalTask = { id: 'OLD-42', revision: 1, status: 'queued', mode: 'read', summary: '旧任务已有结论，仅供查询。' };
+  const originalTask = { id: 'OLD-42', revision: 1, status: 'completed', mode: 'read', requestId: 'old-source', summary: '旧任务已有结论，仅供查询。' };
   const revisionGate = Promise.withResolvers();
   let harness, qq, dispatchGateway, inbound;
   const coordinatorFailures = [];
-  let loseLegacyDelivery = true;
   const model = createServer(async (request, response) => {
     try {
       const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf-8'));
@@ -86,9 +87,8 @@ test('V11 QQ task entry preserves authorized versioned delivery across cutover a
         return;
       }
       const delegate = body.tools.find(tool => tool.function.name === 'delegate_task');
-      const legacy = 'mode' in delegate.function.parameters.properties;
-      const args = legacy ? { mode: 'read', prompt: '整理之前的记录' }
-        : { prompt: initialGoal, delivery: 'markdown' };
+      assert.equal('mode' in delegate.function.parameters.properties, false);
+      const args = { prompt: initialGoal, delivery: 'markdown' };
       replyModel(response, { role: 'assistant', tool_calls: [{ index: 0, id: 'delegation-local',
         type: 'function', function: { name: 'delegate_task', arguments: JSON.stringify(args) } }] }, 'tool_calls');
     } catch (error) {
@@ -99,15 +99,14 @@ test('V11 QQ task entry preserves authorized versioned delivery across cutover a
   const legacy = createServer(async (request, response) => {
     try {
       const url = new URL(request.url, 'http://legacy-local');
-      if (request.method === 'POST') {
-        const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf-8'));
-        legacyWrites.push(body);
-        originalTask.requestId = body.requestId;
-        response.end(JSON.stringify(originalTask));
+      if (request.method !== 'GET') {
+        legacyWrites.push(url.pathname);
+        response.writeHead(405).end();
       } else {
+        assert.equal(url.searchParams.get('owner'), codexOwnerKey({ route: ownerRoute, senderId: member }));
         legacyReads.push(url.pathname);
         response.end(JSON.stringify(url.pathname === '/tasks'
-          ? { tasks: originalTask.requestId ? [originalTask] : [] } : originalTask));
+          ? { tasks: [originalTask] } : originalTask));
       }
     } catch (error) {
       errors.push(error);
@@ -153,9 +152,6 @@ test('V11 QQ task entry preserves authorized versioned delivery across cutover a
         }
         assert.ok(url.endsWith('/messages'), url);
         sent.push({ url, body });
-        if (loseLegacyDelivery && renderText(body).includes('旧任务已有结论') && !body.msg_id) {
-          throw new Error('fixture lost the legacy result receipt');
-        }
         if (body.media?.file_info === 'file-1') throw new Error('fixture lost the first coordinator file receipt');
         return Response.json({ id: 'qq-' + sent.length });
       },
@@ -210,18 +206,40 @@ test('V11 QQ task entry preserves authorized versioned delivery across cutover a
     notifications: db.prepare('SELECT * FROM notifications ORDER BY task_id').all(),
   }));
 
-  await run(false);
-  const oldInput = '查一下以前的记录';
-  assert.equal(await receive('legacy-event', oldInput), 'sent');
-  assert.equal(legacyWrites.length, 1);
-  assert.match(renderText(userReply('legacy-event')?.body), /OLD-42/);
-  originalTask.status = 'completed';
-  await observe(() => readLegacy().notifications.find(row => row.status === 'uncertain'), '旧任务的未知回执记录');
-  loseLegacyDelivery = false;
-  await stop();
+  await mkdir(dataDir, { recursive: true });
+  const previous = new DatabaseSync(legacyDb);
+  try {
+    previous.exec(`CREATE TABLE requests(request_id TEXT PRIMARY KEY, task_id TEXT, revision INTEGER, done INTEGER NOT NULL,
+        owner TEXT NOT NULL, checked_at INTEGER NOT NULL, misses INTEGER NOT NULL, resolution TEXT);
+      CREATE TABLE notifications(task_id TEXT NOT NULL, revision INTEGER NOT NULL, purpose TEXT NOT NULL, status TEXT NOT NULL,
+        PRIMARY KEY(task_id,revision,purpose))`);
+    previous.prepare('INSERT INTO requests VALUES(?,?,1,0,?,0,0,?)')
+      .run(originalTask.requestId, originalTask.id, codexOwnerKey(policy.ownerBindings[0]), 'accepted');
+    previous.prepare('INSERT INTO notifications VALUES(?,1,?,?)')
+      .run(originalTask.id, codexOwnerKey(policy.ownerBindings[0]) + ':automatic', 'uncertain');
+  } finally { previous.close(); }
   const oldState = readLegacy();
+  await run(false);
+  const oldInput = '帮我查一下服务器的代码，交给 Codex 做';
+  assert.equal(await receive('legacy-event', oldInput), 'sent');
+  assert.ok(modelRequests.every(call => !call.tools?.some(tool => tool.function.name === 'delegate_task')));
+  const callCount = modelRequests.length;
+  assert.equal(await receive('old-publish', '把这版上线'), 'sent');
+  assert.match(renderText(userReply('old-publish')?.body), /入口已停用/);
+  assert.equal(await receive('guest-legacy', '/task 历史 OLD-42', otherMember), 'sent');
+  assert.match(renderText(userReply('guest-legacy')?.body), /仅对已配置的本人 QQ 私聊开放/);
+  assert.equal(legacyReads.length, 0);
+  assert.equal(await receive('owner-history', '/task 历史 OLD-42'), 'sent');
+  assert.match(renderText(userReply('owner-history')?.body), /旧任务已有结论/);
+  assert.deepEqual(legacyReads, ['/tasks/OLD-42']);
+  assert.equal(modelRequests.length, callCount);
+  assert.equal(legacyWrites.length, 0);
+  assert.equal(existsSync(tasksDb), false);
+  assert.equal(existsSync(join(dataDir, 'codex-publication.sqlite')), false);
+  await stop();
   const oldReadCount = legacyReads.length;
-  const oldSendCount = sent.filter(({ body }) => !body.msg_id && renderText(body).includes('旧任务已有结论')).length;
+  const oldSends = () => sent.filter(({ body }) => !body.msg_id && renderText(body).includes('旧任务已有结论')).length;
+  assert.equal(oldSends(), 0);
 
   await run(true);
   assert.equal(await receive('legacy-event', oldInput), 'duplicate');
@@ -300,9 +318,9 @@ test('V11 QQ task entry preserves authorized versioned delivery across cutover a
   const callsAfterRollback = modelRequests.slice(attemptsBefore);
   assert.ok(callsAfterRollback.length > 0);
   assert.ok(callsAfterRollback.every(call => !call.tools?.some(tool => tool.function.name === 'delegate_task')));
-  assert.equal(legacyWrites.length, 1);
+  assert.equal(legacyWrites.length, 0);
   assert.deepEqual(legacyReads.slice(oldReadCount), ['/tasks/OLD-42']);
-  assert.equal(sent.filter(({ body }) => !body.msg_id && renderText(body).includes('旧任务已有结论')).length, oldSendCount);
+  assert.equal(oldSends(), 0);
   assert.deepEqual(readLegacy(), oldState);
   assert.equal(countTasks(), 2);
   assert.deepEqual(workerStarts, [{ goal: initialGoal }, { goal: independentGoal }, { goal: revisedGoal, priorResult: originalFile }]);

@@ -1,7 +1,5 @@
 [Unit]
-Description=PA private Codex task executor
-After=network-online.target mihomo-pa.service
-Wants=network-online.target
+Description=PA legacy Codex task history
 StartLimitIntervalSec=300
 StartLimitBurst=3
 
@@ -10,11 +8,6 @@ Type=simple
 User=pa-codex-probe
 Group=pa
 WorkingDirectory=/var/lib/pa-codex-probe
-Environment=HOME=/var/lib/pa-codex-probe
-Environment=PATH=/opt/node-v24.15.0/bin:/usr/local/bin:/usr/bin:/bin
-Environment=HTTPS_PROXY=http://127.0.0.1:17890
-Environment=HTTP_PROXY=http://127.0.0.1:17890
-Environment=NO_PROXY=localhost,127.0.0.1
 EnvironmentFile=/etc/pa-codex-worker.env
 ExecStart=/opt/node-v24.15.0/bin/node /opt/pa/current/dist/codex-worker.js
 RuntimeDirectory=pa-codex
@@ -33,10 +26,10 @@ RestartSec=10
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/pa-codex-probe /run/pa-codex
-InaccessiblePaths=/var/lib/pa /etc/pa /root
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/run/pa-codex
+InaccessiblePaths=/var/lib/pa /etc/pa /root -/var/lib/pa-codex-probe/.codex
 PrivateTmp=true
-AppArmorProfile=pa-codex-worker
 
 [Install]
 WantedBy=multi-user.target

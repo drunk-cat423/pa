@@ -35,20 +35,25 @@ journalctl -u pa.service -n 30 --no-pager
 
 服务以 `Restart=on-failure` 有限重启，SIGTERM 会正常关闭后台任务及会话。异常结束后，启动前脚本只移除已证实进程不存在的服务/会话锁；活动进程、无效锁或不明路径会阻止启动，不能跳过这些检查。V8 堆限制256 MB，systemd MemoryHigh384 MB、MemoryMax512 MB；这些是资源限制，不代表实测常驻用量。
 
-## 本人私聊的 Codex 执行器
+## 旧 Codex 委派退役
 
-主服务通过 Unix socket 调度单任务，Codex 在独立 systemd 单元内以专用账号运行。安装、订阅认证、模型设置和停用步骤见 [Codex 执行器](codex-worker.md)。开关只加在 PA 的服务环境中，执行器使用单独的环境文件。
+新版 QQ 入口不再向旧 Codex 执行器派单或确认发布。需要保留旧任务查询时，继续运行只读历史服务，沿用原 owner、状态目录和 socket。现行文字协调器及其数字任务号独立工作。
 
-需要查看 PA 运行事件时，可安装 `scripts/deployment/pa-delegation-diagnostics.{service,timer}` 并启用 timer。它约每两分钟刷新 `/run/pa-delegation-diagnostics/events.log`，包含最近 24 小时最多 300 条白名单网关事件、后台状态和有界模型错误投影，详见 [诊断范围](codex-worker.md)。执行器的 `PA_CODEX_LOG_FILE` 指向这个只读文件。日志不含原始聊天、用户 ID、模型请求和凭证；快照首行给出更新时间。
+升级前先检查旧执行器的 tasks.json、旧投递记录、发布器 releases.json、对应 deploy.json 和发布门禁。已在运行或处于切换中的项应先核对实际进程、当前生效版本与备份；不明状态保留原证据，不能标记为成功或再派一次。停用前避免产生新的旧请求。
 
-## 私聊确认后的发布与回滚
+旧执行器使用 /opt/pa/current 中的代码，更换代码后还要重新启动相应独立进程才能加载只读实现。旧发布器安装在 /opt/pa/maintenance/publisher；仅切换 PA 主服务不会更新它。维护窗口中单独停用旧发布服务，或更新其安装的 pa-publisher.mjs、publish.sh、publish-release.mjs 及 service 模板，再核对实际运行版本。需要只读历史时保留原账本、快照、工作目录与 socket 权限。无需为历史查询提供部署密钥或 Codex 订阅。
 
-[发布指令](codex-publish.md)只对已配置的本人私聊开放。发布程序单独安装在 `/opt/pa/maintenance/publisher`，由 `pa-publisher.service` 启动。安装 `scripts/deployment/pa-publisher.mjs`、`publish-release.mjs`、`apply-release-patch.mjs` 和可执行的 `publish.sh` 时使用 root 持有的固定版本。普通任务发布仅接受 src、test、docs 和 README.md 的普通文本改动；修改发布器、系统服务、依赖或凭证需另行维护。
+部署新版本仍使用 CI 发布包、storage 锁、停机备份、就绪检查与既有回退流程。QQ 发布门禁和收件箱继续保护维护期间的入站消息。
 
-- 创建独立的 `pa-release-client` 组，仅给 `pa.service` 加上该补充组。配置 `PA_PUBLISH_SOCKET=/run/pa-publisher/publisher.sock`、`PA_PUBLISH_GATE_FILE=/var/lib/pa-publish-gate/hold`、`PA_PUBLISH_INBOX=/var/lib/pa-publish-inbox`；systemd 允许 PA 写入收件箱。gate 目录由 root 持有，收件箱由 pa 持有，权限 0700。收件箱在生产数据库快照之外。
-- 发布器的 `/etc/pa-publisher.env` 设定上述 socket、`PA_PUBLISH_DIR=/var/lib/pa-publisher/jobs`、`PA_PUBLISH_OWNER`（与执行器同一 owner）、`PA_PUBLISH_WORKER_SOCKET` 和 `PA_PUBLISH_WORKER_DIR`。任务账本、候选补丁和恢复记录仅 root 可读。GitHub 使用只授予 PA 仓库写权限的部署 key，私钥位于 `/etc/pa-publisher/github-deploy`，SSH 主机密钥固定在同目录的 `known_hosts`。
-- 独立账号 `pa-publish-build` 在无外网的 systemd 单元内编译候选、执行改动涉及的测试。发布器按已报告补丁的哈希冻结版本，核对 GitHub 和线上基线；候选就绪后，才正常快进推送 GitHub。基线变化会停止发布，不能覆盖别人的更新。
-- 切换和备份共用 storage 锁。待验证的新 PA 连接 QQ 并检查会话，门禁期间的消息写入独立收件箱。失败时重新启动原版本；候选可能修改过数据时按校验过的 SQLite 和 Pi 配套快照恢复，并把失败现场保留在发布记录目录。独立服务重启后按 `deploy.json` 和 GitHub 实际状态恢复。若网络中断导致推送结果未知，先查询远端，不强推。恢复期间排查 `journalctl -u pa-publisher` 和对应 job 的清单、状态及结果；不要手工清空账本或重新执行同一项发布。
+### 独立进程与手动门禁
+
+在同一次维护中更换这些组件时，先核实旧作业已经结束、没有待处理的旧发布，再停止旧发布器，然后停止旧执行器。只切换 `/opt/pa/current` 不会改变已经运行的进程。需要历史查询时，先更新独立安装文件和 unit，再加载新 unit、启动只读历史服务，最后核对实际进程与 socket。已经停用的独立服务可以继续保持停用。历史服务正常退出会释放 Unix socket；如启动报告 `EADDRINUSE`，先核对持有者与 systemd 的 RuntimeDirectory，勿覆盖仍在使用的端点。
+
+对于已经成对配置 `PA_PUBLISH_GATE_FILE`、`PA_PUBLISH_INBOX` 的实例，手动部署由维护者在 storage 锁内管理门禁。先确认门禁路径没有其他发布占用；在该路径的同目录写入临时普通文件，保证 PA 可读，再原子重命名到门禁路径。每次只写一个状态值：
+
+1. 在停旧 PA 前写 `hold`。停机、完整备份、切换、启动候选服务后，确认状态文件 PID 与候选 PID 一致，并观察到 `publish_standby_ready`。
+2. 依次写 `activate`、`opening`，分别等待同一候选进程报告 `publish_activation_ready`、`publish_open_ready`。
+3. 确认候选可放行后移除本次门禁文件；PA 会接纳业务并处理暂存的入站消息。中途校验失败须保留门禁与收件箱，先核对生效版本和匹配快照再恢复。退役的发布脚本不会代写这些状态。
 
 ## Detective 停用与恢复
 

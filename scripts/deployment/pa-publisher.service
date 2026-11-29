@@ -1,7 +1,5 @@
 [Unit]
-Description=Independent PA release coordinator
-After=network-online.target pa-codex-worker.service
-Wants=network-online.target
+Description=PA legacy release history
 StartLimitIntervalSec=300
 StartLimitBurst=3
 
@@ -15,6 +13,9 @@ ExecStart=/usr/bin/flock -n /run/lock/pa-publisher.lock /opt/node-v24.15.0/bin/n
 RuntimeDirectory=pa-publisher
 RuntimeDirectoryMode=0750
 UMask=0077
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=-/etc/pa-publisher/github-deploy
 KillMode=control-group
 TimeoutStopSec=30
 Restart=on-failure
