@@ -45,6 +45,16 @@ journalctl -u pa.service -n 30 --no-pager
 
 部署新版本仍使用 CI 发布包、storage 锁、停机备份、就绪检查与既有回退流程。QQ 发布门禁和收件箱继续保护维护期间的入站消息。
 
+### 独立进程与手动门禁
+
+在同一次维护中更换这些组件时，先核实旧作业已经结束、没有待处理的旧发布，再停止旧发布器，然后停止旧执行器。只切换 `/opt/pa/current` 不会改变已经运行的进程。需要历史查询时，先更新独立安装文件和 unit，再加载新 unit、启动只读历史服务，最后核对实际进程与 socket。已经停用的独立服务可以继续保持停用。历史服务正常退出会释放 Unix socket；如启动报告 `EADDRINUSE`，先核对持有者与 systemd 的 RuntimeDirectory，勿覆盖仍在使用的端点。
+
+对于已经成对配置 `PA_PUBLISH_GATE_FILE`、`PA_PUBLISH_INBOX` 的实例，手动部署由维护者在 storage 锁内管理门禁。先确认门禁路径没有其他发布占用；在该路径的同目录写入临时普通文件，保证 PA 可读，再原子重命名到门禁路径。每次只写一个状态值：
+
+1. 在停旧 PA 前写 `hold`。停机、完整备份、切换、启动候选服务后，确认状态文件 PID 与候选 PID 一致，并观察到 `publish_standby_ready`。
+2. 依次写 `activate`、`opening`，分别等待同一候选进程报告 `publish_activation_ready`、`publish_open_ready`。
+3. 确认候选可放行后移除本次门禁文件；PA 会接纳业务并处理暂存的入站消息。中途校验失败须保留门禁与收件箱，先核对生效版本和匹配快照再恢复。退役的发布脚本不会代写这些状态。
+
 ## Detective 停用与恢复
 
 保留 `/opt/detective-assistant` 的代码、venv、配置和 Chroma，以及 `/var/lib/mysql` 中的数据库。经确认 MySQL 没有其他业务库，且 Waline 使用独立 SQLite 后，可停用 Detective 后端和 MySQL：

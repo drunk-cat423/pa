@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -62,7 +62,12 @@ test('Retired Codex worker rejects submissions and serves unchanged owner histor
       assert.equal(history.summary, '首版结论');
       assert.equal(history.diff, '未发布的改动');
       assert.deepEqual((await call('GET', '/tasks?owner=' + owner + '&requestId=' + first + '-1')).body.tasks, [history]);
+      if (process.platform !== 'win32') {
+        await assert.rejects(startCodexWorker(config), { code: 'EADDRINUSE' });
+        assert.equal((await call('GET', '/tasks?owner=' + owner)).status, 200);
+      }
     } finally { await server.close(); }
+    if (process.platform !== 'win32') assert.equal(existsSync(socket), false, 'close releases the pathname for the next start');
     assert.equal(readFileSync(ledger, 'utf8'), data);
     assert.equal(readFileSync(join(workspace, 'unpublished.txt'), 'utf8'), '工作副本');
   }
