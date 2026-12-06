@@ -24,7 +24,7 @@ import { WebFetchError, normalizeWebFetchUrl } from './web-fetch.js';
 import { RESEARCH_TOOL_SPECS, RESEARCH_USAGE_PROMPT, RESEARCH_WORKER_PROMPT, RESEARCH_STAGE_PROMPT,
   type ResearchToolContext, type ResearchToolName, type ResearchRuntimeOptions, type ResearchRuntimeEvent } from './research-tools.js';
 import { REMINDER_TOOL_SPECS, REMINDER_USAGE_PROMPT, type ReminderToolContext, type ReminderToolName } from './reminder-tools.js';
-import { COORDINATOR_TOOL_SPECS, COORDINATOR_USAGE_PROMPT,
+import { CODEX_READ_TOOL, COORDINATOR_TOOL_SPECS, COORDINATOR_USAGE_PROMPT,
   type TaskToolContext, type TaskToolName } from './codex-tools.js';
 import { outputLengthGuidance } from './output-length.js';
 import { compactResearchContext, researchContextReference, type ResearchContextReference } from './research-context.js';
@@ -201,7 +201,11 @@ export async function openConversation(config: PaConfig, conversationId: string,
       ?? (options.research.phase ? RESEARCH_STAGE_PROMPT : RESEARCH_WORKER_PROMPT) : COMPANION_PROMPT;
     const channelReminderProtocol = options.enableSearch ? '\n' + REMINDER_USAGE_PROMPT : '';
     const coordinatorToolsEnabled = options.enableTaskCoordinator && config.taskCoordinator?.enabled === true;
-    const channelTaskProtocol = coordinatorToolsEnabled ? '\n' + COORDINATOR_USAGE_PROMPT : '';
+    const projectRead = coordinatorToolsEnabled ? config.codexRead : undefined;
+    const taskSpecs = projectRead ? [...COORDINATOR_TOOL_SPECS, CODEX_READ_TOOL] : COORDINATOR_TOOL_SPECS;
+    const channelTaskProtocol = coordinatorToolsEnabled ? '\n' + COORDINATOR_USAGE_PROMPT + (projectRead
+      ? '\n本人当前明确让 Codex 查看登记项目时，用 analyze_project；项目名必须出现在当前请求，缺失或无法确定时询问。只可分析冻结版本，无法改代码、运行项目或部署。登记项目：' + Object.keys(projectRead.projects).sort().join('、') + '。'
+      : '\n目前没有可执行代码仓库分析的工具。') : '';
     const channelPrepareProtocol = CHANNEL_CONTROL_PROTOCOL + '\nstage=prepare。\n'
       + PREPARE_TURN_PROMPT + '\n【以下grounding规则仅在groundingRequired=true时适用】\n' + ANSWER_GROUNDING_PROMPT + channelReminderProtocol
       + (config.research?.enabled ? '\n用户明确要求加入研究清单或继续后台研究时，intent=research；本轮仅准备入队和简短确认，不先展开研究结论。' : '') + channelTaskProtocol;
@@ -509,7 +513,7 @@ export async function openConversation(config: PaConfig, conversationId: string,
       },
     });
     if (!supportsImageInput(config)) customTools.splice(customTools.findIndex(tool => tool.name === 'read_image'),1);
-    if (coordinatorToolsEnabled && !options.research) for (const spec of COORDINATOR_TOOL_SPECS) customTools.push({
+    if (coordinatorToolsEnabled && !options.research) for (const spec of taskSpecs) customTools.push({
       name: spec.name, label: spec.label, description: spec.description,
       parameters: spec.parameters as ToolDefinition['parameters'], executionMode: 'sequential',
       async execute(id, params, signal) {
@@ -751,6 +755,7 @@ export async function openConversation(config: PaConfig, conversationId: string,
       const available = !noTools ? options.research ? customTools.filter(tool => tool.name === 'read_research_material' || tool.name === 'web_fetch'
         || (tool.name === 'web_search' && searchCalls < options.research!.maxSearchCalls))
         : channel ? customTools.filter(tool => (ready ? tool.name !== 'prepare_turn' : tool.name === 'prepare_turn')
+          && (tool.name !== CODEX_READ_TOOL.name || !companionTools || Boolean(companionTools.tasks))
           && (!REMINDER_TOOL_SPECS.some(spec => spec.name === tool.name) || !companionTools || Boolean(companionTools.reminders))) : [] : [];
       // Background/CLI prompts retain their original phase semantics. Channel
       // requests keep each stage's protocol fixed and select live controls afterward.

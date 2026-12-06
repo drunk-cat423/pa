@@ -1,4 +1,4 @@
-import { resolve } from 'node:path';
+import { posix, resolve } from 'node:path';
 import { bailianSearchEndpoint, type WebSearchConfig } from './web-search.js';
 import type { WebFetchConfig } from './web-fetch.js';
 import { parseWebFetchProxyUrl } from './web-fetch-proxy.js';
@@ -21,6 +21,7 @@ export interface PaConfig {
   research?: { enabled: boolean; maxModelCalls: number; maxToolCalls: number; maxSearchCalls: number };
   trending?: { enabled: boolean; groupIds: string[] };
   codex?: { socketPath: string };
+  codexRead?: { socketPath: string; projects: Readonly<Record<string, string>> };
   taskCoordinator?: { enabled: boolean };
 }
 
@@ -63,6 +64,29 @@ function memoryCallLimit(env: NodeJS.ProcessEnv): number {
   return parsed;
 }
 
+function readCodexRead(env: NodeJS.ProcessEnv): PaConfig['codexRead'] {
+  const socketPath = env.PA_CODEX_READ_SOCKET?.trim();
+  const registry = env.PA_CODEX_READ_PROJECTS?.trim();
+  if (!socketPath && !registry) return undefined;
+  if (!socketPath || !registry) throw new Error('PA_CODEX_READ_SOCKET 和 PA_CODEX_READ_PROJECTS 需要同时配置。');
+  const legacySocket = env.PA_CODEX_SOCKET?.trim();
+  if (!socketPath.startsWith('/') || socketPath.endsWith('/') || socketPath !== posix.normalize(socketPath)
+    || Buffer.byteLength(socketPath) > 100 || /[\0\r\n]/.test(socketPath)
+    || (legacySocket && socketPath === posix.normalize(legacySocket))) throw new Error('PA_CODEX_READ_SOCKET 需要新的本机 Unix socket 绝对路径。');
+  let parsed: unknown;
+  try { parsed = JSON.parse(registry); } catch { throw new Error('PA_CODEX_READ_PROJECTS 必须是 JSON 对象。'); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Object.keys(parsed).length) {
+    throw new Error('PA_CODEX_READ_PROJECTS 需要至少一个登记项目。');
+  }
+  for (const [name, commit] of Object.entries(parsed)) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name) || name === 'prototype' || Object.hasOwn(Object.prototype, name)
+      || typeof commit !== 'string' || !/^[0-9a-f]{40}$/.test(commit)) {
+      throw new Error('登记项目需要简短标识和完整的 40 位小写 Git 提交号。');
+    }
+  }
+  return { socketPath, projects: Object.freeze(parsed as Record<string, string>) };
+}
+
 export function readConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): PaConfig {
   const provider = env.PA_PROVIDER?.trim();
   const model = env.PA_MODEL?.trim();
@@ -92,6 +116,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
   if (timeoutMs > 2147483647) throw new Error('PA_TIMEOUT_MS 超出 Node 定时器范围。');
   const baseUrl = env.PA_BASE_URL?.trim();
   const codexSocket = env.PA_CODEX_SOCKET?.trim();
+  const codexRead = readCodexRead(env);
   const taskCoordinatorFlag = env.PA_TASK_COORDINATOR_ENABLED?.trim() || 'false';
   if (!['true', 'false'].includes(taskCoordinatorFlag)) throw new Error('PA_TASK_COORDINATOR_ENABLED 必须为 true 或 false。');
   if (codexSocket && (!codexSocket.startsWith('/') || codexSocket.length > 100 || codexSocket.includes('\0'))) {
@@ -123,6 +148,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
     loop,
     research,
     trending: readTrendingConfig(env),
+    ...(codexRead ? { codexRead } : {}),
     ...(codexSocket ? { codex: { socketPath: codexSocket } } : {}),
     ...(taskCoordinatorFlag === 'true' ? { taskCoordinator: { enabled: true } } : {}),
     memory: readAutoMemoryConfig(env),

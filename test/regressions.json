@@ -554,6 +554,30 @@
       "name": "P6 upgrades a populated v4 database without replaying execution or delivery",
       "basis": "critical",
       "reason": "升级现有任务库不能丢失原版文件、重发未知结果或重新执行可能已收费的任务。"
+    },
+    {
+      "file": "test/codex-read-e2e.test.mjs",
+      "name": "QQ analysis reads only the pinned files while an independent text task finishes",
+      "basis": "critical",
+      "reason": "防止把未登记文件或未提交内容交给模型，重复收费，或慢分析阻塞独立文字任务。"
+    },
+    {
+      "file": "test/codex-read-route.test.mjs",
+      "name": "本人私聊按登记项目和固定提交接分析任务，重放与拒绝不触发额外执行",
+      "basis": "critical",
+      "reason": "未经本人明确授权不得注册模型工具、推断项目或把代码工作交给普通文字执行方。"
+    },
+    {
+      "file": "test/codex-read-adapter.test.mjs",
+      "name": "Codex pool preserves old text capacity and reconciles the original socket after admission is disabled",
+      "basis": "critical",
+      "reason": "启用或关闭新接单后仍保留旧文字容量，只按原请求键核对未知执行。"
+    },
+    {
+      "file": "test/codex-read-service.test.mjs",
+      "name": "read worker returns the saved report after restart without a second CLI start",
+      "basis": "critical",
+      "reason": "跨重启重新提交同一请求不可二次启动 CLI；变更内容的同键请求不得覆盖已保存结果。"
     }
   ]
 }

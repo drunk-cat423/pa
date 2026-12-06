@@ -23,6 +23,8 @@ PA 是 TypeScript / Node.js 的 Headless 长期个人伙伴，使用 Pi SDK，�
 
 - **本人私聊后台文字任务**：开启 `PA_TASK_COORDINATOR_ENABLED` 后，本人私聊通过协调器派单、续办、查询、取消和重领。切换后旧 Codex 历史只读，未确认的执行与发送保留。离线验收用 `node scripts/verify-pa-tasks.mjs run P6`。
 
+- **Codex 只读项目分析**：仅已绑定本人 QQ 私聊可提交；注册项目、完整提交号和准许文件由程序核验。独立服务配置和专用账号与 PA 分开。受控验收使用 `node scripts/verify-pa-tasks.mjs run CODEX-READ`。
+
 - **旧 Codex 委派**：本人 QQ 私聊可通过已配置的历史 socket 查询旧编号。旧执行器和补丁发布器仅提供历史读取；不可按旧请求恢复执行、自动清理成果、推送或切换线上。参见 [旧委派历史](docs/codex-tasks.md)。
 
 - **身份和权限**：`actor_id` 是房间内身份，`person_id` 统一经确认的人物；不按昵称合并，人物绑定与 `ownerBindings` 管理权限分开。画像只注入当前提问者及真实 @ 对象；输入文本里的伪 @ 不授予权限。
