@@ -157,6 +157,13 @@ export class TaskDeliveryStore {
     });
   }
 
+  hasPendingDelivery(now: number): boolean {
+    return !!(
+      this.db.prepare("SELECT 1 FROM task_notifications WHERE status = 'pending' LIMIT 1").get()
+      || this.db.prepare("SELECT 1 FROM task_notifications WHERE status = 'sending' AND claim_until <= ? LIMIT 1").get(now)
+    );
+  }
+
   pending(afterNotificationId = 0): DeliveryIntent[] {
     const rows = this.db.prepare(`SELECT n.notification_id, n.task_id, n.revision, n.recipient_owner,
       coalesce(r.source_key, q.source_key) AS source_key
@@ -283,6 +290,9 @@ export class TaskDeliveryStore {
   }
 
   recoverExpired(now: number): void {
+    if (!this.db.prepare("SELECT 1 FROM task_notifications WHERE status = 'sending' AND claim_until <= ? LIMIT 1").get(now)) {
+      return;
+    }
     inImmediateTransaction(this.db, () => {
       const candidates = this.db.prepare(`SELECT notification_id FROM task_notifications
         WHERE status = 'sending' AND claim_until <= ? ORDER BY claim_until, notification_id LIMIT ?`).all(now, scanLimit);

@@ -36,6 +36,8 @@ interface TextHostOptions {
   readonly maxConcurrent?: number;
   /** Called when local result persistence fails. The attempt remains available for recovery. */
   readonly onError?: () => void;
+  /** Called when an attempt finishes so the host coordinator can wake promptly. */
+  readonly onSettled?: () => void;
 }
 
 class RejectedTextTask extends Error {}
@@ -49,7 +51,7 @@ function createModelGenerator(config: PaConfig): TaskTextGenerator {
       throw new RejectedTextTask('后台文字模型配置不可用，请检查 PA 的模型配置。');
     }));
     signal.throwIfAborted();
-    const maxTokens = Math.min(model.maxTokens, config.maxOutputTokens, 4096);
+    const maxTokens = Math.min(model.maxTokens, config.maxOutputTokens);
     const input = {
       systemPrompt,
       messages: [{
@@ -121,7 +123,7 @@ function reportResult(connection: WorkerConnection, attempt: WorkerStart,
 /** The QQ service lock gives this built-in worker exclusive execution ownership of its task database. */
 export function createTaskExecutionHost({
   store, config, generate = createModelGenerator(config), owner, deliveryStore,
-  now = Date.now, maxConcurrent = 2, onError,
+  now = Date.now, maxConcurrent = 2, onError, onSettled,
 }: TextHostOptions): { scheduler: TaskScheduler; close(): Promise<void> } {
   const registry = new WorkerRegistry();
   const secret = randomBytes(32).toString('hex');
@@ -191,7 +193,7 @@ export function createTaskExecutionHost({
       const controller = new AbortController();
       const executionSignal = AbortSignal.any([signal, controller.signal, AbortSignal.timeout(remaining)]);
       const pending = Promise.resolve().then(() => execute(attempt, executionSignal))
-        .catch(() => { onError?.(); }).finally(() => active.delete(attempt.attemptKey));
+        .catch(() => { onError?.(); }).finally(() => { active.delete(attempt.attemptKey); onSettled?.(); });
       active.set(attempt.attemptKey, { controller, pending });
       return { disposition: 'accepted', externalId: attempt.attemptKey };
     },

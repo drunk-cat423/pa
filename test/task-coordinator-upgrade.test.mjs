@@ -58,7 +58,13 @@ test('P6 upgrades a populated v4 database without replaying execution or deliver
   store = new TaskCoordinatorStore(file);
   assert.equal(version(), 5);
   assert.equal(hasQQCoordinatorCutover(dir), false, 'schema upgrade alone does not transfer QQ ownership');
-  assert.deepEqual(indexes(), [...oldIndexes, 'task_waiting_input_age', 'task_undelivered'].sort());
+  assert.deepEqual(indexes(), [
+    ...oldIndexes,
+    'task_waiting_input_age',
+    'task_undelivered',
+    'task_dependencies_by_prereq',
+    'tasks_by_owner_created',
+  ].sort());
   assert.deepEqual(snapshot(audit), oldData);
   store.close();
   store = new TaskCoordinatorStore(file);
