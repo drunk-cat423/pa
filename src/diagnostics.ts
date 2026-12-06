@@ -61,9 +61,60 @@ const VERSION = 1;
 const CALIBRATION_INDEX = 'calls_calibration_eligible_v1';
 const RETENTION_NOTICE = '研究诊断正文已按30天保留规则清理；调用用量/失败阶段/审计仍保留，无法离线重放。';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const MAYBE_SENSITIVE_JSON = /(?:auth|cookie|secret|password|credential|token|bearer|(?:api|private|signing|secret|access)[^a-z0-9]*key|image_url|\\u[0-9a-f]{4})/i;
 const names = new Set(['request', 'response', 'input']);
 const digest = (data: Uint8Array) => createHash('sha256').update(data).digest('hex');
 function fail(message: string): never { throw new DiagnosticPersistenceError(message); }
+
+const windowsAclAppliedRoots = new Set<string>();
+const securedEventFiles = new Set<string>();
+
+interface CachedDatabase {
+  db: DatabaseSync;
+  readOnly: boolean;
+  initialized: boolean;
+  dev: number | bigint;
+  ino: number | bigint;
+  birthtimeMs: number;
+  owners: Set<DiagnosticLog>;
+  inUse: boolean;
+  releaseScheduled: boolean;
+}
+
+const openDatabases = new Map<string, CachedDatabase>();
+let exitHookRegistered = false;
+
+function normalizePathKey(path: string): string {
+  const resolved = resolve(path);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function closeCachedEntry(key: string, entry: CachedDatabase): void {
+  if (openDatabases.get(key) !== entry) return;
+  openDatabases.delete(key);
+  try { entry.db.close(); } catch { /* ignore already-closed handle */ }
+}
+
+function scheduleAutoRelease(key: string, entry: CachedDatabase): void {
+  if (entry.releaseScheduled || entry.owners.size > 0) return;
+  entry.releaseScheduled = true;
+  // Release unowned connections at microtask end so same-tick bursts reuse one handle
+  // without holding Windows file locks open across test teardown or temp-dir cleanup.
+  queueMicrotask(() => {
+    entry.releaseScheduled = false;
+    if (openDatabases.get(key) === entry && entry.owners.size === 0 && !entry.inUse) {
+      closeCachedEntry(key, entry);
+    }
+  });
+}
+
+function registerExitCleanup(): void {
+  if (exitHookRegistered) return;
+  exitHookRegistered = true;
+  process.once('exit', () => {
+    for (const [key, entry] of [...openDatabases]) closeCachedEntry(key, entry);
+  });
+}
 
 /** Reject links in every existing path component, including the configured data directory. */
 function inspectPath(path: string): void {
@@ -127,12 +178,25 @@ export class DiagnosticLog {
   private readonly root: string;
   private readonly databasePath: string;
   private readonly secrets: readonly string[];
-  private windowsAclApplied = false;
+  private readonly hasJsonEscapableSecret: boolean;
+  private readonly persistent: boolean;
+  private closed = false;
 
-  constructor(dataDir: string, secrets: readonly string[] = []) {
+  constructor(dataDir: string, secrets: readonly string[] = [], options?: { persistent?: boolean }) {
     this.root = resolve(dataDir, 'diagnostics');
     this.databasePath = join(this.root, 'index.sqlite');
     this.secrets = [...new Set(secrets.filter(value => value.length > 0))].sort((a, b) => b.length - a.length);
+    this.hasJsonEscapableSecret = this.secrets.some(secret => /["\\\x00-\x1f]/.test(secret));
+    this.persistent = options?.persistent === true;
+  }
+
+  close(): void {
+    this.closed = true;
+    const dbKey = normalizePathKey(this.databasePath);
+    const entry = openDatabases.get(dbKey);
+    if (!entry) return;
+    entry.owners.delete(this);
+    if (entry.owners.size === 0 && !entry.inUse) closeCachedEntry(dbKey, entry);
   }
 
   private guard<T>(action: () => T): T {
@@ -144,18 +208,22 @@ export class DiagnosticLog {
     if (value instanceof Error) fail('诊断接口不接受原始 Error，请提供固定错误类别。');
     if (typeof value === 'string') {
       let result = value;
-      for (const secret of this.secrets) result = result.split(secret).join('[REDACTED]');
+      for (const secret of this.secrets) {
+        if (result.includes(secret)) result = result.split(secret).join('[REDACTED]');
+      }
       // Model text and SDK errors can contain JSON inside JSON strings. Decode complete
       // documents before redacting so escaped quotes cannot leak a credential suffix.
       // Preserve original formatting when recursive cleaning did not change any value.
-      const documentStart = /^[\s]*[\[{\"]/.test(result) ? 0 : result.search(/[\[{]/);
-      if (documentStart >= 0) {
-        let parsed: unknown;
-        try { parsed = JSON.parse(result.slice(documentStart)); } catch { /* ordinary text falls through */ }
-        if (parsed !== undefined) {
-          const cleaned = this.clean(parsed, ancestors);
-          const encoded = JSON.stringify(cleaned);
-          if (encoded !== JSON.stringify(parsed)) result = result.slice(0, documentStart) + encoded;
+      if (MAYBE_SENSITIVE_JSON.test(result) || this.hasJsonEscapableSecret) {
+        const documentStart = /^[\s]*[\[{\"]/.test(result) ? 0 : result.search(/[\[{]/);
+        if (documentStart >= 0) {
+          let parsed: unknown;
+          try { parsed = JSON.parse(result.slice(documentStart)); } catch { /* ordinary text falls through */ }
+          if (parsed !== undefined) {
+            const cleaned = this.clean(parsed, ancestors);
+            const encoded = JSON.stringify(cleaned);
+            if (encoded !== JSON.stringify(parsed)) result = result.slice(0, documentStart) + encoded;
+          }
         }
       }
       return result.replace(/\bBearer\s+[^\s"'<>]+/gi, 'Bearer [REDACTED]')
@@ -222,68 +290,148 @@ export class DiagnosticLog {
     return result;
   }
 
-  private withDatabase<T>(write: boolean, action: (database: DatabaseSync) => T, absent: () => T): T {
-    inspectPath(this.databasePath);
-    if (!write && !existsSync(this.databasePath)) return absent();
-    let created = false;
-    if (write) {
-      privateDirectory(this.root);
-      if (process.platform === 'win32' && !this.windowsAclApplied) {
-        // chmod(0700) alone does not restrict NTFS ACLs. Only this dedicated root is changed.
-        // A new protected ACL grants the current Windows SID inheritable access, with no broad inherited ACEs.
-        // Passing an encoded fixed script avoids PowerShell interpretation of user-supplied path text.
-        const encodedPath = Buffer.from(this.root, 'utf8').toString('base64');
-        const script = `$ErrorActionPreference='Stop'; $target=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedPath}')); `
-          + `$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User; if ($null -eq $sid) { throw 'Missing SID' }; `
-          + `$acl=[Security.AccessControl.DirectorySecurity]::new(); $acl.SetOwner($sid); $acl.SetAccessRuleProtection($true,$false); `
-          + `$rule=[Security.AccessControl.FileSystemAccessRule]::new($sid,[Security.AccessControl.FileSystemRights]::FullControl,`
-          + `[Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit',[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow); `
-          + `$acl.AddAccessRule($rule); [IO.Directory]::SetAccessControl($target,$acl); `
-          + `$actual=[IO.Directory]::GetAccessControl($target); if (!$actual.AreAccessRulesProtected) { throw 'ACL is not protected' }; `
-          + `foreach ($ace in $actual.Access) { if ($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -ne $sid.Value) { throw 'Unexpected access grant' } }`;
-        execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
-          { stdio: 'pipe', windowsHide: true, timeout: 15000 });
-        this.windowsAclApplied = true;
-      }
-      privateDirectory(join(this.root, 'calls'));
-      privateDirectory(join(this.root, 'events'));
-      try { const fd = openSync(this.databasePath, 'wx', 0o600); closeSync(fd); created = true; }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+  private prepareWriteStorage(): boolean {
+    const rootExisted = existsSync(this.root);
+    privateDirectory(this.root);
+    const rootKey = normalizePathKey(this.root);
+    if (!rootExisted) windowsAclAppliedRoots.delete(rootKey);
+    if (process.platform === 'win32' && !windowsAclAppliedRoots.has(rootKey)) {
+      // chmod(0700) alone does not restrict NTFS ACLs. Only this dedicated root is changed.
+      // A new protected ACL grants the current Windows SID inheritable access, with no broad inherited ACEs.
+      // Passing an encoded fixed script avoids PowerShell interpretation of user-supplied path text.
+      const encodedPath = Buffer.from(this.root, 'utf8').toString('base64');
+      const script = `$ErrorActionPreference='Stop'; $target=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedPath}')); `
+        + `$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User; if ($null -eq $sid) { throw 'Missing SID' }; `
+        + `$acl=[Security.AccessControl.DirectorySecurity]::new(); $acl.SetOwner($sid); $acl.SetAccessRuleProtection($true,$false); `
+        + `$rule=[Security.AccessControl.FileSystemAccessRule]::new($sid,[Security.AccessControl.FileSystemRights]::FullControl,`
+        + `[Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit',[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow); `
+        + `$acl.AddAccessRule($rule); [IO.Directory]::SetAccessControl($target,$acl); `
+        + `$actual=[IO.Directory]::GetAccessControl($target); if (!$actual.AreAccessRulesProtected) { throw 'ACL is not protected' }; `
+        + `foreach ($ace in $actual.Access) { if ($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -ne $sid.Value) { throw 'Unexpected access grant' } }`;
+      execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+        { stdio: 'pipe', windowsHide: true, timeout: 15000 });
+      windowsAclAppliedRoots.add(rootKey);
     }
+    privateDirectory(join(this.root, 'calls'));
+    privateDirectory(join(this.root, 'events'));
+    let created = false;
+    try { const fd = openSync(this.databasePath, 'wx', 0o600); closeSync(fd); created = true; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
     inspectPath(this.databasePath);
-    const stat = lstatSync(this.databasePath);
-    if (!stat.isFile() || stat.nlink !== 1) fail('诊断索引不是独立常规文件。');
+    return created;
+  }
+
+  private trackEntry(dbKey: string, entry: CachedDatabase): void {
+    if (this.persistent && !this.closed) entry.owners.add(this);
+    else scheduleAutoRelease(dbKey, entry);
+  }
+
+  private withDatabase<T>(write: boolean, action: (database: DatabaseSync) => T, absent: () => T): T {
+    const dbKey = normalizePathKey(this.databasePath);
+    inspectPath(this.databasePath);
+    if (!write && !existsSync(this.databasePath)) {
+      const stale = openDatabases.get(dbKey);
+      if (stale) closeCachedEntry(dbKey, stale);
+      return absent();
+    }
+    let existing = openDatabases.get(dbKey);
+    if (existing && (write && (existing.readOnly || !existsSync(this.databasePath)))) {
+      closeCachedEntry(dbKey, existing);
+      existing = undefined;
+    }
+    let created = false;
+    if (write && !existing?.initialized) created = this.prepareWriteStorage();
+    let stat = lstatSync(this.databasePath);
+    if (!stat.isFile() || stat.nlink !== 1) {
+      if (existing) closeCachedEntry(dbKey, existing);
+      fail('诊断索引不是独立常规文件。');
+    }
+    if (existing && (stat.dev !== existing.dev || stat.ino !== existing.ino || stat.birthtimeMs !== existing.birthtimeMs)) {
+      closeCachedEntry(dbKey, existing);
+      existing = undefined;
+      if (write) {
+        created = this.prepareWriteStorage();
+        stat = lstatSync(this.databasePath);
+        if (!stat.isFile() || stat.nlink !== 1) fail('诊断索引不是独立常规文件。');
+      }
+    }
+    if (existing) {
+      existing.inUse = true;
+      try {
+        if (write) existing.db.exec('BEGIN IMMEDIATE');
+        try {
+          const result = action(existing.db);
+          if (write) existing.db.exec('COMMIT');
+          this.trackEntry(dbKey, existing);
+          return result;
+        } catch (error) {
+          if (write) {
+            try { existing.db.exec('ROLLBACK'); } catch { closeCachedEntry(dbKey, existing); }
+          }
+          throw error;
+        }
+      } finally { existing.inUse = false; }
+    }
+    registerExitCleanup();
     const database = new DatabaseSync(this.databasePath, { readOnly: !write });
     try {
-      database.exec('PRAGMA busy_timeout=5000');
-      if (write) database.exec('BEGIN IMMEDIATE');
-      try {
+      if (write) {
+        database.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
+        database.exec('BEGIN IMMEDIATE');
+        try {
+          const version = Number(database.prepare('PRAGMA user_version').get()?.user_version);
+          const empty = version === 0 && Number(database.prepare("SELECT count(*) AS count FROM sqlite_master").get()?.count) === 0;
+          if (version === 0 && (created || stat.size === 0 || empty)) {
+            database.exec(`CREATE TABLE IF NOT EXISTS calls (call_id TEXT PRIMARY KEY, job_id TEXT, task_id TEXT, trace_id TEXT NOT NULL, record_json TEXT NOT NULL);
+              CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, call_id TEXT, job_id TEXT, task_id TEXT, trace_id TEXT NOT NULL, event_json TEXT NOT NULL);
+              CREATE INDEX IF NOT EXISTS calls_trace ON calls(trace_id);
+              CREATE INDEX IF NOT EXISTS calls_task ON calls(task_id);
+              CREATE INDEX IF NOT EXISTS calls_job ON calls(job_id);
+              CREATE INDEX IF NOT EXISTS events_trace ON events(trace_id);
+              CREATE INDEX IF NOT EXISTS events_call ON events(call_id);
+              CREATE INDEX IF NOT EXISTS events_job ON events(job_id);
+              CREATE INDEX IF NOT EXISTS events_task ON events(task_id);
+              PRAGMA user_version=1;`);
+          } else if (version !== VERSION) fail('诊断索引版本未知，已拒绝读取或迁移。');
+          // The implicit rowid suffix also serves ORDER BY rowid DESC for one key.
+          // Additive to existing v1 indexes; no call records or artifacts are rewritten.
+          database.exec(`CREATE INDEX IF NOT EXISTS ${CALIBRATION_INDEX}
+            ON calls(json_extract(record_json, '$.contextCalibration.key'))
+            WHERE json_extract(record_json, '$.status') = 'completed'
+              AND json_extract(record_json, '$.kind') = 'chat'
+              AND json_extract(record_json, '$.usageSource') = 'sdk-normalized'`);
+          const result = action(database);
+          database.exec('COMMIT');
+          const entry: CachedDatabase = {
+            db: database, readOnly: false, initialized: true,
+            dev: stat.dev, ino: stat.ino, birthtimeMs: stat.birthtimeMs,
+            owners: new Set(), inUse: false, releaseScheduled: false,
+          };
+          openDatabases.set(dbKey, entry);
+          this.trackEntry(dbKey, entry);
+          return result;
+        } catch (error) {
+          try { database.exec('ROLLBACK'); } catch { /* preserve the original classified error */ }
+          throw error;
+        }
+      } else {
+        database.exec('PRAGMA busy_timeout = 5000;');
         const version = Number(database.prepare('PRAGMA user_version').get()?.user_version);
-        const empty = version === 0 && write && Number(database.prepare("SELECT count(*) AS count FROM sqlite_master").get()?.count) === 0;
-        if (version === 0 && write && (created || stat.size === 0 || empty)) {
-          database.exec(`CREATE TABLE IF NOT EXISTS calls (call_id TEXT PRIMARY KEY, job_id TEXT, task_id TEXT, trace_id TEXT NOT NULL, record_json TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, call_id TEXT, job_id TEXT, task_id TEXT, trace_id TEXT NOT NULL, event_json TEXT NOT NULL);
-            CREATE INDEX IF NOT EXISTS calls_trace ON calls(trace_id);
-            CREATE INDEX IF NOT EXISTS calls_task ON calls(task_id);
-            CREATE INDEX IF NOT EXISTS calls_job ON calls(job_id);
-            CREATE INDEX IF NOT EXISTS events_trace ON events(trace_id);
-            CREATE INDEX IF NOT EXISTS events_call ON events(call_id);
-            CREATE INDEX IF NOT EXISTS events_job ON events(job_id);
-            CREATE INDEX IF NOT EXISTS events_task ON events(task_id);
-            PRAGMA user_version=1;`);
-        } else if (version !== VERSION) fail('诊断索引版本未知，已拒绝读取或迁移。');
-        // The implicit rowid suffix also serves ORDER BY rowid DESC for one key.
-        // Additive to existing v1 indexes; no call records or artifacts are rewritten.
-        if (write) database.exec(`CREATE INDEX IF NOT EXISTS ${CALIBRATION_INDEX}
-          ON calls(json_extract(record_json, '$.contextCalibration.key'))
-          WHERE json_extract(record_json, '$.status') = 'completed'
-            AND json_extract(record_json, '$.kind') = 'chat'
-            AND json_extract(record_json, '$.usageSource') = 'sdk-normalized'`);
+        if (version !== VERSION) fail('诊断索引版本未知，已拒绝读取或迁移。');
         const result = action(database);
-        if (write) database.exec('COMMIT');
+        const entry: CachedDatabase = {
+          db: database, readOnly: true, initialized: false,
+          dev: stat.dev, ino: stat.ino, birthtimeMs: stat.birthtimeMs,
+          owners: new Set(), inUse: false, releaseScheduled: false,
+        };
+        openDatabases.set(dbKey, entry);
+        this.trackEntry(dbKey, entry);
         return result;
-      } catch (error) { if (write) { try { database.exec('ROLLBACK'); } catch { /* preserve the original classified error */ } } throw error; }
-    } finally { database.close(); }
+      }
+    } catch (error) {
+      try { database.close(); } catch { /* ignore */ }
+      throw error;
+    }
   }
 
   private getCall(database: DatabaseSync, callId: string): DiagnosticCallRecord {
@@ -355,13 +503,18 @@ export class DiagnosticLog {
     const data = this.encode(entry, MAX_EVENT_BYTES);
     const safe = JSON.parse(data.toString()) as DiagnosticEvent;
     const file = join(this.root, 'events', `${entry.at.slice(0, 10)}.jsonl`);
+    const fileKey = normalizePathKey(file);
     inspectPath(file);
+    const existed = existsSync(file);
     const fd = openSync(file, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600);
     try {
-      if (!fstatSync(fd).isFile() || fstatSync(fd).nlink !== 1) fail('诊断事件文件类型或链接数量无效。');
-      chmodSync(file, 0o600);
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.nlink !== 1) fail('诊断事件文件类型或链接数量无效。');
+      if (!existed || !securedEventFiles.has(fileKey)) {
+        chmodSync(file, 0o600);
+        securedEventFiles.add(fileKey);
+      }
       appendFileSync(fd, Buffer.concat([data, Buffer.from('\n')]));
-      fsyncSync(fd);
     } finally { closeSync(fd); }
     database.prepare('INSERT INTO events(id,call_id,job_id,task_id,trace_id,event_json) VALUES (?,?,?,?,?,?)')
       .run(safe.id, safe.callId ?? null, safe.jobId ?? null, safe.taskId ?? null, safe.traceId, data.toString());

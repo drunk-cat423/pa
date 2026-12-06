@@ -30,7 +30,7 @@ import { outputLengthGuidance } from './output-length.js';
 import { compactResearchContext, researchContextReference, type ResearchContextReference } from './research-context.js';
 import { RESEARCH_MATERIAL_PREFIX, type MaterialReadParams } from './research-material-reader.js';
 import { DiagnosticLog, DiagnosticPersistenceError, type DiagnosticContext } from './diagnostics.js';
-import { ContextTokenEstimator, contextCalibrationKey, normalizedInputTokens, upgradeContextCalibration,
+import { ContextTokenEstimator, contextCalibrationKey, contextFootprint, normalizedInputTokens, upgradeContextCalibration,
   validContextCalibration, type ContextCalibration, type ContextFootprintCache } from './context-tokens.js';
 import { imageMetadata, imageTokenPayload, imageRequestFits, projectImagePayload, IMAGE_TOKENS, MAX_REQUEST_IMAGES, type ImageContent, type ImageProjection, type MessageImage } from './image-context.js';
 import { ImageAssetError } from './image-assets.js';
@@ -114,6 +114,7 @@ export function estimateContext(input: unknown, contextWindow: number, reservedO
 }
 
 export interface ConversationRuntime {
+  readonly contextWindow: number;
   prompt(text: string, metadata?: { runId: string; taskId?: string; conversationId?: string; conversationContext?: string; imageProjections?: ImageProjection[]; memoryContext?: string; memoryRefs?: MemoryRef[]; searchQuery?: string; fetchUrl?: string; companionTools?: CompanionToolContext }): Promise<string>;
   references(): readonly string[];
   resetContext(): void;
@@ -190,6 +191,7 @@ export async function openConversation(config: PaConfig, conversationId: string,
   options: { enableSearch?: boolean; enableTaskCoordinator?: boolean; contextCalibrationScope?: string; research?: ResearchRuntimeOptions } = {}): Promise<ConversationRuntime> {
   const { directory, release: releaseLock } = await acquireConversationLock(config.dataDir, conversationId);
   let session: AgentSession | undefined;
+  let diagnostics: DiagnosticLog | undefined;
   try {
     const researchPhase = options.research?.phase ?? 'write';
     const researchCollects = Boolean(options.research && researchPhase === 'collect');
@@ -271,7 +273,7 @@ export async function openConversation(config: PaConfig, conversationId: string,
     let requestTimedOut = false;
     let activeAbortController: AbortController | undefined;
     let agentSession: AgentSession;
-    const diagnostics = new DiagnosticLog(config.dataDir, [config.apiKey]);
+    const activeDiagnostics = diagnostics = new DiagnosticLog(config.dataDir, [config.apiKey], { persistent: true });
     let diagnosticContext: DiagnosticContext = { traceId: randomUUID(), conversationId };
     let pendingDiagnosticCall: string | undefined;
     let pendingCalibration: { callId: string; metadata: ContextCalibration } | undefined;
@@ -388,7 +390,7 @@ export async function openConversation(config: PaConfig, conversationId: string,
         answerGrounding=bound;
         currentSearch=bound?.freshness==='current_external' && !(researchIntent&&companionTools.research)
           ? searchEnabled?'pending':'unavailable':undefined;
-        if(bound) recordDiagnostic(()=>diagnostics.event(diagnosticContext,'prepare','answer.grounding_bound',
+        if(bound) recordDiagnostic(()=>activeDiagnostics.event(diagnosticContext,'prepare','answer.grounding_bound',
           {references:bound.references.map(ref=>ref.messageId),crossPersonExperience:bound.crossPersonExperience,freshness:bound.freshness},latestDiagnosticCall));
         if (!preparationReceipt.error && !(researchIntent && companionTools?.research)
           && (plan.progressText || plan.mode === 'professional' || plan.intent === 'research')) {
@@ -658,8 +660,8 @@ export async function openConversation(config: PaConfig, conversationId: string,
     // Prefer bounded metadata. Before the first v2 sample, upgrade a bounded set
     // of legacy fingerprints only from hash-verified, exactly matching requests.
     const recentCalls = recordDiagnostic(() => {
-      diagnostics.prepareCalibrationIndex();
-      return diagnostics.calibrationCalls(tokenEstimator.key, 100);
+      activeDiagnostics.prepareCalibrationIndex();
+      return activeDiagnostics.calibrationCalls(tokenEstimator.key, 100);
     });
     const calibrationCalls = recentCalls.filter(call => call.provider === model.provider && call.model === model.id
       && validContextCalibration(call.contextCalibration) && call.contextCalibration.key === tokenEstimator.key
@@ -672,7 +674,7 @@ export async function openConversation(config: PaConfig, conversationId: string,
         && call.requestRef.bytes > 0 && call.requestRef.bytes <= legacyBytes) {
         legacyBytes -= call.requestRef.bytes;
         try {
-          metadata = upgradeContextCalibration(metadata, diagnostics.artifact(call.callId, 'request')) ?? metadata;
+          metadata = upgradeContextCalibration(metadata, activeDiagnostics.artifact(call.callId, 'request')) ?? metadata;
         } catch (error) {
           // Optional migration cannot trust missing/corrupt artifacts. Keep the
           // original fingerprint; its normal matching rules still apply.
@@ -924,7 +926,7 @@ export async function openConversation(config: PaConfig, conversationId: string,
       if ((!researchCollects && providerCalls >= loop.maxModelCalls) || toolCalls >= loop.maxToolCalls) {
         return { block: true, reason: '本轮工具预算或权限已关闭，请直接回答。' };
       }
-      recordDiagnostic(() => diagnostics.event(diagnosticContext, 'tool', 'tool.started',
+      recordDiagnostic(() => activeDiagnostics.event(diagnosticContext, 'tool', 'tool.started',
         { tool: context.toolCall.name }, latestDiagnosticCall));
       return previousBeforeTool?.(context, signal);
     };
@@ -948,18 +950,20 @@ export async function openConversation(config: PaConfig, conversationId: string,
         throw new RequestError('当前模型协议尚未接通强制准备阶段，请使用已支持的OpenAI兼容接口。','error');
       }
       transformed = projectImagePayload(transformed, imageProjections);
-      const requestEstimate = estimatePayload(transformed);
+      const footprintCache: ContextFootprintCache = new Map();
+      const requestEstimate = estimatePayload(transformed, 0, footprintCache);
       if (!requestEstimate.fits) throw new Error('含工具结果的最终请求超过上下文窗口。');
       latestInputTokens = requestEstimate.inputTokens;
-      const calibration = tokenEstimator.metadata(transformed);
+      const footprint = contextFootprint(transformed, 2, footprintCache);
+      const calibration = footprint ? { version: 2 as const, key: tokenEstimator.key, footprint } : undefined;
       recordDiagnostic(() => {
-        pendingDiagnosticCall = diagnostics.startCall({ ...diagnosticContext, kind: 'chat',
+        pendingDiagnosticCall = activeDiagnostics.startCall({ ...diagnosticContext, kind: 'chat',
           provider: requestedModel.provider, model: requestedModel.id, phase: 'request',
           ...(calibration ? { contextCalibration: calibration } : {}) }, transformed);
         pendingCalibration = calibration ? { callId: pendingDiagnosticCall, metadata: calibration } : undefined;
         latestDiagnosticCall = pendingDiagnosticCall;
         partialDiagnosticResponse = undefined;
-        diagnostics.event(diagnosticContext, 'request', 'model.request_prepared',
+        activeDiagnostics.event(diagnosticContext, 'request', 'model.request_prepared',
           { stage: attributionReviewActive?'attribution_review':companionTools && !prepared ? 'prepare' : 'answer', requestNumber: providerCalls,
             contextKind: options.research ? 'research' : companionTools ? 'channel' : 'cli',
             contextWindow: model.contextWindow, cachePrefix: cachePrefixMetadata(transformed),
@@ -976,7 +980,7 @@ export async function openConversation(config: PaConfig, conversationId: string,
     const previousResponse = agentSession.agent.onResponse;
     agentSession.agent.onResponse = async (response, requestedModel) => {
       await previousResponse?.(response, requestedModel);
-      recordDiagnostic(() => diagnostics.event(diagnosticContext, 'response', 'model.response_headers',
+      recordDiagnostic(() => activeDiagnostics.event(diagnosticContext, 'response', 'model.response_headers',
         { httpStatus: response.status, providerRequestId: response.headers['x-request-id'] ?? response.headers['request-id'] ?? null }, latestDiagnosticCall));
     };
     agentSession.agent.subscribe(event => {
@@ -988,10 +992,10 @@ export async function openConversation(config: PaConfig, conversationId: string,
         clearTimeout(requestTimer);
         if (pendingDiagnosticCall) recordDiagnostic(() => {
           const id = pendingDiagnosticCall!;
-          diagnostics.saveResponse(id, assistantMessage);
+          activeDiagnostics.saveResponse(id, assistantMessage);
           const unknown = !['stop', 'length', 'toolUse'].includes(assistantMessage.stopReason)
             || requestTimedOut || Boolean(activeAbortController?.signal.aborted);
-          diagnostics.finishCall(id, unknown ? 'unknown' : 'completed', 'response', {
+          activeDiagnostics.finishCall(id, unknown ? 'unknown' : 'completed', 'response', {
             stopReason: assistantMessage.stopReason,
             ...(unknown ? {} : { usage: assistantMessage.usage, usageSource: 'sdk-normalized', billedUsage: null }),
           });
@@ -1008,7 +1012,7 @@ export async function openConversation(config: PaConfig, conversationId: string,
         }
       }
       if (event.type === 'message_end' && event.message.role === 'toolResult') {
-        recordDiagnostic(() => diagnostics.event(diagnosticContext, 'tool', 'tool.finished',
+        recordDiagnostic(() => activeDiagnostics.event(diagnosticContext, 'tool', 'tool.finished',
           { tool: event.message.role === 'toolResult' ? event.message.toolName : '',
             isError: event.message.role === 'toolResult' && event.message.isError }, latestDiagnosticCall));
       }
@@ -1023,6 +1027,7 @@ export async function openConversation(config: PaConfig, conversationId: string,
       await agentSession.abort();
     }
     return {
+      contextWindow: model.contextWindow,
       references: () => usedWebSearch ? [] : [...referenceUrls],
       info: () => ({
         conversationId, sessionId: agentSession.sessionId, sessionFile: agentSession.sessionFile,
@@ -1052,10 +1057,10 @@ export async function openConversation(config: PaConfig, conversationId: string,
               cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: 'toolUse', timestamp: Date.now() },
           { role: 'toolResult', toolCallId: 'prepare-reserve', toolName: 'prepare_turn', content: [{ type: 'text',
             text: ' '.repeat(toolResultMaxBytes) }], isError: false, timestamp: Date.now() }];
-        return (Object.keys(RESPONSE_MODE_PROMPTS) as ReplyMode[]).reduce((largest, mode) => {
-          const candidate = projectedEstimate(preparedMessages, true, true, mode, { ...controls, entries: [...controls.entries] }, footprintCache);
-          return candidate.inputTokens > largest.inputTokens ? candidate : largest;
-        }, initial);
+        // channelAnswerProtocol is identical across all three reply modes; only the
+        // trailing control block's mode string varies, where 'professional' is longest.
+        const candidate = projectedEstimate(preparedMessages, true, true, 'professional', controls, footprintCache);
+        return candidate.inputTokens > initial.inputTokens ? candidate : initial;
         } finally { imageProjections = previousProjections; }
       },
       recordedTurns: () => recordedTurnsFromEntries(manager.getBranch()),
@@ -1151,7 +1156,7 @@ export async function openConversation(config: PaConfig, conversationId: string,
             if(attributionCandidate!==undefined) {
               const checked=attributionReviewActive?parseAttributionReview(assistantText,attributionCandidate):undefined;
               answer=checked??UNCERTAIN_ATTRIBUTION_NOTICE;
-              recordDiagnostic(()=>diagnostics.event(diagnosticContext,'attribution','answer.attribution_checked',
+              recordDiagnostic(()=>activeDiagnostics.event(diagnosticContext,'attribution','answer.attribution_checked',
                 {attempted:attributionReviewActive,accepted:checked!==undefined},latestDiagnosticCall));
               groundedReplacement=true;
             }
@@ -1200,19 +1205,19 @@ export async function openConversation(config: PaConfig, conversationId: string,
             // crashed run remains interrupted rather than repeating the request.
             const answerEvidence = Buffer.byteLength(JSON.stringify(answer), 'utf8') < 240 * 1024
               ? { answer } : { answerOmittedReason: 'final_answer_exceeds_inline_evidence_limit' };
-            recordDiagnostic(() => diagnostics.event(diagnosticContext, 'answer', 'turn.completed',
+            recordDiagnostic(() => activeDiagnostics.event(diagnosticContext, 'answer', 'turn.completed',
               { modelCalls: providerCalls, toolCalls, inputSha256: createHash('sha256').update(text).digest('hex'),
                 ...answerEvidence, answerSha256: createHash('sha256').update(answer).digest('hex') }, latestDiagnosticCall));
             return answer;
           } catch (error) {
             if (!fatal && !(error instanceof DiagnosticPersistenceError)) recordDiagnostic(() => {
               if (pendingDiagnosticCall) {
-                if (partialDiagnosticResponse) diagnostics.saveResponse(pendingDiagnosticCall, partialDiagnosticResponse);
-                diagnostics.finishCall(pendingDiagnosticCall, 'unknown', 'request', { responseComplete: false });
+                if (partialDiagnosticResponse) activeDiagnostics.saveResponse(pendingDiagnosticCall, partialDiagnosticResponse);
+                activeDiagnostics.finishCall(pendingDiagnosticCall, 'unknown', 'request', { responseComplete: false });
                 pendingDiagnosticCall = undefined;
                 pendingCalibration = undefined;
               }
-              diagnostics.event(diagnosticContext, preparationError ? 'prepare' : 'answer', 'turn.failed',
+              activeDiagnostics.event(diagnosticContext, preparationError ? 'prepare' : 'answer', 'turn.failed',
                 { code: requestTimedOut ? 'timeout' : cancelRequested ? 'cancelled' : preparationError ? 'preparation_contract' : 'request_or_answer' }, latestDiagnosticCall);
             });
             // Billing/audit persistence failures remain fatal even if cancellation raced them.
@@ -1244,14 +1249,14 @@ export async function openConversation(config: PaConfig, conversationId: string,
             await abort();
             await active?.catch(() => {});
           } finally {
-            try { agentSession.dispose(); } finally { await releaseLock(); }
+            try { agentSession.dispose(); } finally { try { activeDiagnostics.close(); } finally { await releaseLock(); } }
           }
         })();
         return closePromise;
       },
     };
   } catch (error) {
-    try { session?.dispose(); } finally { await releaseLock(); }
+    try { session?.dispose(); } finally { try { diagnostics?.close(); } finally { await releaseLock(); } }
     throw error;
   }
 }
