@@ -5,9 +5,13 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {performance} from 'node:perf_hooks';
 import {ConversationStore } from '../dist/store.js';
+import {BackgroundMemory} from '../dist/auto-memory.js';
 import {acquireConversationLock} from '../dist/conversation-lock.js';
 import {DiagnosticLog} from '../dist/diagnostics.js';
+import {ReminderService} from '../dist/reminder-service.js';
 import {openConversation} from '../dist/runtime.js';
+import {TrendingService} from '../dist/trending-service.js';
+import {TrendingStore} from '../dist/trending-store.js';
 
 function fixture(t){
   const dir=mkdtempSync(join(tmpdir(),'pa-storage-efficiency-')),path=join(dir,'pa.sqlite');
@@ -68,6 +72,65 @@ test('批量历史读取保持1000条逐条查询结果并将SQL准备次数降�
   assert.equal(oldCalls,queryIds.length*3);
   assert.equal(newCalls,9,'1000 IDs require three batched reads for each of three chunks');
   console.log(`history-batch benchmark (local SQLite; 1000 requested rows): old=${oldCalls} prepare calls, ${oldTimes.map(n=>n.toFixed(1)).join('/')}ms; batch=${newCalls} prepare calls, ${newTimes.map(n=>n.toFixed(1)).join('/')}ms`);
+});
+
+test('热路径索引不升业务版本，空闲后台与提醒及Trending零写事务且1小时回执清理随假时钟触发',async t=>{
+  const f=fixture(t);
+  assert.equal(f.db.prepare('PRAGMA user_version').get().user_version,33);
+  assert.equal(f.db.prepare('PRAGMA temp_store').get().temp_store,2);
+  const indexes=new Set(f.db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map(r=>String(r.name)));
+  for(const name of [
+    'messages_conversation_ingest','messages_actor_sender_name','person_profile_pending_source',
+    'auto_memory_context_message_membership','auto_memory_recoveries_root','memory_topics_conversation',
+    'work_notifications_by_work',
+  ]) assert.ok(indexes.has(name),`missing index ${name}`);
+
+  const msgId=f.add();
+  const run=f.store.beginRun(f.room.id,'message 1','fixture-provider','fixture-model',[],{existingMessageId:msgId,eventId:'1',senderId:'alice',senderName:'Alice'});
+  const delivery=f.store.completeRun(run.id,'hello',undefined,undefined);
+  f.store.ackDelivery(delivery.deliveryId,'sent','out-1');
+  f.store.recordInbound(f.room.id,'named msg',{eventId:'2',senderId:'alice',senderName:'Alice',modelInputText:'named msg'});
+  const listed=f.store.listMessages('room',10,{channel:'qq',accountId:'fixture',roomType:'group',roomId:'room'});
+  assert.equal(listed.length,3);
+  assert.equal(listed[0].runStatus,'completed');
+  assert.equal(listed[1].replyToMessageId,undefined);
+  assert.equal(f.store.identityCard(f.room.id,'alice',{version:1,ownerBindings:[]}).displayName,'Alice');
+
+  const trendingStore=new TrendingStore(join(f.dir,'trending.sqlite'));
+  try{assert.equal(trendingStore.db.prepare('PRAGMA journal_mode').get().journal_mode,'wal');}finally{trendingStore.close();}
+
+  // Verify idle BackgroundMemory + ReminderService + TrendingService produce 0 write transactions over 1.2s.
+  let writes=0;
+  const origExec=f.db.exec.bind(f.db);
+  f.db.exec=(sql,...rest)=>{if(/BEGIN\s+IMMEDIATE/i.test(sql))writes++;return origExec(sql,...rest);};
+  assert.equal(f.store.autoMemory.reserveMaterialsIfDue(f.room.id,Date.now()),undefined);
+  assert.equal(writes,1,'initial material state initialization runs once');
+  writes=0;
+  for(let i=0;i<5;i++) assert.equal(f.store.autoMemory.reserveMaterialsIfDue(f.room.id,Date.now()),undefined);
+  assert.equal(writes,0,'idle reserveMaterialsIfDue skips BEGIN IMMEDIATE');
+
+  const route={channel:'qq',accountId:'fixture',roomType:'group',roomId:'room'};
+  let clock=1_700_000_000_000;
+  const config={cwd:f.dir,dataDir:f.dir,provider:'fixture',model:'fixture',apiKey:'offline',baseUrl:'http://127.0.0.1:1/v1',
+    contextWindow:32768,maxOutputTokens:1024,timeoutMs:2000,memory:{enabled:true,maxCalls:10,timeoutMs:1000},
+    trending:{enabled:true,groupIds:[route.roomId]}};
+  const mem=new BackgroundMemory(config,f.store.autoMemory,f.room.id,{extract:async()=>{throw new Error('unexpected');}});
+  const rem=new ReminderService(config,()=>[route],(_r,op)=>op(),async()=>({status:'rejected'}),e=>{throw e;},()=>clock);
+  const tr=new TrendingService(config,[route],()=>[route],(_r,op)=>op(),async()=>({status:'rejected'}),e=>{throw e;},{now:()=>clock,collector:async()=>{throw new Error('unexpected');},generator:async()=>{throw new Error('unexpected');}});
+  try {
+    mem.start();rem.start();tr.start();
+    await new Promise(r=>setTimeout(r,1200));
+    assert.equal(writes,0,'idle workers do not start SQLite write transactions');
+
+    // ReminderService throttles purgeExpiredReceipts to 1h and triggers when fake clock advances >= 1h.
+    f.db.prepare(`INSERT INTO work_delivery_receipts VALUES('w1','m1','k1','p1','h1','n1','sent','ext1',?,?)`).run(clock,clock+1000);
+    clock+=10_000;rem.poll();
+    assert.equal(f.db.prepare('SELECT count(*) n FROM work_delivery_receipts').get().n,1,'throttled within 1h');
+    clock+=3_600_000;rem.poll();
+    assert.equal(f.db.prepare('SELECT count(*) n FROM work_delivery_receipts').get().n,0,'purged once 1h elapsed');
+  } finally {
+    await mem.close();await rem.close();await tr.close();
+  }
 });
 
 test('诊断连接复用保持脱敏与删库重创安全，锁目录自动清理且运行时暴露常量窗口', async t => {

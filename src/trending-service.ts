@@ -20,7 +20,8 @@ class GenerationCleanupPending extends Error {}
 export class TrendingService {
   prepare(): void { if (this.enabled()) this.storage(); }
   private store:TrendingStore|undefined;
-  private timer:ReturnType<typeof setInterval>|undefined;
+  private timer:ReturnType<typeof setTimeout>|undefined;
+  private started=false;
   private closed=false;
   private fatal=false;
   private pending:Promise<void>|undefined;
@@ -46,12 +47,46 @@ export class TrendingService {
   }
   private enabled():boolean{return !this.closed&&!this.fatal&&this.config.trending?.enabled===true;}
   start():void {
-    if(!this.enabled()||this.timer)return;
+    if(!this.enabled()||this.started)return;
     try{this.storage();}catch(error){this.fail(error);return;}
-    this.timer=setInterval(()=>this.poll(),1000);this.timer.unref();this.poll();
+    this.started=true;
+    this.poll();
+  }
+  private nextWakeDelayMs():number {
+    const at=this.now(),date=dayAt(at),due=dueAt(date),pregenAt=due-5*60_000;
+    let earliest:number|undefined;
+    const consider=(candidate:number|undefined)=>{if(candidate!==undefined&&Number.isFinite(candidate))earliest=earliest===undefined?candidate:Math.min(earliest,candidate);};
+    if(at<pregenAt) {
+      consider(pregenAt);
+    } else if(at<due+TRENDING_CATCHUP_MS) {
+      const edition=this.store?.get(date);
+      if(!edition) consider(at+1_000);
+      else if(edition.state==='ready'&&at<due) consider(due);
+      else if(['pending','collect_failed','ready'].includes(edition.state)) consider(Math.max(at+1_000,edition.nextAttemptAt));
+      else consider(dueAt(dayAt(at+DAY))-5*60_000);
+    } else {
+      consider(dueAt(dayAt(at+DAY))-5*60_000);
+    }
+    if(this.store) consider(this.store.nextPendingWakeAt(at));
+    return earliest===undefined?30_000:Math.max(250,Math.min(30_000,earliest-at));
+  }
+  private scheduleNext(overrideDelayMs?:number):void {
+    clearTimeout(this.timer);
+    this.timer=undefined;
+    if(!this.started||!this.enabled())return;
+    let delay=overrideDelayMs;
+    if(delay===undefined) {
+      if(!this.mayRun()) delay=30_000;
+      else {
+        try{delay=this.nextWakeDelayMs();}
+        catch(error){this.fail(error);return;}
+      }
+    }
+    this.timer=setTimeout(()=>{this.timer=undefined;this.poll();},delay);
+    this.timer.unref();
   }
   poll():void {
-    if (!this.mayRun()) return;
+    if (!this.mayRun()) { if(this.started&&this.enabled())this.scheduleNext(); return; }
     if(!this.enabled()||this.pending)return;
     const at=this.now(),date=dayAt(at),due=dueAt(date);
     this.launch(async()=>{
@@ -68,10 +103,10 @@ export class TrendingService {
     });
   }
   private launch(operation:()=>Promise<void>):void {
-    this.pending=Promise.resolve().then(operation).catch(error=>this.fail(error)).finally(()=>{this.pending=undefined;});
+    this.pending=Promise.resolve().then(operation).catch(error=>this.fail(error)).finally(()=>{this.pending=undefined;if(this.started&&this.enabled())this.scheduleNext();});
   }
   private fail(error:unknown):void {
-    if(this.persistenceFailure(error)){if(this.fatal)return;this.fatal=true;this.lastCode='persistence_failed';if(this.timer)clearInterval(this.timer);this.timer=undefined;this.onError(error);}
+    if(this.persistenceFailure(error)){if(this.fatal)return;this.fatal=true;this.started=false;this.lastCode='persistence_failed';clearTimeout(this.timer);this.timer=undefined;this.onError(error);}
     else { // Unexpected program errors are observable feature failures, never chat shutdowns.
       this.lastCode='internal_error';
     }
@@ -222,12 +257,12 @@ export class TrendingService {
     const generated=edition?.date===today&&['generating','ready'].includes(edition.state);
     const nextRun=terminal||generated||at>=due+TRENDING_CATCHUP_MS?tomorrow:Math.max(due-300_000,at,edition?.nextAttemptAt??0);
     const nextSend=terminal||at>=due+TRENDING_CATCHUP_MS?tomorrow+300_000:Math.max(due,at,edition?.nextAttemptAt??0);
-    return {enabled:this.config.trending?.enabled===true,started:Boolean(this.timer),running:Boolean(this.pending),failed:this.fatal||Boolean(edition?.code??this.lastCode),
+    return {enabled:this.config.trending?.enabled===true,started:this.started,running:Boolean(this.pending),failed:this.fatal||Boolean(edition?.code??this.lastCode),
       ...(edition?{latestDate:edition.date,status,...(edition.digest?.degraded?{degraded:edition.digest.degraded}:{}),...(edition.recovery?{recovery:edition.recovery}:{})}:{}),...(this.lastCode??edition?.code?{errorCode:this.lastCode??edition?.code}:{}),
       nextDue:this.enabled()?new Date(Math.min(nextRun,nextSend)).toISOString():null,
       nextRunAt:this.enabled()?new Date(nextRun).toISOString():null,
       nextSendAt:this.enabled()?new Date(nextSend).toISOString():null};
   }
   async wait():Promise<void>{while(this.pending)await this.pending;}
-  async close():Promise<void>{if(this.closed)return;this.closed=true;this.abort.abort();if(this.timer)clearInterval(this.timer);this.timer=undefined;await this.wait();this.store?.close();this.store=undefined;}
+  async close():Promise<void>{if(this.closed)return;this.closed=true;this.started=false;this.abort.abort();clearTimeout(this.timer);this.timer=undefined;await this.wait();this.store?.close();this.store=undefined;}
 }

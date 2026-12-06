@@ -292,6 +292,17 @@ export interface MemoryExecutionScope {
   separateMaterialSteps?: boolean;
 }
 
+function isSqliteBusy(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth++) {
+    const candidate = current as { errcode?: unknown; code?: unknown; message?: unknown; cause?: unknown };
+    if (candidate.errcode === 5) return true;
+    if (typeof candidate.message === 'string' && /SQLITE_BUSY|database is locked/i.test(candidate.message)) return true;
+    current = candidate.cause;
+  }
+  return false;
+}
+
 /** One worker per conversation, independent of the chat Session and of other rooms. */
 export class BackgroundMemory {
   private readonly work = new Map<AutoMemoryPipeline, Promise<void>>();
@@ -304,7 +315,7 @@ export class BackgroundMemory {
   private readonly provider: MemoryProvider;
   private readonly budget: Budget;
   private lastError: string | undefined;
-  private readonly timer: ReturnType<typeof setInterval> | undefined;
+  private timer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly config: PaConfig, private readonly store: AutoMemoryStore,
     private readonly conversationId: string, provider?: MemoryProvider, private readonly scope?: MemoryExecutionScope,
@@ -319,16 +330,45 @@ export class BackgroundMemory {
     }
     this.provider = provider ?? createMemoryProvider(config);
     this.budget = sharedBudget(config);
-    if (config.memory?.enabled && !scope) {
-      this.timer = setInterval(() => {
-        try { this.start(); } catch {
-          this.lastError = '后台任务持久化巡检失败，工作器已停止。';
-          this.diagnosticFailed = true;
-          for (const controller of this.controllers) controller.abort();
+    if (config.memory?.enabled && !scope) this.scheduleNext();
+  }
+
+  private scheduleNext(overrideDelayMs?: number): void {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    if (this.closed || this.diagnosticFailed || !this.config.memory?.enabled || this.scope) return;
+    let delay = overrideDelayMs;
+    if (delay === undefined) {
+      if (!this.mayRun()) {
+        delay = 30_000;
+      } else {
+        try {
+          delay = typeof this.store.nextWakeDelayMs === 'function' ? this.store.nextWakeDelayMs(this.conversationId) : 30_000;
+        } catch (error) {
+          if (isSqliteBusy(error)) delay = 1_000;
+          else {
+            this.lastError = '后台任务持久化巡检失败，工作器已停止。';
+            this.diagnosticFailed = true;
+            for (const controller of this.controllers) controller.abort();
+            return;
+          }
         }
-      }, 1000);
-      this.timer.unref();
+      }
     }
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      try { this.start(); } catch (error) {
+        if (isSqliteBusy(error)) { this.scheduleNext(1_000); return; }
+        this.lastError = '后台任务持久化巡检失败，工作器已停止。';
+        this.diagnosticFailed = true;
+        for (const controller of this.controllers) controller.abort();
+      }
+    }, delay);
+    this.timer.unref();
+  }
+
+  wake(reason?: 'count' | 'capacity', excludeMessageId?: string): void {
+    this.start(reason, excludeMessageId);
   }
 
   info(pipeline?: AutoMemoryPipeline) {
@@ -344,27 +384,36 @@ export class BackgroundMemory {
   }
 
   start(reason?: 'count' | 'capacity', excludeMessageId?: string): void {
-    if (this.closed || this.diagnosticFailed || !this.config.memory?.enabled || !this.mayRun()) return;
+    if (this.closed || this.diagnosticFailed || !this.config.memory?.enabled) return;
+    if (!this.mayRun()) { this.scheduleNext(); return; }
     if (this.scope && (reason !== undefined || excludeMessageId !== undefined)) throw new Error('回填执行不能预约新的整理或压缩任务。');
     if (!this.scope) {
-      this.store.reserveRecoveryJobs(this.conversationId);
-      if (reason === 'capacity') this.store.reserveCompressionBatch(this.conversationId, excludeMessageId);
-      this.store.reserveMaterialsIfDue(this.conversationId);
+      try {
+        this.store.reserveRecoveryJobs(this.conversationId);
+        if (reason === 'capacity') this.store.reserveCompressionBatch(this.conversationId, excludeMessageId);
+        this.store.reserveMaterialsIfDue(this.conversationId);
+      } catch (error) {
+        if (isSqliteBusy(error)) { this.scheduleNext(1_000); return; }
+        throw error;
+      }
     }
-    const pipelines = this.scope ? [this.scope.pipeline] : ['compression', 'materials', 'legacy'] as const;
+    const hasLegacy = typeof this.store.hasQueuedLegacyJob !== 'function' || this.store.hasQueuedLegacyJob(this.conversationId);
+    const pipelines: readonly AutoMemoryPipeline[] = this.scope ? [this.scope.pipeline]
+      : hasLegacy ? ['compression', 'materials', 'legacy'] : ['compression', 'materials'];
     for (const pipeline of pipelines) if (!this.work.has(pipeline)) {
       const work = this.run(pipeline).catch(error => {
         this.lastError = memoryFailure(error, 'worker');
         this.pipelineErrors.set(pipeline, this.lastError);
+        if (isSqliteBusy(error)) return;
         this.diagnosticFailed = true;
         for (const controller of this.controllers) controller.abort();
       })
         // run() drains claimable work itself. A concurrent arrival or expired
-        // lease is picked up by start()/the timer; no full historical status
-        // aggregation is needed after an empty poll.
-        .finally(() => { this.work.delete(pipeline); });
+        // lease is picked up by start()/wake() or the computed timer.
+        .finally(() => { this.work.delete(pipeline); this.scheduleNext(); });
       this.work.set(pipeline, work);
     }
+    this.scheduleNext();
   }
 
   retry(jobId: string): void {
@@ -632,7 +681,7 @@ export class BackgroundMemory {
               phase, { failure: memoryFailure(error, phase) });
           }
         } catch (diagnosticError) { failure = diagnosticError; }
-        if (failure instanceof DiagnosticPersistenceError || failure instanceof MemoryStatePersistenceError) this.diagnosticFailed = true;
+        if (!isSqliteBusy(failure) && (failure instanceof DiagnosticPersistenceError || failure instanceof MemoryStatePersistenceError)) this.diagnosticFailed = true;
         this.lastError = failure instanceof MemoryStatePersistenceError ? `后台整理失败；${memoryFailure(failure,phase)}`
           : this.diagnosticFailed ? '后台整理失败；[diagnostic_persistence] 诊断持久化失败，当前工作器已停止。'
           : `后台整理失败；${memoryFailure(error, phase)}`;
@@ -881,7 +930,8 @@ export class BackgroundMemory {
 
   async close(): Promise<void> {
     this.closed = true;
-    clearInterval(this.timer);
+    clearTimeout(this.timer);
+    this.timer = undefined;
     for (const controller of this.controllers) controller.abort();
     await Promise.allSettled([...this.work.values()]);
   }

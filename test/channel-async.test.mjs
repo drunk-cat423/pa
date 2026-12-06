@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { ChannelHarness, channelConversationKey } from '../dist/channel-harness.js';
+import { QQChannel } from '../dist/qq-channel.js';
 import { ConversationStore } from '../dist/store.js';
 import { downgradeSchema30 } from './fixtures/legacy-schema.mjs';
 import { conversationMessages, isPreparationRequest, preparationDelta, totalModelCalls } from './fixtures/turn-preparation.mjs';
@@ -205,4 +206,81 @@ test('损坏canonical JSONL不阻止新聊天或其它房间启动',async t=>{
   assert.equal(await h.handle(f.message('safe','正常问题',{route:f.other})),'sent');
   assert.equal(await h.handle(f.message('old-bad','旧文件损坏的房间仍正常')),'sent');
   assert.equal(f.totalCalls(),4);
+});
+
+test('QQChannel 并发令牌去重、退避重连超过5次且2次RESUME失败后回退IDENTIFY，明确鉴权失败仍停止',async()=>{
+  let tokenCalls=0,now=1_000_000,authFail=false;
+  const sentOpcodes=[],statuses=[],sockets=[];
+  let releaseToken;const tokenGate=new Promise(r=>{releaseToken=r;});
+  const listenersList=[];
+  const makeChannel=(appId='app')=>new QQChannel({appId,clientSecret:'secret'},{
+    onMessage(){},
+    onStatus(s){statuses.push(s);},
+  },{
+    now:()=>now,
+    setTimeout:(fn,delay)=>setTimeout(fn,delay>=20_000?delay:1),
+    clearTimeout:(id)=>clearTimeout(id),
+    setInterval:(fn,_ms)=>setInterval(fn,60_000),
+    clearInterval:(id)=>clearInterval(id),
+    fetch:async(url)=>{
+      if(url.endsWith('/app/getAppAccessToken')){
+        if(authFail)return new Response(JSON.stringify({code:401}),{status:401});
+        tokenCalls++;
+        if(tokenCalls===1)await tokenGate;
+        return Response.json({access_token:`tok-${tokenCalls}`,expires_in:90});
+      }
+      if(url.endsWith('/gateway/bot'))return Response.json({url:'wss://api.bot.qq.com/ws'});
+      return Response.json({id:'msg-1'});
+    },
+    webSocketFactory:()=>{
+      const listeners=new Map();
+      listenersList.push(listeners);
+      const sock={readyState:1,addEventListener(name,fn){listeners.set(name,fn);},send(raw){sentOpcodes.push(JSON.parse(raw));},close(){}};
+      sockets.push(sock);
+      return sock;
+    },
+  });
+
+  const ch=makeChannel();
+  const startPromise=ch.start();
+  await new Promise(r=>setTimeout(r,5));
+  assert.equal(tokenCalls,1,'in-flight getToken deduplicates concurrent callers');
+  releaseToken();
+  await new Promise(r=>setTimeout(r,10));
+  const emit=(idx,payload)=>listenersList[idx].get('message')({data:JSON.stringify(payload)});
+  emit(0,{op:10,d:{heartbeat_interval:30_000}});
+  await new Promise(r=>setTimeout(r,5));
+  assert.equal(sentOpcodes[0].op,2,'initial connect sends IDENTIFY');
+  emit(0,{op:0,s:1,t:'READY',d:{user:{id:'bot-1'},session_id:'sess-1'}});
+  await startPromise;
+
+  // Concurrent send() calls share cached token (expires_in=90 -> 90s - 60s = 30s valid window, no double -60s).
+  const route={channel:'qq',accountId:'app',roomType:'private',roomId:'u1'};
+  await Promise.all([
+    ch.send({route,text:'a',deliveryMode:'active'}),
+    ch.send({route,text:'b',deliveryMode:'active'}),
+  ]);
+  assert.equal(tokenCalls,1,'90s token is valid at t=0 without double 60s subtraction');
+
+  // Simulate 6 transient disconnects + 2 consecutive RESUME failures -> falls back to IDENTIFY without connection_failed.
+  for(let i=0;i<6;i++){
+    const idx=sockets.length-1;
+    listenersList[idx].get('close')({code:1006});
+    await new Promise(r=>setTimeout(r,15));
+    const nextIdx=sockets.length-1;
+    emit(nextIdx,{op:10,d:{heartbeat_interval:30_000}});
+    await new Promise(r=>setTimeout(r,5));
+  }
+  assert.ok(!statuses.includes('connection_failed'),'transient disconnects >5 do not kill daemon');
+  // First 2 reconnects try op:6 (RESUME), then after 2 consecutive RESUME failures, falls back to op:2 (IDENTIFY).
+  assert.equal(sentOpcodes[1].op,6);
+  assert.equal(sentOpcodes[2].op,6);
+  assert.equal(sentOpcodes[3].op,2,'falls back to IDENTIFY after 2 consecutive RESUME failures');
+  ch.close();
+
+  // Explicit 401 auth error stops immediately with connection_failed.
+  authFail=true;
+  const authCh=makeChannel('bad-app');
+  await assert.rejects(authCh.start(),/QQ channel closed/);
+  assert.equal(statuses.at(-1),'connection_failed');
 });

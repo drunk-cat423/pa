@@ -596,6 +596,18 @@
       "name": "idle QQTaskRouter does not invoke serializeOutput when no delivery is pending and tolerates transient SQLITE_BUSY",
       "basis": "incident",
       "reason": "空闲时每 100ms 调用 serializeOutput 抢占 ChannelHarness.outputs 锁并吞掉所有者进度回执，且偶发 SQLITE_BUSY 不应直接永久关闭协调器。"
+    },
+    {
+      "file": "test/storage-efficiency.test.mjs",
+      "name": "热路径索引不升业务版本，空闲后台与提醒及Trending零写事务且1小时回执清理随假时钟触发",
+      "basis": "incident",
+      "reason": "空闲期每秒轮询产生大量SQLite写事务且热路径缺少索引导致扫描放大；确保索引补齐、空闲零写及1小时节流兼容假时钟。"
+    },
+    {
+      "file": "test/channel-async.test.mjs",
+      "name": "QQChannel 并发令牌去重、退避重连超过5次且2次RESUME失败后回退IDENTIFY，明确鉴权失败仍停止",
+      "basis": "incident",
+      "reason": "瞬断5次/15.5秒即强杀守护进程、RESUME失败不回退IDENTIFY及并发getToken重复请求与双倍60秒过期扣减。"
     }
   ]
 }
