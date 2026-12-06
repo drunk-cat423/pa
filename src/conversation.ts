@@ -120,6 +120,7 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
   // The lock serializes this conversation; Pi itself is an ephemeral executor.
   const runtime = await openConversation(config, conversationKey, { enableSearch: Boolean(route), enableTaskCoordinator: Boolean(options.taskToolContext), contextCalibrationScope: conversationKey });
   let store: ConversationStore | undefined;
+  let diagnostics: DiagnosticLog | undefined;
   let broken = false;
   function persist<T>(operation: () => T, input = ''): T {
     try { return operation(); } catch (error) {
@@ -137,12 +138,12 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
     store = openedStore;
     const conversation = persist(() => openedStore.ensureConversation(conversationKey, '', route));
     if (options.persons !== undefined) persist(() => openedStore.configurePersons(options.persons!));
-    const diagnostics = new DiagnosticLog(config.dataDir, [config.apiKey]);
+    const activeDiagnostics = diagnostics = new DiagnosticLog(config.dataDir, [config.apiKey], { persistent: true });
     persist(() => openedStore.markPendingUncertain(conversation.id));
     for (const run of persist(() => openedStore.unfinishedRuns(conversation.id))) {
       // Only a validated final answer can complete a crashed run. Provider/tool
       // responses alone do not establish that application validation finished.
-      const evidence = diagnostics.events({ traceId: run.id, limit: 10000 }).filter(event =>
+      const evidence = activeDiagnostics.events({ traceId: run.id, limit: 10000 }).filter(event =>
         event.event === 'turn.completed' && event.runId === run.id && event.conversationId === conversation.id);
       const answer = evidence.length === 1 ? evidence[0]!.details?.answer : undefined;
       const answerHash = evidence.length === 1 ? evidence[0]!.details?.answerSha256 : undefined;
@@ -235,7 +236,7 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
       addSelfProfile(sourceMessageId, content) {
         manageable();
         persist(() => openedStore.autoMemory.selfProfile.addPending(sourceMessageId, content,
-          selfProfileBudget(runtime.estimate('').contextWindow)), content);
+          selfProfileBudget(runtime.contextWindow)), content);
       },
       memoryStatus: () => background.info(),
       retryMemoryJob: jobId => background.retry(jobId),
@@ -372,16 +373,22 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
                 sourceRange?: { startOrdinal: number; endOrdinal: number };
                 facts?: {personId:string;content:string;sourceType:string;messageIds:string[]}[] }[] } = {
               roomMemories: [], profiles: [], topicRetrieval: topics.status, topics: [] };
-            const cap = Math.max(0, Math.min(10000, Math.floor(runtime.estimate('').contextWindow * 0.25)) - Buffer.byteLength(MEMORY_PREFIX));
+            const cap = Math.max(0, Math.min(10000, Math.floor(runtime.contextWindow * 0.25)) - Buffer.byteLength(MEMORY_PREFIX));
             const fits = () => Buffer.byteLength(JSON.stringify(payload), 'utf8') <= cap;
             const labeledFact = (record: SharedFactContext) => ({...record,
               sourceSpeaker:record.sourceSpeaker?labeledPerson(record.sourceSpeaker):null,
               subjects:record.subjects.map(labeledPerson),excludedSubjects:record.excludedSubjects.map(labeledPerson)});
             // Pending notes are injected first so explicit corrections are not
             // displaced by an older archived profile. Evidence stays in SQLite.
-            for (let index = 0; index < 200; index++) for (const profile of profiles) {
-              const notes = [...profile.facts.map(fact => ({ ...fact, section: 'archived' as const })),
-                ...(profile.pending ?? []).map(note => ({ ...note, section: 'pending' as const }))];
+            const preparedProfiles = profiles.map(profile => ({
+              profile,
+              notes: [
+                ...profile.facts.map(fact => ({ ...fact, section: 'archived' as const })),
+                ...(profile.pending ?? []).map(note => ({ ...note, section: 'pending' as const })),
+              ],
+            }));
+            const maxNotes = Math.min(200, preparedProfiles.reduce((max, entry) => Math.max(max, entry.notes.length), 0));
+            for (let index = 0; index < maxNotes; index++) for (const { profile, notes } of preparedProfiles) {
               const fact = notes[notes.length - 1 - index];
               if (!fact) continue;
               let selected = payload.profiles.find(item => item.personId === profile.personId);
@@ -547,7 +554,7 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
                 ...(options.taskToolContext ? { tasks: options.taskToolContext(run.inputMessageId, inputExternal.senderId, text, Boolean(imageProjections.length)) } : {}),
                 prepareTurn: (plan: import('./turn-plan.js').TurnPlan) => persist(()=>openedStore.prepareTurn(
                   conversation.id,run.inputMessageId,plan,policy,inputExternal.mentionedSenderIds,
-                  selfProfileBudget(runtime.estimate('').contextWindow)),text),
+                  selfProfileBudget(runtime.contextWindow)),text),
                 readHistory: params => persist(() => openedStore.readHistory(conversation.id, run.inputMessageId, params), text),
                 readImage: imageId => {
                   const image = persist(() => openedStore.accessibleImage(conversation.id,imageId));
@@ -600,7 +607,7 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
         })().catch(error => {
           if (!runStarted && error instanceof RequestError) {
             const taskId = external?.taskId;
-            diagnostics.event({ traceId: taskId ?? randomUUID(), conversationId: conversation.id,
+            activeDiagnostics.event({ traceId: taskId ?? randomUUID(), conversationId: conversation.id,
               ...(taskId ? { taskId } : {}) }, 'prepare', 'turn.preflight_failed',
             { code: error.kind, reason: safeMessage(error, config, text) });
           }
@@ -628,14 +635,16 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
             await Promise.all([runtime.abort(), ...[...taskRuntimes].map(task => task.abort())]);
           } finally {
             await Promise.allSettled([...(active ? [active] : []), ...tasks]);
-            try { await runtime.close(); } finally { persist(() => openedStore.close()); }
+            try { await runtime.close(); } finally {
+              try { activeDiagnostics.close(); } finally { persist(() => openedStore.close()); }
+            }
           }
         })();
         return closePromise;
       },
     };
   } catch (error) {
-    try { await runtime.close(); } finally { store?.close(); }
+    try { await runtime.close(); } finally { try { diagnostics?.close(); } finally { store?.close(); } }
     throw error;
   }
 }

@@ -11,6 +11,7 @@ import { MemoryError } from '../memory-types.js';
 import { TaskDeliveryStore } from './delivery-store.js';
 import { TaskDeliveryWorker, type ChannelDeliveryPart } from './delivery.js';
 import { createTaskExecutionHost, TASK_TEXT_CAPABILITY, TASK_TEXT_RESULT_FORMAT, type TaskTextGenerator } from './execution-host.js';
+import { PROJECT_READ_CAPABILITY } from './codex-read-adapter.js';
 import { inImmediateTransaction } from './schema.js';
 import { TaskCoordinatorError, TaskCoordinatorStore, type TaskReceipt } from './store.js';
 
@@ -23,6 +24,10 @@ const taskCommand = /^\/task(?:\s+([\s\S]*))?$/u;
 const taskIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const sourceKeyPattern = /^qq-task:[a-f0-9]{64}$/;
 const explicitDispatch = /后台|委派|派给|交给|开(?:个|一项|\s*个)?任务|建(?:个|一项|\s*个)?任务/u;
+const asksCodex = /(?:让|请|用|交给|派给|委派|调用|叫|ask\s+|have\s+|use\s+)\s*Codex\b|^\s*Codex\b/iu;
+const readIntent = /分析|检查|查看|看[看下]|看一[下眼]|阅读|读一读|审查|梳理|解释|说明|了解|inspect|review|analy[sz]e|explain/iu;
+// Reject direct requests to act while allowing questions such as “解释如何部署”.
+const actionRequest = /(?:^|[，。；,;]|顺便|并且?|然后)\s*(?:(?:请|帮我|直接|再|先|马上)\s*)*(?:修改|修复|重写|删除|提交|合并|推送|部署|上线|运行|执行|(?:把|将).{1,40}(?:改成|改为|改了|部署|上线)|(?:edit|fix|deploy|push|run|commit|merge)\b)/iu;
 const state = {
   queued: '排队中', waiting_input: '等待补充材料', waiting_dependency: '等待前置任务',
   running: '正在处理', reconciling: '正在核对执行结果', closed: '已结案',
@@ -272,6 +277,28 @@ export class QQTaskRouter {
     return '已接下后台' + this.formatReceipt(receipt) + '。完成后会发到这条私聊。用 /task 查询 ' + this.displayId(receipt.taskId) + ' 可查进度。';
   }
 
+  private analyze(sourceId: string, project: unknown, goal: string): string {
+    const config = this.config.codexRead;
+    if (!config || !this.configured) throw new MemoryError('当前未启用 Codex 项目分析。');
+    if (actionRequest.test(goal)) throw new MemoryError('当前 Codex 只支持只读分析，请写明希望了解的问题。');
+    if (typeof project !== 'string' || !Object.hasOwn(config.projects, project)) {
+      throw new MemoryError('请指定已登记的项目：' + Object.keys(config.projects).sort().join('、') + '。');
+    }
+    const { key, deadlineAt } = this.source(sourceId);
+    const existing = this.store!.lookupRequest(this.owner, key);
+    const previous = existing && this.store!.status(this.owner, existing.taskId, existing.revision);
+    // A configuration refresh can move the pin between delivery of the same QQ event.
+    const pin = previous?.spec.capability === PROJECT_READ_CAPABILITY && previous.spec.materials[0] === project
+      ? previous.spec : undefined;
+    const commit = pin?.materials[1] ?? config.projects[project]!;
+    const receipt = this.store!.submit(this.owner, key, {
+      goal, capability: PROJECT_READ_CAPABILITY, materials: [project, commit], deadlineAt: pin?.deadlineAt ?? deadlineAt, budget: 1,
+      inputFormats: [], outputFormats: [TASK_TEXT_RESULT_FORMAT], requiredArtifactFormats: [TASK_TEXT_RESULT_FORMAT],
+    });
+    return '已接下 Codex 只读分析' + this.formatReceipt(receipt) + '。项目 ' + project + '，提交 ' + commit
+      + '。完成后会把分析报告发到这条私聊。用 /task 查询 ' + this.displayId(receipt.taskId) + ' 可查进度。';
+  }
+
   private status(taskId: string, revision?: number): string {
     if (!this.store || !this.deliveryStore || this.failed) throw new MemoryError('后台任务服务暂不可用。');
     const status = this.store.status(this.owner, taskId, revision);
@@ -282,6 +309,7 @@ export class QQTaskRouter {
     const files = result?.artifacts.map(item => item.reference + (item.available ? '' : '（暂不可领取）')).join('、');
     return [
       this.formatReceipt(status) + ' · ' + label(status.conclusion?.status ?? status.phase),
+      ...(status.spec.capability === PROJECT_READ_CAPABILITY ? ['Codex 只读分析：项目 ' + status.spec.materials[0] + '，提交 ' + status.spec.materials[1] + '。'] : []),
       ...(!this.configured && status.phase !== 'closed' ? ['后台执行当前已暂停。'] : []),
       ...(status.cancelRequestedAt !== undefined && status.phase !== 'closed' ? ['已请求取消，等待确认。'] : []),
       ...(status.conclusion ? [[...safeText(status.conclusion.summary)].slice(0, 650).join('')] : []),
@@ -291,6 +319,9 @@ export class QQTaskRouter {
   }
 
   private revise(sourceId: string, taskId: string, revision: number, goal: string): string {
+    if (this.store?.status(this.owner, taskId, revision)?.spec.capability === PROJECT_READ_CAPABILITY) {
+      throw new MemoryError('当前只读分析请用 /task 分析 提交新的问题。');
+    }
     const { key, deadlineAt } = this.source(sourceId);
     const receipt = this.store!.revise(this.owner, key, taskId, revision, goal, { deadlineAt });
     return '已接下' + this.formatReceipt(receipt) + '的续办。完成后会发到这条私聊。';
@@ -342,10 +373,18 @@ export class QQTaskRouter {
         return this.status(this.requiredId(id), version === undefined ? undefined : requiredVersion(version));
       }
       if (!this.configured) return '后台任务当前只开放查询。用 /task 查询 查看任务，用 /task 历史 查看已配置的旧任务。';
-      if (message.images?.length || message.imageSources?.length) return '目前的后台文字任务只处理文字要求，请把所需信息写在消息里。';
+      if (message.images?.length || message.imageSources?.length) return '后台任务只接收文字要求，请把所需信息写在消息里。';
+      if (action === '分析') {
+        const [, project, question] = /^(\S+)\s+([\s\S]+)$/u.exec(args) ?? [];
+        if (!question) return '用法：/task 分析 <已登记项目> <问题>';
+        return this.analyze(sourceId, project, requiredGoal(question));
+      }
       switch (action) {
         case '新建':
-        case '发起': return this.queue(sourceId, requiredGoal(args), 'markdown');
+        case '发起':
+          if (asksCodex.test(args)) throw new MemoryError(this.config.codexRead
+            ? '需要 Codex 查项目时，请用 /task 分析 <已登记项目> <问题>。' : '当前未启用 Codex 项目分析。');
+          return this.queue(sourceId, requiredGoal(args), 'markdown');
         case '续办': return this.revise(sourceId, this.requiredId(id), requiredVersion(version), requiredGoal(goal));
         case '取消': {
           if (goal) return usage;
@@ -357,7 +396,7 @@ export class QQTaskRouter {
         case '重领':
           if (goal) return usage;
           return this.reclaim(sourceId, this.requiredId(id), requiredVersion(version));
-        default: return usage;
+        default: return this.config.codexRead ? usage + '\n/task 分析 <已登记项目> <问题>' : usage;
       }
     } catch (error) { return businessError(error).message; }
   }
@@ -376,13 +415,23 @@ export class QQTaskRouter {
   private execute(name: TaskToolName, params: unknown, sourceId: string, currentText: string, hasImages: boolean) {
     if (!params || typeof params !== 'object' || Array.isArray(params)) throw new MemoryError('任务参数无效。');
     const input = params as Record<string, unknown>;
-    const fields = { delegate_task: ['prompt', 'delivery'], continue_coding_task: ['id', 'revision', 'prompt'],
+    const fields = { analyze_project: ['project'], delegate_task: ['prompt', 'delivery'], continue_coding_task: ['id', 'revision', 'prompt'],
       coding_status: ['id', 'revision'], send_coding_result: ['id', 'revision'] }[name];
     if (!fields || Object.keys(input).some(key => !fields.includes(key))) throw new MemoryError('任务参数包含未允许字段。');
     if (name === 'coding_status') return { status: this.status(this.requiredId(input.id),
       input.revision === undefined ? undefined : requiredVersion(input.revision)) };
     if (hasImages) throw new MemoryError('后台文字任务只处理文字要求。');
+    if (name === 'analyze_project') {
+      if (!asksCodex.test(currentText) || !readIntent.test(currentText)) {
+        throw new MemoryError('需要本人当前消息明确请 Codex 只读分析某个登记项目。');
+      }
+      const requested: readonly string[] = currentText.match(/[A-Za-z0-9._/\\:-]+/g) ?? [];
+      const names = Object.keys(this.config.codexRead?.projects ?? {}).filter(name => requested.includes(name));
+      if (names.length !== 1 || names[0] !== input.project) throw new MemoryError('请在当前消息中明确写出一个登记项目名。');
+      return { saved: true, confirmation: this.analyze(sourceId, names[0], requiredGoal(currentText)) };
+    }
     if (name === 'delegate_task') {
+      if (asksCodex.test(currentText)) throw new MemoryError('后台文字任务不能代替 Codex 读取项目。');
       if (!explicitDispatch.test(currentText)) throw new MemoryError('需由本人当前私聊明确交给后台处理。也可用 /task 新建。');
       if (input.delivery !== undefined && input.delivery !== 'markdown' && input.delivery !== 'text') {
         throw new MemoryError('交付格式需为 markdown 或 text。');
