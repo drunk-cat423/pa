@@ -584,6 +584,18 @@
       "name": "read worker returns the saved report after restart without a second CLI start",
       "basis": "critical",
       "reason": "跨重启重新提交同一请求不可二次启动 CLI；变更内容的同键请求不得覆盖已保存结果。"
+    },
+    {
+      "file": "test/task-coordinator-p4.test.mjs",
+      "name": "omitted allowPartial closes dependent task with dependency_failed when prerequisite ends partial",
+      "basis": "critical",
+      "reason": "省略 allowPartial 在库中存为 NULL，closeFailedDependencies 原写 d.allow_partial = 0 导致前置 partial 时下游任务永久卡在 waiting_dependency。"
+    },
+    {
+      "file": "test/task-coordinator-p6.test.mjs",
+      "name": "idle QQTaskRouter does not invoke serializeOutput when no delivery is pending and tolerates transient SQLITE_BUSY",
+      "basis": "incident",
+      "reason": "空闲时每 100ms 调用 serializeOutput 抢占 ChannelHarness.outputs 锁并吞掉所有者进度回执，且偶发 SQLITE_BUSY 不应直接永久关闭协调器。"
     }
   ]
 }

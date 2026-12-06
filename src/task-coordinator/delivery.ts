@@ -2,6 +2,7 @@ import { validChannelRoute } from './delivery-store.js';
 import type {
   ChannelRoute, DeliveryPart, DeliveryReceipt, DeliverySource, TaskDeliveryStore,
 } from './delivery-store.js';
+import { isTransientSqliteBusy } from './schema.js';
 
 export interface ChannelDeliveryPart extends DeliveryPart, DeliverySource {
   readonly route: ChannelRoute;
@@ -33,6 +34,7 @@ export class TaskDeliveryWorker {
   private readonly active = new Set<Promise<boolean>>();
   private cursor = 0;
   private timer: NodeJS.Timeout | undefined;
+  private kickTimer: NodeJS.Timeout | undefined;
   private closing: Promise<void> | undefined;
   private failure: { cause: unknown } | undefined;
 
@@ -64,8 +66,21 @@ export class TaskDeliveryWorker {
     pump();
   }
 
+  kick(): void {
+    if (this.closing || this.failure || !this.timer || this.kickTimer) return;
+    this.kickTimer = setTimeout(() => {
+      this.kickTimer = undefined;
+      if (this.closing || this.failure || !this.timer) return;
+      const available = this.maxConcurrent - this.active.size;
+      for (let slot = 0; slot < available; slot++) void this.tick().catch(() => { /* tick retains the failure for close() */ });
+    }, 0);
+    this.kickTimer.unref();
+  }
+
   close(): Promise<void> {
     clearInterval(this.timer);
+    clearTimeout(this.kickTimer);
+    this.kickTimer = undefined;
     this.closing ??= Promise.allSettled(this.active).then(() => {
       if (this.failure) throw this.failure.cause;
     });
@@ -81,14 +96,20 @@ export class TaskDeliveryWorker {
     this.active.add(pending);
     void pending.then(() => this.active.delete(pending), cause => {
       this.active.delete(pending);
-      this.failure ??= { cause };
-      clearInterval(this.timer);
+      if (this.timer || !isTransientSqliteBusy(cause)) {
+        this.failure ??= { cause };
+        clearInterval(this.timer);
+        clearTimeout(this.kickTimer);
+        this.kickTimer = undefined;
+      }
     });
     return pending;
   }
 
   private async deliver(): Promise<boolean> {
-    this.store.recoverExpired(this.now());
+    const now = this.now();
+    if (!this.store.hasPendingDelivery(now)) return false;
+    this.store.recoverExpired(now);
     let pending = this.store.pending(this.cursor);
     if (pending.length === 0 && this.cursor > 0) {
       this.cursor = 0;

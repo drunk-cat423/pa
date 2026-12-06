@@ -193,6 +193,11 @@ export class TaskSchedulingStore {
   }
 
   claimRound({ limits, scanLimit, now, recoveryGraceMs = 30_000, permissions, select }: ClaimOptions): SchedulingRound {
+    // Keep reading the singleton policy table so structural DB faults surface even while idle.
+    this.db.prepare('SELECT last_owner FROM task_scheduler_policy WHERE singleton = 1').get();
+    if (!this.db.prepare('SELECT 1 FROM task_dispatch_queue LIMIT 1').get()) {
+      return { examined: 0, attempts: [] };
+    }
     return inImmediateTransaction(this.db, () => {
       const usage = this.readUsage();
       const attempts: WorkerAttemptKey[] = [];
@@ -308,6 +313,15 @@ export class TaskSchedulingStore {
 
   recover(now: number, graceMs: number, limit: number, intervalMs: number,
     timeouts: ReadonlyMap<string, number>, inFlight: ReadonlySet<string>): RecoveryProbe[] {
+    const hasWork = Boolean(
+      this.db.prepare(`SELECT 1 FROM task_revisions
+        WHERE phase IN ('waiting_input', 'waiting_dependency', 'queued') AND deadline_at <= ? LIMIT 1`).get(now)
+      || this.db.prepare(`SELECT 1 FROM task_attempts a JOIN task_revisions r USING (task_id, revision)
+        WHERE a.dispatch_state = 'unsent' AND a.ended_at IS NULL AND r.deadline_at <= ? LIMIT 1`).get(now)
+      || this.db.prepare("SELECT 1 FROM task_revisions WHERE phase = 'waiting_dependency' LIMIT 1").get()
+      || this.db.prepare('SELECT 1 FROM task_attempts WHERE next_recovery_at <= ? LIMIT 1').get(now)
+    );
+    if (!hasWork) return [];
     return inImmediateTransaction(this.db, () => {
       this.closeOverdueRevisions(now, limit);
       this.closeFailedDependencies(now, limit);
@@ -406,7 +420,7 @@ export class TaskSchedulingStore {
       EXISTS (SELECT 1 FROM task_dependencies d JOIN task_conclusions c
         ON c.task_id = d.prerequisite_id AND c.revision = d.prerequisite_revision
         WHERE d.task_id = r.task_id AND d.revision = r.revision
-          AND c.status != 'succeeded' AND (c.status != 'partial' OR d.allow_partial = 0)) AS failed
+          AND c.status != 'succeeded' AND (c.status != 'partial' OR COALESCE(d.allow_partial, 0) = 0)) AS failed
       FROM task_revisions r JOIN tasks t USING(task_id)
       WHERE r.phase = 'waiting_dependency' AND r.rowid > ? AND r.rowid <= ?
       ORDER BY r.rowid LIMIT ?`);
