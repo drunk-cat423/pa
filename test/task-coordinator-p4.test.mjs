@@ -380,3 +380,32 @@ test('V08 cancellation and waiting deadlines close once without inventing stop e
   t.diagnostic(JSON.stringify({ queued, needsInput, delayed, waiting, stopped, race, unclear, examined, refilled: filled.result,
     starts: starts.size, stops, rows, notices }));
 });
+
+test('omitted allowPartial closes dependent task with dependency_failed when prerequisite ends partial', async t => {
+  const attempts = new Map();
+  const f = await fixture(t, [worker('metered', 'summarize', 'metered', {
+    async start(attempt) {
+      attempts.set(attempt.taskId + ':' + attempt.revision, attempt);
+      return { disposition: 'accepted', externalId: 'partial-prereq' };
+    },
+  })]);
+
+  const prereq = f.submit('Partial prerequisite', 'summarize');
+  const dependent = f.submit('Dependent omitting allowPartial', 'summarize', {
+    dependencies: [{ taskId: prereq.taskId, revision: prereq.revision }],
+  });
+  const stored = f.inspect.prepare('SELECT allow_partial FROM task_dependencies WHERE task_id = ? AND revision = ?')
+    .get(dependent.taskId, dependent.revision);
+  assert.equal(stored.allow_partial, null);
+  assert.equal(f.status(dependent).phase, 'waiting_dependency');
+
+  await f.round();
+  const prereqAttempt = attempts.get(prereq.taskId + ':' + prereq.revision);
+  assert.ok(prereqAttempt);
+  assert.deepEqual(f.report(prereqAttempt, 'partial'), { disposition: 'recorded' });
+  assert.equal(f.status(prereq).conclusion.status, 'partial');
+
+  await f.round();
+  assert.equal(f.status(dependent).phase, 'closed');
+  assert.equal(f.status(dependent).conclusion.status, 'dependency_failed');
+});

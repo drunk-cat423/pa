@@ -11,7 +11,7 @@ import { MemoryError } from '../memory-types.js';
 import { TaskDeliveryStore } from './delivery-store.js';
 import { TaskDeliveryWorker, type ChannelDeliveryPart } from './delivery.js';
 import { createTaskExecutionHost, TASK_TEXT_CAPABILITY, TASK_TEXT_RESULT_FORMAT, type TaskTextGenerator } from './execution-host.js';
-import { inImmediateTransaction } from './schema.js';
+import { inImmediateTransaction, isTransientSqliteBusy } from './schema.js';
 import { TaskCoordinatorError, TaskCoordinatorStore, type TaskReceipt } from './store.js';
 
 type Binding = HarnessPolicy['ownerBindings'][number];
@@ -19,6 +19,8 @@ type LegacyStatus = (id?: string) => Promise<string>;
 type QueueOutput = (operation: () => Promise<boolean>) => Promise<boolean>;
 
 const databaseName = 'task-coordinator.sqlite';
+const idleFallbackIntervalMs = 1000;
+const maxTransientTickFailures = 5;
 const taskCommand = /^\/task(?:\s+([\s\S]*))?$/u;
 const taskIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const sourceKeyPattern = /^qq-task:[a-f0-9]{64}$/;
@@ -92,8 +94,12 @@ export class QQTaskRouter {
   private evidence?: DatabaseSync;
   private host?: ReturnType<typeof createTaskExecutionHost>;
   private delivery?: TaskDeliveryWorker;
-  private timer?: NodeJS.Timeout;
+  private timer: NodeJS.Timeout | undefined;
+  private kickTimer: NodeJS.Timeout | undefined;
+  private retryTimer: NodeJS.Timeout | undefined;
   private sending: Promise<boolean> | undefined;
+  private kickWhileSending = false;
+  private transientFailures = 0;
   private closed = false;
   private failed = false;
   private numbersAvailable = false;
@@ -145,6 +151,7 @@ export class QQTaskRouter {
         store: this.store, config: this.config, deliveryStore: this.deliveryStore, owner: this.owner,
         ...(this.generate ? { generate: this.generate } : {}),
         onError: () => { this.executionFaults++; },
+        onSettled: () => { this.kick(); },
       });
       this.delivery = new TaskDeliveryWorker(this.deliveryStore, {
         resolveRoute: source => {
@@ -170,31 +177,98 @@ export class QQTaskRouter {
         }
       });
       this.numbersAvailable = true;
-      this.timer = setInterval(() => this.tick(), 100);
+      this.timer = setInterval(() => this.tick(), idleFallbackIntervalMs);
       this.timer.unref();
+      this.kick();
     } catch (error) {
       void this.close().catch(() => undefined);
       throw error;
     }
   }
 
+  kick(): void {
+    if (this.closed || this.failed || !this.store || !this.host || !this.available()) return;
+    if (this.sending) this.kickWhileSending = true;
+    if (this.kickTimer || this.retryTimer) return;
+    this.kickTimer = setTimeout(() => {
+      this.kickTimer = undefined;
+      this.tick();
+    }, 0);
+    this.kickTimer.unref();
+  }
+
   private tick(): void {
+    clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
     if (this.closed || this.failed || !this.available()) return;
     try {
       const round = this.host!.scheduler.tick();
-      for (const active of [...round.dispatches, ...round.recoveries]) void active.catch(() => this.fail());
-      if (this.sending || !this.deliveryAvailable()) return;
+      for (const active of round.dispatches) {
+        void active.then(result => {
+          this.transientFailures = 0;
+          if (result.disposition === 'rejected' || result.disposition === 'unknown') this.kick();
+        }, error => this.handleTickError(error));
+      }
+      for (const active of round.recoveries) {
+        void active.then(() => {
+          this.transientFailures = 0;
+          this.kick();
+        }, error => this.handleTickError(error));
+      }
+      if (this.sending || !this.deliveryAvailable()) {
+        if (!round.dispatches.length && !round.recoveries.length && !this.sending) this.transientFailures = 0;
+        return;
+      }
+      if (!this.deliveryStore!.hasPendingDelivery(this.host!.scheduler.now())) {
+        if (!round.dispatches.length && !round.recoveries.length) this.transientFailures = 0;
+        return;
+      }
+      this.kickWhileSending = false;
       const sending = this.serializeOutput(() => this.closed || !this.available() || !this.deliveryAvailable()
         ? Promise.resolve(false) : this.delivery!.tick());
       this.sending = sending;
-      void sending.catch(() => this.fail()).finally(() => { this.sending = undefined; });
-    } catch { this.fail(); }
+      void sending.then(delivered => {
+        this.transientFailures = 0;
+        this.sending = undefined;
+        if ((delivered || this.kickWhileSending) && !this.closed && !this.failed) {
+          this.kickWhileSending = false;
+          this.kick();
+        }
+      }, error => {
+        this.sending = undefined;
+        this.handleTickError(error);
+      });
+    } catch (error) { this.handleTickError(error); }
+  }
+
+  private handleTickError(error: unknown): void {
+    if (this.closed || this.failed) return;
+    if (isTransientSqliteBusy(error)) {
+      this.transientFailures++;
+      if (this.transientFailures < maxTransientTickFailures) {
+        if (!this.retryTimer) {
+          const delayMs = Math.min(idleFallbackIntervalMs, 50 * 2 ** (this.transientFailures - 1));
+          this.retryTimer = setTimeout(() => {
+            this.retryTimer = undefined;
+            this.tick();
+          }, delayMs);
+          this.retryTimer.unref();
+        }
+        return;
+      }
+    }
+    this.fail();
   }
 
   private fail(): void {
     if (this.failed || this.closed) return;
     this.failed = true;
     clearInterval(this.timer);
+    clearTimeout(this.kickTimer);
+    clearTimeout(this.retryTimer);
+    this.timer = undefined;
+    this.kickTimer = undefined;
+    this.retryTimer = undefined;
     this.onFailure?.();
   }
 
@@ -202,6 +276,11 @@ export class QQTaskRouter {
     if (this.closed) return;
     this.closed = true;
     clearInterval(this.timer);
+    clearTimeout(this.kickTimer);
+    clearTimeout(this.retryTimer);
+    this.timer = undefined;
+    this.kickTimer = undefined;
+    this.retryTimer = undefined;
     const results = await Promise.allSettled([this.host?.close(), this.delivery?.close(), this.sending]);
     this.evidence?.close();
     this.deliveryStore?.close();
@@ -223,7 +302,9 @@ export class QQTaskRouter {
   }
 
   finishReply(sourceId: string): void {
-    if (this.awaitingReply.size) this.awaitingReply.delete(this.sourceKey(sourceId));
+    if (this.awaitingReply.size && this.awaitingReply.delete(this.sourceKey(sourceId))) {
+      this.kick();
+    }
   }
 
   private source(sourceId: string): { key: string; deadlineAt: number } {
@@ -269,6 +350,7 @@ export class QQTaskRouter {
       goal, capability: TASK_TEXT_CAPABILITY, materials: [], deadlineAt, budget: 1,
       outputFormats: formats, ...(formats.length ? { requiredArtifactFormats: formats } : {}),
     });
+    this.kick();
     return '已接下后台' + this.formatReceipt(receipt) + '。完成后会发到这条私聊。用 /task 查询 ' + this.displayId(receipt.taskId) + ' 可查进度。';
   }
 
@@ -293,12 +375,14 @@ export class QQTaskRouter {
   private revise(sourceId: string, taskId: string, revision: number, goal: string): string {
     const { key, deadlineAt } = this.source(sourceId);
     const receipt = this.store!.revise(this.owner, key, taskId, revision, goal, { deadlineAt });
+    this.kick();
     return '已接下' + this.formatReceipt(receipt) + '的续办。完成后会发到这条私聊。';
   }
 
   private reclaim(sourceId: string, taskId: string, revision: number): string {
     const { key } = this.source(sourceId);
     this.deliveryStore!.reclaim(this.owner, key, { taskId, revision });
+    this.kick();
     return '已登记重领' + this.formatReceipt({ taskId, revision }) + '。会发送保存的结果。';
   }
 
@@ -352,6 +436,7 @@ export class QQTaskRouter {
           if (!this.store || this.failed) throw new MemoryError('后台任务服务暂不可用。');
           const result = this.store.cancel(this.owner, this.requiredId(id), requiredVersion(version));
           if (result.disposition === 'already_closed') return '这版任务已经结案。';
+          this.kick();
           return result.disposition === 'cancelled' ? '这版任务已取消。' : '已请求取消，执行方是否停止还在核对。';
         }
         case '重领':

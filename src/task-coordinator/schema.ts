@@ -190,9 +190,27 @@ const RECOVERY_SCHEMA = `
 `;
 
 const OPERATIONS_SCHEMA = `
-  CREATE INDEX task_undelivered ON task_notifications(notification_id) WHERE status <> 'sent';
-  CREATE INDEX task_waiting_input_age ON task_revisions(created_at,task_id,revision) WHERE phase = 'waiting_input';
+  CREATE INDEX IF NOT EXISTS task_undelivered ON task_notifications(notification_id) WHERE status <> 'sent';
+  CREATE INDEX IF NOT EXISTS task_waiting_input_age ON task_revisions(created_at,task_id,revision) WHERE phase = 'waiting_input';
+  CREATE INDEX IF NOT EXISTS task_dependencies_by_prereq ON task_dependencies(prerequisite_id, prerequisite_revision);
+  CREATE INDEX IF NOT EXISTS tasks_by_owner_created ON tasks(owner, created_at DESC);
 `;
+
+const EXTRA_INDEXES_SCHEMA = `
+  CREATE INDEX IF NOT EXISTS task_dependencies_by_prereq ON task_dependencies(prerequisite_id, prerequisite_revision);
+  CREATE INDEX IF NOT EXISTS tasks_by_owner_created ON tasks(owner, created_at DESC);
+`;
+
+export function isTransientSqliteBusy(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { errcode?: unknown; errstr?: unknown; message?: unknown };
+  if (typeof err.errcode === 'number') {
+    const primary = err.errcode & 0xff;
+    if (primary === 5 || primary === 6) return true;
+  }
+  const text = `${typeof err.errstr === 'string' ? err.errstr : ''} ${typeof err.message === 'string' ? err.message : ''}`;
+  return /\b(?:SQLITE_BUSY|SQLITE_LOCKED|database is locked|database table is locked)\b/i.test(text);
+}
 
 export function inImmediateTransaction<T>(db: DatabaseSync, operation: () => T): T {
   db.exec('BEGIN IMMEDIATE');
@@ -210,11 +228,16 @@ export function inImmediateTransaction<T>(db: DatabaseSync, operation: () => T):
 }
 
 export function initializeTaskCoordinatorSchema(db: DatabaseSync): void {
-  db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;');
+  db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;');
   inImmediateTransaction(db, () => {
     const applicationId = db.prepare('PRAGMA application_id').get()?.application_id;
     const schemaVersion = db.prepare('PRAGMA user_version').get()?.user_version;
-    if (applicationId === APPLICATION_ID && schemaVersion === SCHEMA_VERSION) return;
+    if (applicationId === APPLICATION_ID && schemaVersion === SCHEMA_VERSION) {
+      const present = db.prepare(`SELECT count(*) AS count FROM sqlite_schema
+        WHERE type = 'index' AND name IN ('task_dependencies_by_prereq', 'tasks_by_owner_created')`).get()?.count;
+      if (Number(present) < 2) db.exec(EXTRA_INDEXES_SCHEMA);
+      return;
+    }
     if (applicationId === APPLICATION_ID && (schemaVersion === 1 || schemaVersion === 2 || schemaVersion === 3 || schemaVersion === 4)) {
       if (schemaVersion === 1) db.exec(SCHEDULING_SCHEMA);
       if (schemaVersion <= 2) db.exec(RECOVERY_SCHEMA);

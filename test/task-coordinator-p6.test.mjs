@@ -11,6 +11,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { codexOwnerKey } from '../dist/codex-service.js';
 import { ChannelHarness } from '../dist/channel-harness.js';
 import { QQChannel } from '../dist/qq-channel.js';
+import { QQTaskRouter } from '../dist/task-coordinator/qq-router.js';
 import { isPreparationRequest, preparationDelta } from './fixtures/turn-preparation.mjs';
 
 const account = 'fixture-app';
@@ -337,4 +338,62 @@ test('V11 QQ task entry preserves authorized versioned delivery across cutover a
   t.diagnostic(JSON.stringify({ taskId, independentId, attempts,
     delivery, uploads: uploads.map(file => ({ name: file.name, size: file.bytes.length })),
     legacyWrites: legacyWrites.length, legacyUnknownPreserved: true }));
+});
+
+test('idle QQTaskRouter does not invoke serializeOutput when no delivery is pending and tolerates transient SQLITE_BUSY', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'pa-p6-idle-'));
+  const dataDir = join(directory, 'data');
+  await mkdir(dataDir, { recursive: true });
+  let serializeCalls = 0;
+  let failures = 0;
+  const sentMessages = [];
+  const router = new QQTaskRouter(
+    {
+      cwd: directory, dataDir, provider: 'fixture', model: 'fixture', apiKey: 'local-key',
+      baseUrl: 'http://127.0.0.1:1/v1', contextWindow: 131072, maxOutputTokens: 4096,
+      timeoutMs: 5_000, taskCoordinator: { enabled: true },
+    },
+    { route: ownerRoute, senderId: member },
+    () => true,
+    async message => {
+      sentMessages.push(message);
+      return { status: 'sent', externalMessageId: 'qq-msg-' + sentMessages.length };
+    },
+    operation => {
+      serializeCalls++;
+      return operation();
+    },
+    () => true,
+    async attempt => '# 完成\n\n' + attempt.goal + '\n',
+    undefined,
+    () => { failures++; },
+  );
+  t.after(async () => {
+    await router.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  router.start();
+  await wait(1_150);
+  assert.equal(serializeCalls, 0, 'idle ticks must not acquire serializeOutput/ChannelHarness.outputs');
+  assert.equal(failures, 0);
+
+  const reply = await router.command(
+    { eventId: 'evt-1', route: ownerRoute, senderId: member, text: '/task 新建 验证即时唤醒', sentAt: new Date().toISOString() },
+    'source-1',
+  );
+  assert.match(reply, /已接下后台任务 1/);
+  router.finishReply('source-1');
+  await observe(() => sentMessages.length >= 2, 'kick 唤醒并完成投递');
+  assert.ok(serializeCalls >= 1);
+  assert.equal(failures, 0);
+
+  const busyError = Object.assign(new Error('database is locked'), { code: 'ERR_SQLITE_ERROR', errcode: 5, errstr: 'database is locked' });
+  for (let i = 0; i < 4; i++) {
+    router.handleTickError(busyError);
+    assert.equal(router.info().failed, false, `transient SQLITE_BUSY #${i + 1} must not fail coordinator`);
+  }
+  router.handleTickError(busyError);
+  assert.equal(router.info().failed, true, '5 consecutive transient SQLITE_BUSY ticks should fail');
+  assert.equal(failures, 1);
 });

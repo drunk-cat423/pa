@@ -1,5 +1,6 @@
 import type { WorkerRegistry } from './registry.js';
 import type { RecoveryEvidence, RecoveryProbe, SchedulingLimits, SchedulingRound, SchedulingUsage } from './scheduler-store.js';
+import { isTransientSqliteBusy } from './schema.js';
 import type { TaskCoordinatorStore } from './store.js';
 import { positiveWorkerInteger, validWorkerName } from './worker-contract.js';
 import type { WorkerAttemptKey, WorkerDeclaration } from './worker-contract.js';
@@ -48,6 +49,7 @@ export class TaskScheduler {
   readonly #recoveryLimit: number;
   #workers: readonly WorkerDeclaration[];
   #timer: NodeJS.Timeout | undefined;
+  #kickTimer: NodeJS.Timeout | undefined;
   #closing: Promise<void> | undefined;
   #failure: { cause: unknown } | undefined;
 
@@ -120,6 +122,17 @@ export class TaskScheduler {
     this.#timer.unref();
   }
 
+  kick(): void {
+    if (this.#closing || this.#failure || !this.#timer || this.#kickTimer) return;
+    this.#kickTimer = setTimeout(() => {
+      this.#kickTimer = undefined;
+      if (this.#closing || this.#failure || !this.#timer) return;
+      try { this.tick(); }
+      catch (cause) { this.#fail(cause); }
+    }, 0);
+    this.#kickTimer.unref();
+  }
+
   usage(): SchedulingUsage {
     return this.options.store.scheduling.usage();
   }
@@ -127,6 +140,8 @@ export class TaskScheduler {
   // Wait for start receipts currently outstanding. Running attempts remain durable for reconciliation.
   close(): Promise<void> {
     clearInterval(this.#timer);
+    clearTimeout(this.#kickTimer);
+    this.#kickTimer = undefined;
     this.#closing ??= Promise.allSettled(this.#inFlight).then(() => {
       if (this.#failure) throw this.#failure.cause;
     });
@@ -138,6 +153,7 @@ export class TaskScheduler {
     const pending = Promise.resolve().then(async () => {
       const result = await this.endpoint.start(attempt);
       this.options.store.scheduling.finishStart(attempt, result, this.#now());
+      if (this.#timer && (result.disposition === 'rejected' || result.disposition === 'unknown')) this.kick();
       return result;
     });
     this.#track(pending, () => this.#dispatching.delete(attempt.attemptKey));
@@ -153,6 +169,7 @@ export class TaskScheduler {
       const evidence: RecoveryEvidence = result.disposition === 'stopped' || result.disposition === 'finished'
         ? result.disposition : 'unconfirmed';
       this.options.store.scheduling.finishRecovery(probe, evidence, this.#now(), this.#recoveryInterval);
+      if (this.#timer) this.kick();
     });
     this.#track(pending, () => this.#recovering.delete(probe.attempt.attemptKey));
     return pending;
@@ -161,11 +178,16 @@ export class TaskScheduler {
   #track(pending: Promise<unknown>, release: () => void): void {
     this.#inFlight.add(pending);
     const clear = () => { this.#inFlight.delete(pending); release(); };
-    void pending.then(clear, cause => { clear(); this.#fail(cause); });
+    void pending.then(clear, cause => {
+      clear();
+      if (this.#timer || !isTransientSqliteBusy(cause)) this.#fail(cause);
+    });
   }
 
   #fail(cause: unknown): void {
     this.#failure ??= { cause };
     clearInterval(this.#timer);
+    clearTimeout(this.#kickTimer);
+    this.#kickTimer = undefined;
   }
 }
