@@ -4,8 +4,8 @@ import { toPlainText } from './plain-text.js';
 
 const API = 'https://api.bot.qq.com';
 const INTENTS = 1 << 25;
-const MAX_RECONNECTS = 5;
-const RECONNECT_DELAYS = [500, 1_000, 2_000, 4_000, 8_000] as const;
+const RECONNECT_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 60_000] as const;
+const FATAL_GATEWAY_CLOSE_CODES = new Set([4004, 4010, 4011, 4012, 4013, 4014]);
 const DEFINITE_HTTP_FAILURES = new Set([400, 401, 403, 404, 405, 429]);
 const MAX_REPORT_FILE_BYTES = 1024 * 1024;
 function qqRequestSignal(parent?: AbortSignal): AbortSignal {
@@ -44,6 +44,7 @@ export interface QQChannelDependencies {
 
 interface QQApiFailure extends Error {
   definitelyRejected: boolean;
+  httpStatus?: number;
 }
 
 function object(value: unknown): value is JsonObject {
@@ -215,8 +216,15 @@ function apiFailure(httpStatus: number, body?: unknown): QQApiFailure {
   const codes = object(body) ? [body.code, body.err_code, body.retcode].filter(value => value !== undefined && value !== null) : [];
   const failedBusinessCode = codes.some(value => (typeof value === 'number' || typeof value === 'string')
     && Number.isFinite(Number(value)) && Number(value) !== 0);
+  error.httpStatus = httpStatus;
   error.definitelyRejected = DEFINITE_HTTP_FAILURES.has(httpStatus) || (httpStatus === 200 && failedBusinessCode);
   return error;
+}
+
+function isFatalAuthError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as Partial<QQApiFailure>;
+  return candidate.httpStatus === 401 || candidate.httpStatus === 403;
 }
 
 function validateApiBody(httpStatus: number, body: unknown): JsonObject {
@@ -254,6 +262,7 @@ export class QQChannel {
   private readonly cancelInterval: typeof clearInterval;
   private token: string | undefined;
   private tokenExpiresAt = 0;
+  private tokenPromise: Promise<string> | undefined;
   private socket: QQSocket | undefined;
   private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -264,6 +273,8 @@ export class QQChannel {
   private botId: string | undefined;
   private heartbeatPending = false;
   private reconnectCount = 0;
+  private resumeFailures = 0;
+  private pendingResume = false;
   private reconnecting = false;
   private started = false;
   private closed = false;
@@ -289,7 +300,10 @@ export class QQChannel {
       this.rejectStart = reject;
     });
     this.startupTimer = this.scheduleTimeout(() => this.stopWithStatus('QQ 启动超时'), 30_000);
-    void this.connect().catch(() => this.scheduleReconnect());
+    void this.connect().catch(error => {
+      if (isFatalAuthError(error)) this.stopWithStatus('connection_failed');
+      else this.scheduleReconnect();
+    });
     return this.startPromise;
   }
 
@@ -398,10 +412,21 @@ export class QQChannel {
     }, 30_000);
     socket.addEventListener('message', event => {
       void Promise.resolve(eventData(event.data)).then(raw => this.handlePayload(socket, JSON.parse(raw)))
-        .catch(() => { if (socket === this.socket) this.scheduleReconnect(); });
+        .catch(error => {
+          if (socket !== this.socket) return;
+          if (isFatalAuthError(error)) this.stopWithStatus('connection_failed');
+          else this.scheduleReconnect();
+        });
     });
     socket.addEventListener('error', () => { if (socket === this.socket) this.scheduleReconnect(); });
-    socket.addEventListener('close', () => { if (socket === this.socket) this.scheduleReconnect(); });
+    socket.addEventListener('close', (event?: { code?: number }) => {
+      if (socket !== this.socket) return;
+      if (typeof event?.code === 'number' && FATAL_GATEWAY_CLOSE_CODES.has(event.code)) {
+        this.stopWithStatus('connection_failed');
+        return;
+      }
+      this.scheduleReconnect();
+    });
     socket.addEventListener('open', () => { /* Gateway sends HELLO after the connection opens. */ });
   }
 
@@ -418,8 +443,10 @@ export class QQChannel {
         const token = await this.getToken();
         if (this.closed || socket !== this.socket) return;
         if (this.sessionId && this.lastSequence !== null) {
+          this.pendingResume = true;
           socket.send(JSON.stringify({ op: 6, d: { token: `QQBot ${token}`, session_id: this.sessionId, seq: this.lastSequence } }));
         } else {
+          this.pendingResume = false;
           socket.send(JSON.stringify({ op: 2, d: { token: `QQBot ${token}`, intents: INTENTS, shard: [0, 1], properties: { $os: process.platform, $browser: 'pa', $device: 'pa' } } }));
         }
         this.cancelInterval(this.heartbeatTimer);
@@ -462,6 +489,8 @@ export class QQChannel {
       this.sessionId = payload.d.session_id;
       this.started = true;
       this.reconnectCount = 0;
+      this.resumeFailures = 0;
+      this.pendingResume = false;
       this.cancelTimeout(this.handshakeTimer);
       this.handshakeTimer = undefined;
       this.cancelTimeout(this.startupTimer);
@@ -475,6 +504,8 @@ export class QQChannel {
     if (payload.t === 'RESUMED') {
       this.started = true;
       this.reconnectCount = 0;
+      this.resumeFailures = 0;
+      this.pendingResume = false;
       this.cancelTimeout(this.handshakeTimer);
       this.handshakeTimer = undefined;
       this.reportStatus('QQ Gateway 已恢复');
@@ -507,17 +538,33 @@ export class QQChannel {
     const previousSocket = this.socket;
     this.socket = undefined;
     try { previousSocket?.close(); } catch { /* Reconnect will establish a fresh socket. */ }
-    if (this.reconnectCount >= MAX_RECONNECTS) {
-      this.stopWithStatus('connection_failed');
-      return;
+    if (!resume) {
+      this.sessionId = undefined;
+      this.lastSequence = null;
+      this.resumeFailures = 0;
+      this.pendingResume = false;
+    } else if (this.pendingResume) {
+      this.resumeFailures += 1;
+      if (this.resumeFailures >= 2) {
+        this.sessionId = undefined;
+        this.lastSequence = null;
+        this.resumeFailures = 0;
+        this.pendingResume = false;
+      }
     }
-    const delay = RECONNECT_DELAYS[this.reconnectCount] ?? 8_000;
+    const baseDelay = RECONNECT_BACKOFF_MS[Math.min(this.reconnectCount, RECONNECT_BACKOFF_MS.length - 1)]!;
+    const delay = Math.min(60_000, Math.round(baseDelay * (0.75 + Math.random() * 0.5)));
     this.reconnectCount += 1;
     this.reportStatus('QQ 正在重连');
     this.reconnectTimer = this.scheduleTimeout(() => {
       this.reconnectTimer = undefined;
       this.reconnecting = false;
-      void this.connect().catch(() => this.scheduleReconnect(resume));
+      const shouldResume = Boolean(this.sessionId) && this.lastSequence !== null;
+      this.pendingResume = shouldResume;
+      void this.connect().catch(error => {
+        if (isFatalAuthError(error)) this.stopWithStatus('connection_failed');
+        else this.scheduleReconnect(shouldResume);
+      });
     }, delay);
   }
 
@@ -541,18 +588,24 @@ export class QQChannel {
     this.heartbeatTimer = undefined;
   }
 
-  private async getToken(): Promise<string> {
-    if (this.token && this.tokenExpiresAt - this.now() > 60_000) return this.token;
-    const result = await this.request(`${API}/app/getAppAccessToken`, undefined, {
-      appId: this.config.appId,
-      clientSecret: this.config.clientSecret,
+  private getToken(): Promise<string> {
+    if (this.token && this.tokenExpiresAt - this.now() > 60_000) return Promise.resolve(this.token);
+    if (this.tokenPromise) return this.tokenPromise;
+    this.tokenPromise = (async () => {
+      const result = await this.request(`${API}/app/getAppAccessToken`, undefined, {
+        appId: this.config.appId,
+        clientSecret: this.config.clientSecret,
+      });
+      if (!nonEmptyString(result.access_token)) throw new Error('Invalid QQ token');
+      const expiresIn = Number(result.expires_in);
+      if (!Number.isFinite(expiresIn) || expiresIn < 60) throw new Error('Invalid QQ token expiry');
+      this.token = result.access_token;
+      this.tokenExpiresAt = this.now() + expiresIn * 1_000;
+      return this.token;
+    })().finally(() => {
+      this.tokenPromise = undefined;
     });
-    if (!nonEmptyString(result.access_token)) throw new Error('Invalid QQ token');
-    const expiresIn = Number(result.expires_in);
-    if (!Number.isFinite(expiresIn) || expiresIn < 60) throw new Error('Invalid QQ token expiry');
-    this.token = result.access_token;
-    this.tokenExpiresAt = this.now() + Math.max(1, expiresIn - 60) * 1_000;
-    return this.token;
+    return this.tokenPromise;
   }
 
   private async request(url: string, token?: string, body?: JsonObject, signal?: AbortSignal): Promise<JsonObject> {

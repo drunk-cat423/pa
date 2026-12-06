@@ -154,8 +154,9 @@ export class WorkLedgerStore {
   }
 
   claimDue(now: string | number, allowedRoutes: readonly ChannelRoute[]): ReminderLease | null {
+    const at = this.toMs(now);
+    if (!this.db.prepare(`SELECT 1 FROM work_items WHERE kind='reminder' AND status='scheduled' AND remind_at<=? LIMIT 1`).get(at)) return null;
     return this.transaction(() => {
-      const at = this.toMs(now);
       const rows = this.db.prepare(`SELECT w.* FROM work_items w WHERE w.kind='reminder' AND w.status='scheduled' AND w.remind_at<=? ORDER BY w.remind_at,w.id LIMIT 20`).all(at);
       for (const row of rows) {
         const routeJson = String(row.source_route_json);
@@ -252,14 +253,21 @@ export class WorkLedgerStore {
   }
 
   purgeExpiredReceipts(now: string | number): number {
+    const at = this.toMs(now);
+    if (!this.db.prepare('SELECT 1 FROM work_delivery_receipts WHERE expires_at<=? LIMIT 1').get(at)) return 0;
     return this.transaction(() => Number(this.db.prepare(`DELETE FROM work_delivery_receipts WHERE work_id IN
       (SELECT work_id FROM work_delivery_receipts WHERE expires_at<=? ORDER BY expires_at,work_id LIMIT ?)`)
-      .run(this.toMs(now),MAINTENANCE_BATCH).changes));
+      .run(at,MAINTENANCE_BATCH).changes));
   }
 
   recoverAfterRestart(now: string | number): void {
+    const at = this.toMs(now);
+    if (!this.db.prepare(`SELECT 1 FROM work_notifications WHERE status='sending' AND lease_until<=? LIMIT 1`).get(at)
+      && !this.db.prepare(`SELECT 1 FROM work_attempts a JOIN work_items w ON w.id=a.work_id
+        WHERE a.status='running' AND a.lease_until<=? AND w.kind='reminder' AND w.status IN ('running','cancel_requested') LIMIT 1`).get(at)) {
+      return;
+    }
     this.transaction(() => {
-      const at=this.toMs(now);
       this.db.prepare(`UPDATE work_notifications SET status='uncertain',updated_at=? WHERE id IN
         (SELECT id FROM work_notifications WHERE status='sending' AND lease_until<=? ORDER BY lease_until,id LIMIT ?)`).run(at,at,MAINTENANCE_BATCH);
       const attempts=this.db.prepare(`SELECT a.*,w.status AS work_status FROM work_attempts a JOIN work_items w ON w.id=a.work_id
@@ -272,6 +280,21 @@ export class WorkLedgerStore {
         this.event(String(a.work_id),'interrupted',at,'重启时工作租约未完成',null);
       }
     });
+  }
+
+  nextWakeDelayMs(now: string | number, checkQueued = true): number {
+    const at = this.toMs(now);
+    if (checkQueued && this.db.prepare(`SELECT 1 FROM work_notifications WHERE status='queued' LIMIT 1`).get()) return 50;
+    let earliest: number | undefined;
+    const consider = (candidate: unknown) => {
+      if (candidate == null) return;
+      const value = Number(candidate);
+      if (Number.isFinite(value)) earliest = earliest === undefined ? value : Math.min(earliest, value);
+    };
+    consider(this.db.prepare(`SELECT MIN(remind_at) AS at FROM work_items WHERE kind='reminder' AND status='scheduled'`).get()?.at);
+    consider(this.db.prepare(`SELECT MIN(lease_until) AS at FROM work_notifications WHERE status='sending'`).get()?.at);
+    consider(this.db.prepare(`SELECT MIN(lease_until) AS at FROM work_attempts WHERE status='running'`).get()?.at);
+    return earliest === undefined ? 30_000 : Math.max(50, Math.min(30_000, earliest - at));
   }
 
   private validateInput(input: ReminderInput): void {

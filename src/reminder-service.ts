@@ -20,9 +20,12 @@ export class ReminderService {
   prepare(): void { this.storage(); }
   private store:ConversationStore|undefined;
   private closed=false;
-  private timer:ReturnType<typeof setInterval>|undefined;
+  private started=false;
+  private timer:ReturnType<typeof setTimeout>|undefined;
   private polling=false;
   private fatal:unknown;
+  private lastRecoverAt:number|undefined;
+  private lastPurgeAt:number|undefined;
   private readonly sending=new Map<string,Promise<void>>();
   constructor(private readonly config:Pick<PaConfig,'dataDir'>,
     private readonly allowedRoutes:()=>readonly ChannelRoute[],
@@ -49,6 +52,7 @@ export class ReminderService {
     if(name==='create_reminder') {
       const input={key:p.key,goal:p.goal,remindAt:p.remindAt,timezone:p.timezone} as ReminderInput;
       const work=ledger.createReminder(conversationId,sourceMessageId,input);
+      if(this.started)this.wake();
       if(work.status!=='scheduled'&&work.status!=='running')
         return {...publicItem(work),saved:false,confirmation:'该提醒已经处理或取消，本次没有重新安排。'};
       return {...publicItem(work),saved:true,confirmation:`已安排：北京时间 ${displayTime(work.remindAt)}，在原${work.sourceRoute.roomType==='group'?'群聊':'私聊'}提醒你「${safeText(work.goal)}」。默认提醒一次。`};
@@ -65,26 +69,56 @@ export class ReminderService {
     const work=ledger.getReminder(conversationId,sourceMessageId,p.id);
     if(name==='get_reminder')return publicItem(work);
     const cancelled=ledger.cancelReminder(conversationId,sourceMessageId,p.id,work.version);
+    if(this.started)this.wake();
     const accepted=['cancelled','cancel_requested'].includes(cancelled.status);
     return {...publicItem(cancelled),cancelled:accepted,confirmation:accepted?'已取消这项提醒，不再安排后续发送。':'通知已经开始发送或已有结果，不能撤回；不会自动重复发送。'};
   }
 
   start():void {
-    if(this.closed||this.timer)return;
+    if(this.closed||this.started)return;
     this.storage();
-    this.timer=setInterval(()=>this.poll(),1000);this.timer.unref();this.poll();
+    this.started=true;
+    this.poll();
+  }
+
+  wake():void {
+    if(!this.started||this.closed||this.fatal)return;
+    this.scheduleNext(0);
+  }
+
+  private scheduleNext(overrideDelayMs?:number):void {
+    clearTimeout(this.timer);
+    this.timer=undefined;
+    if(!this.started||this.closed||this.fatal)return;
+    let delay=overrideDelayMs;
+    if(delay===undefined) {
+      if(!this.mayRun()) delay=30_000;
+      else {
+        try {
+          delay=this.storage().workLedger.nextWakeDelayMs(this.now(),this.sending.size===0);
+        } catch(error) { this.fail(error); return; }
+      }
+    }
+    this.timer=setTimeout(()=>{this.timer=undefined;this.poll();},delay);
+    this.timer.unref();
   }
 
   /** Bounded local work; the network operations proceed separately per room. */
   poll():void {
-    if (!this.mayRun()) return;
+    if (!this.mayRun()) { if(this.started)this.scheduleNext(); return; }
     if(this.closed||this.fatal||this.polling)return;
     this.polling=true;
     try {
       const ledger=this.storage().workLedger,at=this.now(),routes=this.allowedRoutes();
       // Do not expire our own live sends. Transport has its own bounded timeout.
-      if(!this.sending.size)ledger.recoverAfterRestart(at);
-      ledger.purgeExpiredReceipts(at);
+      if(!this.sending.size&&(this.lastRecoverAt===undefined||at-this.lastRecoverAt>=60_000||at<this.lastRecoverAt)) {
+        ledger.recoverAfterRestart(at);
+        this.lastRecoverAt=at;
+      }
+      if(this.lastPurgeAt===undefined||at-this.lastPurgeAt>=3_600_000||at<this.lastPurgeAt) {
+        ledger.purgeExpiredReceipts(at);
+        this.lastPurgeAt=at;
+      }
       for(let i=0;i<20;i++) {
         const lease=ledger.claimDue(at,routes);if(!lease)break;
         ledger.completeReminder(lease,at,routes);
@@ -108,14 +142,14 @@ export class ReminderService {
             ...(current.route.roomType==='group'?{mentionSenderId:current.senderId}:{})});}
           catch {outcome={status:'uncertain'};}
           ledger.ackNotification(current.id,outcome.status,this.now(),outcome.status==='sent'?outcome.externalMessageId:undefined);
-        })).catch(error=>this.fail(error)).finally(()=>this.sending.delete(key));
+        })).catch(error=>this.fail(error)).finally(()=>{this.sending.delete(key);if(this.started)this.wake();});
         this.sending.set(key,pending);
       }
-    }catch(error){this.fail(error);}finally{this.polling=false;}
+    }catch(error){this.fail(error);}finally{this.polling=false;if(this.started)this.scheduleNext();}
   }
 
-  private fail(error:unknown):void {this.fatal=error;if(this.timer)clearInterval(this.timer);this.timer=undefined;this.onError(error);}
-  info(){return {started:Boolean(this.timer),sending:this.sending.size,failed:Boolean(this.fatal)};}
+  private fail(error:unknown):void {this.fatal=error;this.started=false;clearTimeout(this.timer);this.timer=undefined;this.onError(error);}
+  info(){return {started:this.started,sending:this.sending.size,failed:Boolean(this.fatal)};}
   async wait():Promise<void>{await Promise.all([...this.sending.values()]);}
-  async close():Promise<void>{this.closed=true;if(this.timer)clearInterval(this.timer);this.timer=undefined;await this.wait();this.store?.close();this.store=undefined;}
+  async close():Promise<void>{this.closed=true;this.started=false;clearTimeout(this.timer);this.timer=undefined;await this.wait();this.store?.close();this.store=undefined;}
 }

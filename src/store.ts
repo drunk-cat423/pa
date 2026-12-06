@@ -220,7 +220,7 @@ export class ConversationStore {
     mkdirSync(dirname(this.databasePath), { recursive: true });
     this.db = new DatabaseSync(this.databasePath);
     try {
-      this.db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+      this.db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY;');
       this.db.function('history_tokens', { deterministic: true }, value => historyTokens(String(value ?? '')).join(' '));
       if(initialization)initialization.initialize(this.databasePath,this.db,()=>this.initialize());
       else this.initialize();
@@ -603,7 +603,21 @@ export class ConversationStore {
 
   private ensureHotPathIndexes():void {
     this.db.exec(`CREATE INDEX IF NOT EXISTS auto_memory_pending_order
-      ON auto_memory_jobs(conversation_id,pipeline) WHERE status<>'done';`);
+      ON auto_memory_jobs(conversation_id,pipeline) WHERE status<>'done';
+      CREATE INDEX IF NOT EXISTS messages_conversation_ingest
+        ON messages(conversation_id,ingest_seq);
+      CREATE INDEX IF NOT EXISTS messages_actor_sender_name
+        ON messages(actor_id,ingest_seq DESC) WHERE sender_name IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS person_profile_pending_source
+        ON person_profile_pending(source_message_id);
+      CREATE INDEX IF NOT EXISTS auto_memory_context_message_membership
+        ON auto_memory_context_job_messages(message_id);
+      CREATE INDEX IF NOT EXISTS auto_memory_recoveries_root
+        ON auto_memory_recoveries(root_job_id);
+      CREATE INDEX IF NOT EXISTS memory_topics_conversation
+        ON memory_topics(conversation_id);
+      CREATE INDEX IF NOT EXISTS work_notifications_by_work
+        ON work_notifications(work_id,event_seq DESC);`);
   }
 
   private migrateChannels(): void {
@@ -1081,19 +1095,20 @@ export class ConversationStore {
       const tokens = historyTokens(options.query ?? '');
       const match = [...new Set(tokens)].map(token => '"' + token.replaceAll('"','""') + '"').join(' OR ');
       const filtered = `SELECT m.id,m.role,m.text,m.ingest_seq,m.sent_at,m.created_at,m.sender_name,m.image_failure,
-        a.external_user_id AS sender_id,p.person_id,inputa.external_user_id AS reply_sender_id,inputp.person_id AS reply_person_id,coalesce(r.input_message_id,rd.source_message_id,failed_task.message_id) AS input_message_id,r.response_message_id
+        a.external_user_id AS sender_id,p.person_id,inputa.external_user_id AS reply_sender_id,inputp.person_id AS reply_person_id,coalesce(r_in.input_message_id,r_out.input_message_id,rd.source_message_id,failed_task.message_id) AS input_message_id,coalesce(r_in.response_message_id,r_out.response_message_id) AS response_message_id
         ${match ? ',bm25(message_history_fts) AS score' : ''}
         FROM messages m LEFT JOIN actors a ON a.id=m.actor_id
         LEFT JOIN actor_person_bindings p ON p.actor_id=m.actor_id
-        LEFT JOIN agent_runs r ON r.input_message_id=m.id OR r.response_message_id=m.id
+        LEFT JOIN agent_runs r_in ON m.role='user' AND r_in.input_message_id=m.id
+        LEFT JOIN agent_runs r_out ON m.role='assistant' AND r_out.response_message_id=m.id
         LEFT JOIN research_deliveries rd ON rd.message_id=m.id
         LEFT JOIN channel_task_failures cf ON cf.message_id=m.id LEFT JOIN channel_tasks failed_task ON failed_task.id=cf.task_id
-        LEFT JOIN messages input ON input.id=coalesce(r.input_message_id,rd.source_message_id,failed_task.message_id) LEFT JOIN actors inputa ON inputa.id=input.actor_id
+        LEFT JOIN messages input ON input.id=coalesce(r_in.input_message_id,r_out.input_message_id,rd.source_message_id,failed_task.message_id) LEFT JOIN actors inputa ON inputa.id=input.actor_id
         LEFT JOIN actor_person_bindings inputp ON inputp.actor_id=input.actor_id
         LEFT JOIN deliveries d ON d.message_id=m.id
         ${match ? 'JOIN message_history_fts ON message_history_fts.message_id=m.id' : ''}
         WHERE m.conversation_id=? AND m.ingest_seq<?
-          AND (m.role='user' OR ((r.status='completed' AND d.status='sent' OR rd.status='sent' OR cf.status='sent') AND input.ingest_seq<?))
+          AND (m.role='user' OR ((coalesce(r_in.status,r_out.status)='completed' AND d.status='sent' OR rd.status='sent' OR cf.status='sent') AND input.ingest_seq<?))
           AND (? IS NULL OR CASE WHEN m.role='assistant' THEN input.actor_id ELSE m.actor_id END=?)
           AND (? IS NULL OR COALESCE(m.sent_at,m.created_at)<?)
           AND (? IS NULL OR COALESCE(m.sent_at,m.created_at)>?)`;
@@ -1117,19 +1132,22 @@ export class ConversationStore {
         }
       }
       if (!match) for (const row of ranked) selected.set(String(row.id),row);
-      return { scope, messages: [...selected.values()].sort((a,b) => Number(a.ingest_seq)-Number(b.ingest_seq)).map(row => ({
-        id: String(row.id), role: row.role as 'user'|'assistant', text: String(row.text),
-        ...(row.sender_id == null ? {} : { senderId: String(row.sender_id) }),
-        ...(row.sender_name == null ? {} : { senderName: String(row.sender_name) }),
-        ...(row.person_id == null ? {} : { personId: String(row.person_id) }),
-        ...messagePeople({role:String(row.role),personId:row.person_id==null?undefined:String(row.person_id),
-          replyToPersonId:row.reply_person_id==null?undefined:String(row.reply_person_id)}),
-        ...(row.role !== 'assistant' || row.reply_sender_id == null ? {} : { replyToSenderId: String(row.reply_sender_id) }),
-        ...(row.role !== 'assistant' || row.input_message_id == null ? {} : { replyToMessageId: String(row.input_message_id) }),
-        sentAt: String(row.sent_at ?? row.created_at),
-        ...(row.image_failure==null?{}:{imageFailure:String(row.image_failure)}),
-        ...(this.messageImages(conversationId,String(row.id)).length ? { images: this.messageImages(conversationId,String(row.id)).map(imageMetadata) } : {}),
-      })) };
+      return { scope, messages: [...selected.values()].sort((a,b) => Number(a.ingest_seq)-Number(b.ingest_seq)).map(row => {
+        const images = this.messageImages(conversationId,String(row.id));
+        return {
+          id: String(row.id), role: row.role as 'user'|'assistant', text: String(row.text),
+          ...(row.sender_id == null ? {} : { senderId: String(row.sender_id) }),
+          ...(row.sender_name == null ? {} : { senderName: String(row.sender_name) }),
+          ...(row.person_id == null ? {} : { personId: String(row.person_id) }),
+          ...messagePeople({role:String(row.role),personId:row.person_id==null?undefined:String(row.person_id),
+            replyToPersonId:row.reply_person_id==null?undefined:String(row.reply_person_id)}),
+          ...(row.role !== 'assistant' || row.reply_sender_id == null ? {} : { replyToSenderId: String(row.reply_sender_id) }),
+          ...(row.role !== 'assistant' || row.input_message_id == null ? {} : { replyToMessageId: String(row.input_message_id) }),
+          sentAt: String(row.sent_at ?? row.created_at),
+          ...(row.image_failure==null?{}:{imageFailure:String(row.image_failure)}),
+          ...(images.length ? { images: images.map(imageMetadata) } : {}),
+        };
+      }) };
     });
   }
 
@@ -1704,12 +1722,13 @@ export class ConversationStore {
     const selected = conversationRoute(conversationKey, route);
     const rows = this.db.prepare(`
       SELECT m.id, m.conversation_id AS conversationId, m.role, m.text, m.created_at AS createdAt,
-        m.pi_entry_id AS piEntryId, coalesce(r.status,CASE WHEN rd.status='sent' THEN 'completed' WHEN cf.status='sent' THEN 'failed' END) AS runStatus, r.id AS runId, r.pi_session_file AS piSessionFile, coalesce(d.status,rd.status,cf.status) AS deliveryStatus, m.rowid AS rowId,
+        m.pi_entry_id AS piEntryId, coalesce(coalesce(r_in.status, r_out.status),CASE WHEN rd.status='sent' THEN 'completed' WHEN cf.status='sent' THEN 'failed' END) AS runStatus, coalesce(r_in.id, r_out.id) AS runId, coalesce(r_in.pi_session_file, r_out.pi_session_file) AS piSessionFile, coalesce(d.status,rd.status,cf.status) AS deliveryStatus, m.rowid AS rowId,
         m.model_input_text AS modelInputText, m.external_event_id AS eventId, a.external_user_id AS senderId,
         m.sender_name AS senderName, coalesce(d.external_message_id,rd.external_message_id,cf.external_message_id) AS externalMessageId, m.actor_id AS actorId, m.message_kind AS messageKind, m.ingest_seq AS ingestSeq, m.sent_at AS sentAt
       FROM messages m JOIN conversations c ON c.id = m.conversation_id
       JOIN rooms room ON room.id = c.room_id
-      LEFT JOIN agent_runs r ON r.input_message_id = m.id OR r.response_message_id = m.id
+      LEFT JOIN agent_runs r_in ON m.role = 'user' AND r_in.input_message_id = m.id
+      LEFT JOIN agent_runs r_out ON m.role = 'assistant' AND r_out.response_message_id = m.id
       LEFT JOIN deliveries d ON d.message_id = m.id
       LEFT JOIN research_deliveries rd ON rd.message_id=m.id
       LEFT JOIN channel_task_failures cf ON cf.message_id=m.id
@@ -1745,20 +1764,21 @@ export class ConversationStore {
     const boundary=beforeMessageId===undefined?undefined:this.db.prepare('SELECT ingest_seq FROM messages WHERE id=? AND conversation_id=?').get(beforeMessageId,conversationId);
     if(beforeMessageId!==undefined&&!boundary) throw new Error('历史边界消息必须属于当前会话。');
     const rows = this.db.prepare(`SELECT m.id, m.conversation_id AS conversationId, m.role, m.text, m.created_at AS createdAt,
-      m.pi_entry_id AS piEntryId, r.status AS runStatus, r.id AS runId, r.pi_session_file AS piSessionFile, d.status AS deliveryStatus,
+      m.pi_entry_id AS piEntryId, coalesce(r_in.status, r_out.status) AS runStatus, coalesce(r_in.id, r_out.id) AS runId, coalesce(r_in.pi_session_file, r_out.pi_session_file) AS piSessionFile, d.status AS deliveryStatus,
       m.model_input_text AS modelInputText, m.external_event_id AS eventId, a.external_user_id AS senderId,
       m.sender_name AS senderName, d.external_message_id AS externalMessageId, m.actor_id AS actorId, m.message_kind AS messageKind, m.ingest_seq AS ingestSeq, m.sent_at AS sentAt
       FROM messages m LEFT JOIN memory_context_state s ON s.conversation_id = m.conversation_id
-      LEFT JOIN agent_runs r ON r.input_message_id = m.id OR r.response_message_id = m.id
-      LEFT JOIN messages input ON input.id = r.input_message_id LEFT JOIN actors inputactor ON inputactor.id = input.actor_id
+      LEFT JOIN agent_runs r_in ON m.role = 'user' AND r_in.input_message_id = m.id
+      LEFT JOIN agent_runs r_out ON m.role = 'assistant' AND r_out.response_message_id = m.id
+      LEFT JOIN messages input ON input.id = coalesce(r_in.input_message_id, r_out.input_message_id) LEFT JOIN actors inputactor ON inputactor.id = input.actor_id
       LEFT JOIN deliveries d ON d.message_id = m.id LEFT JOIN actors a ON a.id = m.actor_id
       WHERE m.conversation_id = ? AND m.rowid > COALESCE(s.history_after_rowid, 0) AND m.message_kind = 'chat'
         AND (? IS NULL OR (CASE WHEN m.role='assistant' THEN input.ingest_seq ELSE m.ingest_seq END) < ?)
-        AND (r.id IS NULL OR (r.status = 'completed' AND input.rowid > COALESCE(s.history_after_rowid, 0)
-          AND NOT EXISTS (SELECT 1 FROM memory_uses used JOIN memories memory ON memory.id = used.memory_id WHERE used.run_id = r.id
+        AND (coalesce(r_in.id, r_out.id) IS NULL OR (coalesce(r_in.status, r_out.status) = 'completed' AND input.rowid > COALESCE(s.history_after_rowid, 0)
+          AND NOT EXISTS (SELECT 1 FROM memory_uses used JOIN memories memory ON memory.id = used.memory_id WHERE used.run_id = coalesce(r_in.id, r_out.id)
             AND (memory.status <> 'active' OR memory.is_current <> 1 OR memory.revision <> used.revision
               OR (memory.expires_at IS NOT NULL AND memory.expires_at <= ?)))))
-        AND (? IS NULL OR r.id IS NULL OR inputactor.external_user_id = ?)
+        AND (? IS NULL OR coalesce(r_in.id, r_out.id) IS NULL OR inputactor.external_user_id = ?)
       ORDER BY m.ingest_seq DESC LIMIT ?`).all(conversationId, boundary?.ingest_seq??null, boundary?.ingest_seq??null, now(), senderId ?? null, senderId ?? null, limit);
     return rows.reverse().map(asMessage);
   }

@@ -32,7 +32,10 @@ export class TrendingStore {
     let db:DatabaseSync|undefined;
     try {
       mkdirSync(dirname(path),{recursive:true});db=new DatabaseSync(path);
-      db.exec(`PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;
+      db.exec(`PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;`);
+      const mode=db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode;
+      if(mode!=='wal')throw new Error('无法启用 SQLite WAL 日志模式。');
+      db.exec(`
         CREATE TABLE IF NOT EXISTS editions(id TEXT PRIMARY KEY,date TEXT NOT NULL,manual INTEGER NOT NULL,body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS parts(edition_id TEXT NOT NULL REFERENCES editions(id),route_key TEXT NOT NULL,
           ordinal INTEGER NOT NULL,status TEXT NOT NULL CHECK(status IN ('pending','sending','sent','uncertain','rejected')),
@@ -128,6 +131,21 @@ export class TrendingStore {
     delete edition.digest;edition.state='generating';edition.recovery.status='ready';edition.updatedAt=at;delete edition.code;
     this.db.prepare('UPDATE editions SET body=? WHERE id=?').run(JSON.stringify(edition),id);return edition;
   });}
+  nextPendingWakeAt(at:number):number|undefined {return this.safe(()=>{
+    let earliest:number|undefined;
+    const consider=(value:unknown)=>{if(value==null)return;const n=Number(value);if(Number.isFinite(n))earliest=earliest===undefined?n:Math.min(earliest,n);};
+    const date=new Date(at+8*3_600_000).toISOString().slice(0,10);
+    const recovery=this.get(date);
+    if(recovery?.recovery&&((recovery.recovery.status==='requested'&&['failed','uncertain'].includes(recovery.state)
+      &&['generation_unknown','digest_invalid'].includes(recovery.code??''))||(recovery.recovery.status==='ready'&&recovery.state==='ready'))) {
+      consider(recovery.nextAttemptAt);
+    }
+    const manual=this.db.prepare(`SELECT MIN(CAST(json_extract(body,'$.nextAttemptAt') AS INTEGER)) AS next_at FROM editions INDEXED BY editions_pending_manual
+      WHERE manual=1 AND COALESCE(json_extract(body,'$.preview'),0)=0
+      AND json_extract(body,'$.state') IN ('pending','collect_failed','ready')`).get();
+    consider(manual?.next_at);
+    return earliest;
+  });}
   pendingManual(at:number):TrendingEdition|undefined {return this.safe(()=>{
     const row=this.db.prepare(`SELECT body FROM editions WHERE manual=1 AND COALESCE(json_extract(body,'$.preview'),0)=0
       AND json_extract(body,'$.state') IN ('pending','collect_failed','ready')
@@ -150,7 +168,10 @@ export class TrendingStore {
   parts(id:string,route:ChannelRoute):TrendingPart[] {return this.safe(()=>this.db.prepare('SELECT ordinal,status,external_id FROM parts WHERE edition_id=? AND route_key=? ORDER BY ordinal').all(id,routeKey(route)).map(row=>({index:Number(row.ordinal),status:String(row.status) as TrendingPart['status'],...(row.external_id?{externalMessageId:String(row.external_id)}:{})})));}
   beginPart(id:string,route:ChannelRoute,index:number):boolean {return this.safe(()=>Number(this.db.prepare("UPDATE parts SET status='sending' WHERE edition_id=? AND route_key=? AND ordinal=? AND status='pending'").run(id,routeKey(route),index).changes)===1);}
   ackPart(id:string,route:ChannelRoute,index:number,status:'sent'|'uncertain'|'rejected',externalId?:string):void {this.safe(()=>{this.db.prepare("UPDATE parts SET status=?,external_id=? WHERE edition_id=? AND route_key=? AND ordinal=? AND status='sending'").run(status,externalId??null,id,routeKey(route),index);});}
-  recover(at:number):void {this.transaction(()=>{
+  recover(at:number):void {
+    if(!this.safe(()=>this.db.prepare("SELECT 1 FROM parts WHERE status='sending' LIMIT 1").get())
+      &&!this.safe(()=>this.db.prepare("SELECT 1 FROM editions WHERE json_extract(body,'$.state') IN ('collecting','generating') LIMIT 1").get()))return;
+    this.transaction(()=>{
     const uncertain=this.db.prepare("SELECT DISTINCT edition_id FROM parts WHERE status='sending'").all();
     this.db.prepare("UPDATE parts SET status='uncertain' WHERE status='sending'").run();
     for(const row of this.db.prepare(`SELECT body FROM editions WHERE json_extract(body,'$.state') IN ('collecting','generating')

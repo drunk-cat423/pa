@@ -7,7 +7,7 @@ import { memoryWords } from './memory-text.js';
 import { assertProfileCapacity, profileCapacity } from './profile-limits.js';
 import { assertProfileEvidenceStrength, assertLiveProfileProtocol, assertProfileProtocol, validateProfilePendingResults } from './profile-pending.js';
 import { assertMemorySourceRange, assertProcessedRanges, COMPACT_TOPIC_LIMITS } from './memory-work.js';
-import { memoryScheduleDue, noteMemoryContent } from './memory-schedule.js';
+import { MEMORY_IDLE_MS, MEMORY_MAX_WAIT_MS, memoryScheduleDue, noteMemoryContent } from './memory-schedule.js';
 import { inferPersonProfileEvidence, resolveProfileSubject, type ProfileSubjectCandidate, type ProfileSubjectEvidence } from './profile-attribution.js';
 import { validateProfileUpdates } from './profile-updates.js';
 import { materialProfileSources } from './material-profile-wire.js';
@@ -308,8 +308,17 @@ export function migrateMaterialBackfill(db: DatabaseSync): void {
 
 export class AutoMemoryStore {
   readonly selfProfile: SelfProfileStore;
+  private hasPendingTable = false;
   constructor(private readonly db: DatabaseSync, private readonly transaction?: <T>(operation: () => T) => T) {
     this.selfProfile = new SelfProfileStore(db, operation => this.atomic(operation));
+  }
+  private pendingTableReady(): boolean {
+    if (this.hasPendingTable) return true;
+    if (this.db.prepare("SELECT name FROM sqlite_master WHERE name='person_profile_pending'").get()) {
+      this.hasPendingTable = true;
+      return true;
+    }
+    return false;
   }
   private atomic<T>(operation: () => T): T {
     if (this.transaction) return this.transaction(operation);
@@ -652,9 +661,56 @@ export class AutoMemoryStore {
     }
     this.db.prepare('UPDATE auto_memory_material_state SET completed_seq=? WHERE conversation_id=?').run(completed,conversationId);
   }
+  private hasUnobservedMaterialPending(conversationId: string): boolean {
+    return Boolean(
+      this.db.prepare(`SELECT 1 FROM person_profile_pending p JOIN messages m ON m.id=p.source_message_id
+        WHERE m.conversation_id=? AND p.archived_revision IS NULL AND p.purpose='profile'
+        AND NOT EXISTS(SELECT 1 FROM auto_memory_material_observed_pending o WHERE o.kind='person' AND o.pending_id=p.id) LIMIT 1`).get(conversationId)
+      || this.db.prepare(`SELECT 1 FROM self_profile_pending p JOIN messages m ON m.id=p.source_message_id
+        WHERE m.conversation_id=? AND p.archived_revision IS NULL
+        AND NOT EXISTS(SELECT 1 FROM self_profile_reclassifications r WHERE r.pending_id=p.id)
+        AND NOT EXISTS(SELECT 1 FROM auto_memory_material_observed_pending o WHERE o.kind='self' AND o.pending_id=p.id) LIMIT 1`).get(conversationId),
+    );
+  }
+  hasQueuedLegacyJob(conversationId: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM auto_memory_jobs j WHERE j.conversation_id=? AND j.pipeline='legacy' AND j.status<>'done'
+      AND NOT EXISTS(SELECT 1 FROM auto_memory_job_deferrals d WHERE d.job_id=j.id)
+      AND NOT EXISTS(SELECT 1 FROM auto_memory_job_retirements r WHERE r.job_id=j.id)
+      AND NOT EXISTS(SELECT 1 FROM auto_memory_legacy_isolations i WHERE i.job_id=j.id) LIMIT 1`).get(conversationId));
+  }
+  nextWakeDelayMs(conversationId: string, now = Date.now()): number {
+    let earliest: number | undefined;
+    const consider = (candidate: unknown) => {
+      if (candidate == null) return;
+      const value = Number(candidate);
+      if (Number.isFinite(value)) earliest = earliest === undefined ? value : Math.min(earliest, value);
+    };
+    const mat = this.db.prepare('SELECT first_content_at,last_content_at FROM auto_memory_material_state WHERE conversation_id=?').get(conversationId);
+    if (mat?.first_content_at != null && mat.last_content_at != null) {
+      consider(Math.min(Number(mat.last_content_at) + MEMORY_IDLE_MS, Number(mat.first_content_at) + MEMORY_MAX_WAIT_MS));
+    }
+    const rec = this.db.prepare(`SELECT MIN(r.due_at) AS due_at FROM auto_memory_recoveries r JOIN auto_memory_jobs j ON j.id=r.failed_job_id
+      WHERE j.conversation_id=? AND r.replacement_job_id IS NULL AND r.attempt<3
+      AND instr(COALESCE(j.error,''),'[state_persistence]')=0 AND instr(COALESCE(j.error,''),'[diagnostic_persistence]')=0`).get(conversationId);
+    consider(rec?.due_at);
+    const run = this.db.prepare(`SELECT MIN(j.lease_until) AS lease_until FROM auto_memory_jobs j
+      WHERE (j.conversation_id=? OR j.pipeline='materials') AND j.status='running' AND j.lease_until IS NOT NULL
+      AND NOT EXISTS(SELECT 1 FROM auto_memory_job_deferrals d WHERE d.job_id=j.id)
+      AND NOT EXISTS(SELECT 1 FROM auto_memory_job_retirements r WHERE r.job_id=j.id)
+      AND NOT EXISTS(SELECT 1 FROM auto_memory_legacy_isolations i WHERE i.job_id=j.id)`).get(conversationId);
+    consider(run?.lease_until);
+    return earliest === undefined ? 30_000 : Math.max(50, Math.min(30_000, earliest - now));
+  }
   reserveMaterialsIfDue(conversationId:string,now=Date.now()): AutoMemoryJob | undefined {
     // Validate even empty polls; invalid clocks cannot become persisted schedule state.
     noteMemoryContent(undefined,now);
+    const existingState=this.db.prepare('SELECT observed_seq,first_content_at,last_content_at FROM auto_memory_material_state WHERE conversation_id=?').get(conversationId);
+    if(existingState) {
+      const highest=Number(this.db.prepare('SELECT COALESCE(MAX(ingest_seq),0) AS seq FROM messages WHERE conversation_id=?').get(conversationId)!.seq);
+      const window=existingState.first_content_at==null?undefined:{firstContentAt:Number(existingState.first_content_at),lastContentAt:Number(existingState.last_content_at)};
+      const reason=memoryScheduleDue(window,now);
+      if(highest===Number(existingState.observed_seq)&&!reason&&!this.hasUnobservedMaterialPending(conversationId)) return undefined;
+    }
     return this.atomic(()=>{
       const state=this.materialState(conversationId);
       const newHuman=this.db.prepare(`SELECT 1 FROM messages m WHERE m.conversation_id=? AND m.role='user' AND m.message_kind='chat'
@@ -673,8 +729,10 @@ export class AutoMemoryStore {
       }
       let window=state.first_content_at==null?undefined:{firstContentAt:Number(state.first_content_at),lastContentAt:Number(state.last_content_at)};
       if(newContent) window=noteMemoryContent(window,now);
-      this.db.prepare('UPDATE auto_memory_material_state SET observed_seq=?,first_content_at=?,last_content_at=? WHERE conversation_id=?')
-        .run(highest,window?.firstContentAt??null,window?.lastContentAt??null,conversationId);
+      if(highest!==Number(state.observed_seq)||newContent) {
+        this.db.prepare('UPDATE auto_memory_material_state SET observed_seq=?,first_content_at=?,last_content_at=? WHERE conversation_id=?')
+          .run(highest,window?.firstContentAt??null,window?.lastContentAt??null,conversationId);
+      }
       const reason=memoryScheduleDue(window,now);
       if(!reason) return undefined;
       // Membership, rather than a max end_seq, owns coverage. Late delivered AI messages
@@ -734,6 +792,10 @@ export class AutoMemoryStore {
   }
   claimNext(conversationId: string, options: {owner:string;leaseMs:number;now?:number;pipeline?:AutoMemoryPipeline;jobIds?:readonly string[]}): AutoMemoryJob | undefined {
     if(!options.owner||!Number.isSafeInteger(options.leaseMs)||options.leaseMs<1) throw new Error('整理租约无效。');
+    const precheckCurrent=options.now??Date.now();
+    const precheck=this.nextPending(conversationId,options.pipeline);
+    if(!precheck||(options.jobIds!==undefined&&!options.jobIds.includes(String(precheck.id)))
+      ||precheck.status==='failed'||(precheck.status==='running'&&Number(precheck.lease_until)>precheckCurrent)) return undefined;
     return this.atomic(()=>{
       const current=options.now??Date.now();
       let row=this.nextPending(conversationId,options.pipeline);
@@ -776,16 +838,19 @@ export class AutoMemoryStore {
     if(!row) throw new Error('整理租约已失效。'); return row;
   }
   private messages(ids: readonly string[]): AutoMemoryMessage[] {
+    if (!ids.length) return [];
     // Stay below SQLite builds that retain the historical 999-variable limit.
     const chunkSize=400, uniqueIds=[...new Set(ids)], rowsById=new Map<string,Record<string,unknown>>();
     const imagesById=new Map<string,import('./image-context.js').MessageImage[]>();
     const contextById=new Map<string,string>();
-    const baseSql=`SELECT m.*,p.person_id,coalesce(r.status,CASE WHEN cf.status='sent' THEN 'failed' WHEN rd.status='sent' THEN 'completed' END) AS run_status,coalesce(d.status,rd.status,cf.status) AS delivery_status,input.ingest_seq AS turn_input_seq,
-        context.seq AS context_seq,a.external_user_id AS sender_id,inputa.external_user_id AS reply_sender_id,inputp.person_id AS reply_person_id,coalesce(r.input_message_id,rd.source_message_id,failed_task.message_id) AS input_message_id FROM messages m
-        LEFT JOIN actor_person_bindings p ON p.actor_id=m.actor_id LEFT JOIN agent_runs r ON r.input_message_id=m.id OR r.response_message_id=m.id
+    const baseSql=`SELECT m.*,p.person_id,coalesce(coalesce(r_in.status,r_out.status),CASE WHEN cf.status='sent' THEN 'failed' WHEN rd.status='sent' THEN 'completed' END) AS run_status,coalesce(d.status,rd.status,cf.status) AS delivery_status,input.ingest_seq AS turn_input_seq,
+        context.seq AS context_seq,a.external_user_id AS sender_id,inputa.external_user_id AS reply_sender_id,inputp.person_id AS reply_person_id,coalesce(r_in.input_message_id,r_out.input_message_id,rd.source_message_id,failed_task.message_id) AS input_message_id FROM messages m
+        LEFT JOIN actor_person_bindings p ON p.actor_id=m.actor_id
+        LEFT JOIN agent_runs r_in ON m.role='user' AND r_in.input_message_id=m.id
+        LEFT JOIN agent_runs r_out ON m.role='assistant' AND r_out.response_message_id=m.id
         LEFT JOIN research_deliveries rd ON rd.message_id=m.id
         LEFT JOIN channel_task_failures cf ON cf.message_id=m.id LEFT JOIN channel_tasks failed_task ON failed_task.id=cf.task_id
-        LEFT JOIN messages input ON input.id=coalesce(r.input_message_id,rd.source_message_id,failed_task.message_id) LEFT JOIN deliveries d ON d.message_id=m.id
+        LEFT JOIN messages input ON input.id=coalesce(r_in.input_message_id,r_out.input_message_id,rd.source_message_id,failed_task.message_id) LEFT JOIN deliveries d ON d.message_id=m.id
         LEFT JOIN actors a ON a.id=m.actor_id LEFT JOIN actors inputa ON inputa.id=input.actor_id
         LEFT JOIN actor_person_bindings inputp ON inputp.actor_id=input.actor_id
         LEFT JOIN conversation_context_messages context ON context.message_id=m.id WHERE m.id IN (`;
@@ -827,7 +892,7 @@ export class AutoMemoryStore {
     const baseVersion=Number(person.revision); const row=this.db.prepare('SELECT facts_json FROM person_profile_revisions WHERE person_id=? AND revision=?').get(personId,baseVersion);
     const facts=row?parse<ProfileFact[]>(row.facts_json):[];
     const at=timestamp();
-    const pending = this.db.prepare("SELECT name FROM sqlite_master WHERE name='person_profile_pending'").get()
+    const pending = this.pendingTableReady()
       ? this.db.prepare("SELECT id,content,source_message_id,source_type,subject_json FROM person_profile_pending WHERE person_id=? AND archived_revision IS NULL AND purpose='profile' ORDER BY rowid").all(personId)
         .map(row=>({id:String(row.id),content:String(row.content),sourceMessageId:String(row.source_message_id),sourceType:row.source_type as ProfileFact['sourceType'],
           ...(row.subject_json==null?{}:{subject:parse<ProfileSubjectEvidence>(row.subject_json)})})) : [];
@@ -916,14 +981,16 @@ export class AutoMemoryStore {
       })}));
     const profileFragments: NonNullable<AutoMemoryTaskInput['profileFragments']> = [];
     let fragmentBytes = 0;
-    for (const personId of people) for (const fragment of this.db.prepare(`SELECT id,content,source_type FROM person_fragments
-      WHERE person_id=? ORDER BY rowid DESC LIMIT 200`).all(personId)) {
-      const item = { personId, content: String(fragment.content), sourceType: fragment.source_type as ProfileFact['sourceType'],
-        messageIds: this.db.prepare('SELECT message_id FROM person_fragment_messages WHERE fragment_id=? ORDER BY message_id')
-          .all(String(fragment.id)).map(row => String(row.message_id)) };
-      const bytes = Buffer.byteLength(JSON.stringify(item));
-      if (fragmentBytes + bytes > 12000) continue;
-      fragmentBytes += bytes; profileFragments.push(item);
+    if (people.size > 0 && this.db.prepare('SELECT 1 FROM person_fragments LIMIT 1').get()) {
+      for (const personId of people) for (const fragment of this.db.prepare(`SELECT id,content,source_type FROM person_fragments
+        WHERE person_id=? ORDER BY rowid DESC LIMIT 200`).all(personId)) {
+        const item = { personId, content: String(fragment.content), sourceType: fragment.source_type as ProfileFact['sourceType'],
+          messageIds: this.db.prepare('SELECT message_id FROM person_fragment_messages WHERE fragment_id=? ORDER BY message_id')
+            .all(String(fragment.id)).map(row => String(row.message_id)) };
+        const bytes = Buffer.byteLength(JSON.stringify(item));
+        if (fragmentBytes + bytes > 12000) continue;
+        fragmentBytes += bytes; profileFragments.push(item);
+      }
     }
     const excludedProfileSourceIds = [...this.excludedProfileSources([...new Set([
       ...messages.map(message => message.id), ...profiles.flatMap(profile => [...profile.facts.flatMap(fact => fact.messageIds),
@@ -1230,6 +1297,12 @@ export class AutoMemoryStore {
         const baseline=input.profiles.find(p=>p.personId===profile.personId);
         if(!baseline||baseline.baseVersion!==profile.baseVersion) throw new Error('人物画像输入版本不匹配。');
         validateProfileUpdates(profile,baseline,input);
+        const captured=baseline.pending??[];
+        const priorIds = new Set([...(input.profileFragments ?? []).filter(fragment => fragment.personId === profile.personId).flatMap(fragment => fragment.messageIds),
+          ...baseline.facts.flatMap(old => old.messageIds)]);
+        const priorMessages = priorIds.size ? this.messages([...priorIds]) : [];
+        const allowed=new Map([...input.messages,...(input.materialsProtocol===3?materialProfileSources(input,baseline).values():[]),...(input.profileSources??[]).filter(message=>captured.some(item=>item.sourceMessageId===message.id)||priorIds.has(message.id)),
+          ...priorMessages].map(message=>[message.id,message]));
         for(const fact of profile.facts) {
           content(fact.content);
           if(!['self','third_party','inference'].includes(fact.sourceType)||!Array.isArray(fact.messageIds)) throw new Error('画像事实证据无效。');
@@ -1238,11 +1311,6 @@ export class AutoMemoryStore {
             assertProfileEvidenceStrength(fact,baseline,input);
             if(fact.field!==undefined) throw new Error('新画像事实不能输出旧分类字段。');
           }
-          const captured=baseline.pending??[];
-          const priorIds = new Set([...(input.profileFragments ?? []).filter(fragment => fragment.personId === profile.personId).flatMap(fragment => fragment.messageIds),
-            ...baseline.facts.flatMap(old => old.messageIds)]);
-          const allowed=new Map([...input.messages,...(input.materialsProtocol===3?materialProfileSources(input,baseline).values():[]),...(input.profileSources??[]).filter(message=>captured.some(item=>item.sourceMessageId===message.id)||priorIds.has(message.id)),
-            ...this.messages([...priorIds])].map(message=>[message.id,message]));
           if(!fact.messageIds.length||new Set(fact.messageIds).size!==fact.messageIds.length
             ||fact.messageIds.some(id=>!allowed.has(id)||allowed.get(id)!.role!=='user')
             ||(fact.sourceType==='self'&&fact.messageIds.some(id=>allowed.get(id)!.personId!==profile.personId))) throw new Error('人物画像必须引用有效真人来源，且自述必须属于本人。');
@@ -1251,12 +1319,13 @@ export class AutoMemoryStore {
         if(current.baseVersion!==baseline.baseVersion||JSON.stringify(current.facts)!==JSON.stringify(baseline.facts)) throw new Error('人物画像版本冲突，请重读后重试。');
         const pendingResults=validateProfilePendingResults(profile,baseline,input);
         for(const result of pendingResults) {
-          const captured=baseline.pending!.find(item=>item.id===result.pendingId)!;
+          const capturedItem=baseline.pending!.find(item=>item.id===result.pendingId)!;
           const live=current.pending?.find(item=>item.id===result.pendingId);
-          if(!live||!samePending(captured,live)) throw new Error('只能处理本次捕获且未经改变的人物待整理条目。');
+          if(!live||!samePending(capturedItem,live)) throw new Error('只能处理本次捕获且未经改变的人物待整理条目。');
         }
         // Validate the deduplicated final result, not just each model chunk.
-        assertProfileCapacity({...profile,facts:mergeProfileFacts(profile.facts)});
+        const normalizedFacts=mergeProfileFacts(profile.facts);
+        assertProfileCapacity({...profile,facts:normalizedFacts});
         this.writeProfile(profile,jobId);
         if(input.materialsProtocol===3) {
           // Pure baseline consolidation changes wording, but keeps the baseline's
@@ -1265,9 +1334,8 @@ export class AutoMemoryStore {
           const previous=this.db.prepare('SELECT facts_json FROM person_profile_revisions WHERE person_id=? AND revision=?')
             .get(profile.personId,profile.baseVersion);
           const previousFacts=previous?parseFrozen<ProfileFact[]>(previous.facts_json):[];
-          const normalized=mergeProfileFacts(profile.facts);
           for(const update of profile.updates??[]) if(update.evidence.length===0) {
-            const target=normalized.findIndex(fact=>sameFactContent(fact,profile.facts[update.factIndex]!));
+            const target=normalizedFacts.findIndex(fact=>sameFactContent(fact,profile.facts[update.factIndex]!));
             for(const index of update.baselineFactIndexes??[]) {
               const original=previousFacts.findIndex(fact=>sameFact(fact,baseline.facts[index]!));
               if(original<0||target<0) throw new MemoryStatePersistenceError('画像基线来源关联与完整旧版本不一致。');
@@ -1278,33 +1346,34 @@ export class AutoMemoryStore {
             }
           }
         }
+        const evidenceSources=new Map([...input.messages,...(input.profileSources??[]),...(input.materialsProtocol===3?input.recoveryReviewMessages??[]:[])].map(message=>[message.id,message]));
         for(const update of profile.updates??[]) for(const evidence of update.evidence) {
-          const source=[...input.messages,...(input.profileSources??[]),...(input.materialsProtocol===3?input.recoveryReviewMessages??[]:[])].find(message=>message.id===evidence.messageId)!;
-          const target=mergeProfileFacts(profile.facts).findIndex(fact=>sameFactContent(fact,profile.facts[update.factIndex]!));
+          const source=evidenceSources.get(evidence.messageId)!;
+          const target=normalizedFacts.findIndex(fact=>sameFactContent(fact,profile.facts[update.factIndex]!));
           this.db.prepare('INSERT OR IGNORE INTO person_profile_subject_updates VALUES (?,?,?,?,?,?,?)')
             .run(profile.personId,profile.baseVersion+1,target,evidence.messageId,source.personId!,
               JSON.stringify({messageId:evidence.messageId,subjectKind:evidence.subjectKind}),timestamp());
         }
         for(const result of pendingResults) {
-          const captured=baseline.pending!.find(item=>item.id===result.pendingId)!;
+          const capturedItem=baseline.pending!.find(item=>item.id===result.pendingId)!;
           const mergedFact=result.status==='merged'?profile.facts[result.factIndex]:undefined;
-          const normalizedIndex=mergedFact?mergeProfileFacts(profile.facts).findIndex(fact=>sameFactContent(fact,mergedFact)):null;
+          const normalizedIndex=mergedFact?normalizedFacts.findIndex(fact=>sameFactContent(fact,mergedFact)):null;
           this.db.prepare(`INSERT INTO person_profile_pending_results
             (job_id,pending_id,person_id,source_message_id,source_type,content_hash,outcome,profile_revision,fact_index,replacement_message_id,reason,created_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(jobId,captured.id,profile.personId,captured.sourceMessageId,captured.sourceType,hash(captured.content),result.status,
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(jobId,capturedItem.id,profile.personId,capturedItem.sourceMessageId,capturedItem.sourceType,hash(capturedItem.content),result.status,
             profile.baseVersion+1,normalizedIndex,result.status==='superseded'?result.replacementMessageId:null,result.status==='not_profile'?result.reason:null,timestamp());
           if(result.status==='merged') this.db.prepare('INSERT OR IGNORE INTO person_profile_revision_sources VALUES (?,?,?,?)')
-            .run(profile.personId,profile.baseVersion+1,normalizedIndex!,captured.sourceMessageId);
-          if(result.status==='merged'&&captured.subject) {
-            const speaker=[...input.messages,...(input.profileSources??[])].find(message=>message.id===captured.sourceMessageId)!;
+            .run(profile.personId,profile.baseVersion+1,normalizedIndex!,capturedItem.sourceMessageId);
+          if(result.status==='merged'&&capturedItem.subject) {
+            const speaker=evidenceSources.get(capturedItem.sourceMessageId)!;
             this.db.prepare('INSERT OR IGNORE INTO person_profile_subject_updates VALUES (?,?,?,?,?,?,?)')
-              .run(profile.personId,profile.baseVersion+1,normalizedIndex!,captured.sourceMessageId,speaker.personId!,
-                JSON.stringify({messageId:captured.sourceMessageId,subjectKind:captured.subject.subjectKind}),timestamp());
+              .run(profile.personId,profile.baseVersion+1,normalizedIndex!,capturedItem.sourceMessageId,speaker.personId!,
+                JSON.stringify({messageId:capturedItem.sourceMessageId,subjectKind:capturedItem.subject.subjectKind}),timestamp());
           }
           if(result.status!=='deferred') {
             // Internal acknowledged-queue cleanup only. Original messages, revisions and the receipt remain.
             const removed=this.db.prepare("DELETE FROM person_profile_pending WHERE id=? AND person_id=? AND archived_revision IS NULL AND purpose='profile'")
-              .run(captured.id,profile.personId);
+              .run(capturedItem.id,profile.personId);
             if(removed.changes!==1) throw new Error('人物待整理队列发生并发变更。');
           }
         }
@@ -1454,6 +1523,17 @@ export class AutoMemoryStore {
   /** Each replacement is a new, immutable attempt; no old progress or late model output is reused. */
   reserveRecoveryJobs(conversationId:string,now=Date.now(),authorization?:{jobId:string;reason:string}): string[] {
     if(!Number.isSafeInteger(now)||now<0) throw new Error('恢复时钟无效。');
+    if(!authorization) {
+      const hasUnregistered=this.db.prepare(`SELECT 1 FROM auto_memory_jobs j WHERE j.conversation_id=?
+        AND j.pipeline IN ('materials','compression') AND j.status='failed'
+        AND (NOT EXISTS(SELECT 1 FROM auto_memory_recoveries r WHERE r.failed_job_id=j.id)
+          OR NOT EXISTS(SELECT 1 FROM auto_memory_job_deferrals d WHERE d.job_id=j.id)) LIMIT 1`).get(conversationId);
+      const hasDue=this.db.prepare(`SELECT 1 FROM auto_memory_recoveries r JOIN auto_memory_jobs j ON j.id=r.failed_job_id
+        WHERE j.conversation_id=? AND r.replacement_job_id IS NULL
+        AND instr(COALESCE(j.error,''),'[state_persistence]')=0 AND instr(COALESCE(j.error,''),'[diagnostic_persistence]')=0
+        AND r.attempt<3 AND r.due_at<=? LIMIT 1`).get(conversationId,now);
+      if(!hasUnregistered&&!hasDue) return [];
+    }
     return this.atomic(()=>{
       for(const row of this.db.prepare(`SELECT j.id FROM auto_memory_jobs j WHERE j.conversation_id=?
         AND j.pipeline IN ('materials','compression') AND j.status='failed'
@@ -1636,12 +1716,16 @@ export class AutoMemoryStore {
   }
   listJobs(limit=100): {id:string;conversationId:string;pipeline:AutoMemoryPipeline;status:string;reason:string;attempts:number;error:string|null;deferred?:true;deferredReason?:string;retired?:true;retiredReason?:string;isolated?:true;isolatedReason?:string;recovery?:ReturnType<AutoMemoryStore['recoveryInfo']>}[] {
     if(!Number.isSafeInteger(limit)||limit<1||limit>1000) throw new Error('任务查询数量无效。');
-    return this.db.prepare(`SELECT j.id,j.conversation_id,j.pipeline,j.status,j.reason,j.attempts,j.error,d.reason AS deferred_reason,r.reason AS retired_reason,i.reason AS isolated_reason
+    return this.db.prepare(`SELECT j.id,j.conversation_id,j.pipeline,j.status,j.reason,j.attempts,j.error,d.reason AS deferred_reason,r.reason AS retired_reason,i.reason AS isolated_reason,
+      rec.root_job_id AS rec_root_job_id,rec.attempt AS rec_attempt,rec.due_at AS rec_due_at,rec.replacement_job_id AS rec_replacement_job_id,rec.manual_reason AS rec_manual_reason
       FROM auto_memory_jobs j LEFT JOIN auto_memory_job_deferrals d ON d.job_id=j.id
-      LEFT JOIN auto_memory_job_retirements r ON r.job_id=j.id LEFT JOIN auto_memory_legacy_isolations i ON i.job_id=j.id ORDER BY j.rowid DESC LIMIT ?`).all(limit)
+      LEFT JOIN auto_memory_job_retirements r ON r.job_id=j.id LEFT JOIN auto_memory_legacy_isolations i ON i.job_id=j.id
+      LEFT JOIN auto_memory_recoveries rec ON rec.failed_job_id=j.id ORDER BY j.rowid DESC LIMIT ?`).all(limit)
       .map(r=>({id:String(r.id),conversationId:String(r.conversation_id),pipeline:r.pipeline as AutoMemoryPipeline,
         status:String(r.status),reason:String(r.reason),attempts:Number(r.attempts),error:r.error==null?null:String(r.error),
-        ...(this.recoveryInfo(String(r.id))?{recovery:this.recoveryInfo(String(r.id))}:{}),
+        ...(r.rec_root_job_id==null?{}:{recovery:{rootJobId:String(r.rec_root_job_id),attempt:Number(r.rec_attempt),dueAt:Number(r.rec_due_at),
+          ...(r.rec_replacement_job_id==null?{}:{replacementJobId:String(r.rec_replacement_job_id)}),exhausted:Number(r.rec_attempt)>=3,
+          ...(r.rec_manual_reason==null?{}:{manualReason:String(r.rec_manual_reason)})}}),
         ...(r.deferred_reason==null?{}:{deferred:true as const,deferredReason:String(r.deferred_reason)}),
         ...(r.retired_reason==null?{}:{retired:true as const,retiredReason:String(r.retired_reason)}),
         ...(r.isolated_reason==null?{}:{isolated:true as const,isolatedReason:String(r.isolated_reason)})}));

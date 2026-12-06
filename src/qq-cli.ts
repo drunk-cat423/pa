@@ -46,6 +46,8 @@ async function main(): Promise<void> {
   let channel: QQChannel | undefined;
   let harness: ChannelHarness | undefined;
   let stopping: Promise<void> | undefined;
+  let resolveStop!: () => void;
+  const stopRequested = new Promise<void>(resolve => { resolveStop = resolve; });
   let budgetDrain: Promise<void> | undefined;
   let statusQueue: Promise<unknown> = Promise.resolve();
   let accepting = false;
@@ -67,6 +69,7 @@ async function main(): Promise<void> {
   }
   function stop(): Promise<void> {
     if (stopping) return stopping;
+    resolveStop();
     stopping = (async () => {
       clearTimeout(replayTimer);
       channel?.close();
@@ -179,9 +182,7 @@ async function main(): Promise<void> {
     if (stopping) await stopping;
     else status('ready_waiting_for_mention');
     // WebSocket and heartbeat keep the process alive. Cleanup is triggered by signals/budget/failure.
-    await new Promise<void>(resolve => {
-      const timer = setInterval(() => { if (stopping) { clearInterval(timer); resolve(); } }, 100);
-    });
+    await stopRequested;
     await stopping;
     status('stopped');
   } finally {
