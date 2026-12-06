@@ -1,0 +1,30 @@
+[Unit]
+Description=PA registered project read-only Codex worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pa-codex-read
+Group=pa-codex-read-client
+EnvironmentFile=/etc/pa-codex-read.env
+ExecStart=/opt/node-v24.15.0/bin/node /opt/pa/current/dist/codex-read-service.js
+WorkingDirectory=/var/lib/pa-codex-read
+RuntimeDirectory=pa-codex-read
+RuntimeDirectoryMode=0750
+StateDirectory=pa-codex-read
+StateDirectoryMode=0700
+UMask=0077
+KillMode=control-group
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+InaccessiblePaths=-/etc/pa -/etc/pa-publisher -/var/lib/pa -/var/lib/pa-publisher -/var/lib/pa-codex-probe -/opt/pa/maintenance
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

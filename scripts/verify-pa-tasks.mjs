@@ -13,6 +13,15 @@ const compiler = join(repo, 'node_modules', 'typescript', 'bin', 'tsc');
 const planFile = 'docs/design/task-coordinator-verification.json';
 const usage = '用法 node scripts/verify-pa-tasks.mjs doctor | list | run <feature> | list-stage | plan [stage]';
 const features = {
+  'CODEX-READ': {
+    test: 'test/codex-read-e2e.test.mjs',
+    name: 'QQ analysis reads only the pinned files while an independent text task finishes',
+    testFiles: ['test/codex-read-route.test.mjs','test/codex-read-adapter.test.mjs', 'test/codex-read-service.test.mjs'],
+    additional: ['本人私聊按登记项目和固定提交接分析任务，重放与拒绝不触发额外执行',
+      'Codex pool preserves old text capacity and reconciles the original socket after admission is disabled',
+      'read worker returns the saved report after restart without a second CLI start'],
+    fixtures: ['test/fixtures/turn-preparation.mjs'],
+  },
   P6: {
     test: 'test/task-coordinator-p6.test.mjs',
     testFiles: ['test/task-coordinator-operations.test.mjs', 'test/task-coordinator-upgrade.test.mjs', 'test/ops-status.test.mjs'],

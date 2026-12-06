@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { PaConfig } from '../config.js';
 import { applyModelPayload } from '../model-capabilities.js';
 import { createConfiguredModel, estimateContext } from '../runtime.js';
+import { CODEX_READ_POOL, CODEX_READ_WORKER, createCodexReadAdapter } from './codex-read-adapter.js';
 import { ArtifactUnavailableError } from './artifacts.js';
 import type { TaskDeliveryStore } from './delivery-store.js';
 import { WorkerRegistry } from './registry.js';
@@ -208,11 +209,26 @@ export function createTaskExecutionHost({
       return { disposition: 'requested' };
     },
   });
+  const poolLimits = new Map([[poolId, maxConcurrent]]);
+  const connectionSecrets = new Map([[workerId, secret]]);
+  const readConfig = config.codexRead;
+  const socket = store.scheduling.bindAdditionalPool(
+    { maxConcurrent, maxConcurrentPerOwner: maxConcurrent, poolLimits }, CODEX_READ_POOL, 1, readConfig?.socketPath,
+  );
+  let readConnection: WorkerConnection;
+  if (socket) {
+    poolLimits.set(CODEX_READ_POOL, 1);
+    connectionSecrets.set(CODEX_READ_WORKER, randomBytes(32).toString('hex'));
+    const port = store.scheduling.workerPort(now);
+    registry.register(createCodexReadAdapter(socket, readConfig?.projects, () => readConnection,
+      key => port.getAttempt(key)?.materials));
+  }
   const scheduler = new TaskScheduler({
-    store, registry, connectionSecrets: new Map([[workerId, secret]]), maxConcurrent, now,
-    poolLimits: new Map([[poolId, maxConcurrent]]),
+    store, registry, connectionSecrets, maxConcurrent, now, poolLimits,
+    isHealthy: worker => worker.workerId !== CODEX_READ_WORKER || !!readConfig,
   });
   connection = scheduler.endpoint.authenticate(workerId, secret)!;
+  if (socket) readConnection = scheduler.endpoint.authenticate(CODEX_READ_WORKER, connectionSecrets.get(CODEX_READ_WORKER)!)!;
 
   return {
     scheduler,

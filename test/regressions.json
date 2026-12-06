@@ -388,6 +388,12 @@
       "reason": "用户明确同意把历史逐条SQL改批量；保留1000条真实SQLite输出等价及3000到9次查询的比较。"
     },
     {
+      "file": "test/storage-efficiency.test.mjs",
+      "name": "诊断连接复用保持脱敏与删库重创安全，锁目录自动清理且运行时暴露常量窗口",
+      "basis": "critical",
+      "reason": "验证诊断连接复用与快速脱敏路径保留完整敏感字段遮盖、删库重创恢复及Windows临时目录不发生EBUSY，同时确认锁空目录回收和contextWindow常量暴露。"
+    },
+    {
       "file": "test/tool-recovery-e2e.test.mjs",
       "name": "真实Pi循环：准备schema和跨目标字段被拒后可修正，未保存承诺仅重写一次且不扩大预算",
       "basis": "incident",
@@ -554,6 +560,30 @@
       "name": "P6 upgrades a populated v4 database without replaying execution or delivery",
       "basis": "critical",
       "reason": "升级现有任务库不能丢失原版文件、重发未知结果或重新执行可能已收费的任务。"
+    },
+    {
+      "file": "test/codex-read-e2e.test.mjs",
+      "name": "QQ analysis reads only the pinned files while an independent text task finishes",
+      "basis": "critical",
+      "reason": "防止把未登记文件或未提交内容交给模型，重复收费，或慢分析阻塞独立文字任务。"
+    },
+    {
+      "file": "test/codex-read-route.test.mjs",
+      "name": "本人私聊按登记项目和固定提交接分析任务，重放与拒绝不触发额外执行",
+      "basis": "critical",
+      "reason": "未经本人明确授权不得注册模型工具、推断项目或把代码工作交给普通文字执行方。"
+    },
+    {
+      "file": "test/codex-read-adapter.test.mjs",
+      "name": "Codex pool preserves old text capacity and reconciles the original socket after admission is disabled",
+      "basis": "critical",
+      "reason": "启用或关闭新接单后仍保留旧文字容量，只按原请求键核对未知执行。"
+    },
+    {
+      "file": "test/codex-read-service.test.mjs",
+      "name": "read worker returns the saved report after restart without a second CLI start",
+      "basis": "critical",
+      "reason": "跨重启重新提交同一请求不可二次启动 CLI；变更内容的同键请求不得覆盖已保存结果。"
     },
     {
       "file": "test/task-coordinator-p4.test.mjs",

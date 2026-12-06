@@ -93,6 +93,11 @@ function resourcesFor(owner: string, worker: WorkerDeclaration, workspace: strin
   ];
 }
 
+function policyJson(limits: SchedulingLimits): string {
+  const pools = [...limits.poolLimits].sort(([a], [b]) => a < b ? -1 : Number(a > b));
+  return JSON.stringify([limits.maxConcurrent, limits.maxConcurrentPerOwner, pools]);
+}
+
 function used(usage: Usage, kind: ResourceKind, key: string): number {
   return usage[kind].get(key) ?? 0;
 }
@@ -139,9 +144,31 @@ export class TaskSchedulingStore {
     };
   }
 
+  /** Bind the local socket to the pool so uncertain attempts stay inspectable after new admission is disabled. */
+  bindAdditionalPool(prior: SchedulingLimits, poolId: string, units: number, socketPath?: string): string | undefined {
+    if (!socketPath && !this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_local_pool_endpoints'").get()) {
+      return undefined;
+    }
+    return inImmediateTransaction(this.db, () => {
+      this.db.exec('CREATE TABLE IF NOT EXISTS task_local_pool_endpoints (pool_id TEXT PRIMARY KEY, socket_path TEXT NOT NULL) STRICT');
+      const saved = this.db.prepare('SELECT socket_path FROM task_local_pool_endpoints WHERE pool_id=?').get(poolId);
+      if (saved && socketPath && saved.socket_path !== socketPath) throw new Error('inconsistent_worker_socket');
+      const bound = saved ? String(saved.socket_path) : socketPath;
+      if (!bound) return undefined;
+      const previous = policyJson(prior);
+      const expanded = policyJson({ ...prior, poolLimits: new Map(prior.poolLimits).set(poolId, units) });
+      const existing = this.db.prepare('SELECT limits_json FROM task_scheduler_policy WHERE singleton=1').get();
+      if (existing && existing.limits_json !== previous && existing.limits_json !== expanded) throw new Error('inconsistent_scheduler_limits');
+      // Only an additive pool is allowed. Existing global, per-owner, pool and worker ceilings remain authoritative.
+      if (!existing) this.db.prepare('INSERT INTO task_scheduler_policy (singleton,limits_json) VALUES (1,?)').run(expanded);
+      else if (existing.limits_json === previous) this.db.prepare('UPDATE task_scheduler_policy SET limits_json=? WHERE singleton=1').run(expanded);
+      if (!saved) this.db.prepare('INSERT INTO task_local_pool_endpoints VALUES (?,?)').run(poolId, bound);
+      return bound;
+    });
+  }
+
   configure(limits: SchedulingLimits, workers: readonly WorkerDeclaration[]): void {
-    const pools = [...limits.poolLimits].sort(([a], [b]) => a < b ? -1 : Number(a > b));
-    const policy = JSON.stringify([limits.maxConcurrent, limits.maxConcurrentPerOwner, pools]);
+    const policy = policyJson(limits);
     inImmediateTransaction(this.db, () => {
       this.db.prepare('INSERT INTO task_scheduler_policy (singleton, limits_json) VALUES (1, ?) ON CONFLICT DO NOTHING').run(policy);
       if (this.db.prepare('SELECT limits_json FROM task_scheduler_policy WHERE singleton = 1').get()?.limits_json !== policy) {
