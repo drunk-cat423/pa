@@ -388,6 +388,12 @@
       "reason": "用户明确同意把历史逐条SQL改批量；保留1000条真实SQLite输出等价及3000到9次查询的比较。"
     },
     {
+      "file": "test/storage-efficiency.test.mjs",
+      "name": "诊断连接复用保持脱敏与删库重创安全，锁目录自动清理且运行时暴露常量窗口",
+      "basis": "critical",
+      "reason": "验证诊断连接复用与快速脱敏路径保留完整敏感字段遮盖、删库重创恢复及Windows临时目录不发生EBUSY，同时确认锁空目录回收和contextWindow常量暴露。"
+    },
+    {
       "file": "test/tool-recovery-e2e.test.mjs",
       "name": "真实Pi循环：准备schema和跨目标字段被拒后可修正，未保存承诺仅重写一次且不扩大预算",
       "basis": "incident",
