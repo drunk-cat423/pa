@@ -35,8 +35,37 @@ export interface ImageMetadataPreflight {
   estimatedBase64Bytes: number;
   estimatedRequestBytes: number;
 }
+const IMAGE_ID_CACHE_MAX = 16;
+const IMAGE_ID_CACHE_MAX_URL_CHARS = 20 * 1024 * 1024;
+const imageUrlObjectIds = new WeakMap<object, { url: string; id: string }>();
+const imageUrlStringIds = new Map<string, string>();
+
+function cachedDataUrlIdentity(url: string, owner?: object): string {
+  if (owner) {
+    const hit = imageUrlObjectIds.get(owner);
+    if (hit && hit.url === url) return hit.id;
+  }
+  const cached = imageUrlStringIds.get(url);
+  if (cached !== undefined) {
+    imageUrlStringIds.delete(url);
+    imageUrlStringIds.set(url, cached);
+    if (owner) imageUrlObjectIds.set(owner, { url, id: cached });
+    return cached;
+  }
+  const id = `data-${createHash('sha256').update(url).digest('hex')}`;
+  if (url.length <= IMAGE_ID_CACHE_MAX_URL_CHARS) {
+    if (imageUrlStringIds.size >= IMAGE_ID_CACHE_MAX) {
+      const oldest = imageUrlStringIds.keys().next().value;
+      if (oldest !== undefined) imageUrlStringIds.delete(oldest);
+    }
+    imageUrlStringIds.set(url, id);
+  }
+  if (owner) imageUrlObjectIds.set(owner, { url, id });
+  return id;
+}
+
 const imageIdentity = (block: Exclude<ImageContent, { type: 'text' }>) => block.type === 'file' ? block.file_id
-  : `data-${createHash('sha256').update(block.image_url.url).digest('hex')}`;
+  : cachedDataUrlIdentity(block.image_url.url, block.image_url);
 
 /** Reject obviously oversized current-turn images using metadata, before reading originals. */
 export function preflightImageMetadata(images: readonly Pick<MessageImage, 'imageId' | 'bytes'>[], options: ImageMetadataPreflightOptions = {}): ImageMetadataPreflight {
@@ -100,18 +129,60 @@ export function projectImagePayload(payload: unknown, projections: readonly Imag
 /** Visual bytes/file-id lengths are not image token estimates. */
 export function imageTokenPayload(payload: unknown): { text: unknown; imageIds: string[] } {
   const imageIds: string[] = [];
-  const text = JSON.parse(JSON.stringify(payload, (_key, value) => {
-    if (value && typeof value === 'object' && value.type === 'file' && typeof value.file_id === 'string') {
-      imageIds.push(value.file_id);
+  const walk = (value: unknown): unknown => {
+    if (value === null || typeof value !== 'object') return value;
+    if (Array.isArray(value)) {
+      let copy: unknown[] | undefined;
+      for (let i = 0; i < value.length; i++) {
+        const item = value[i];
+        const next = walk(item);
+        if (next !== item) {
+          if (!copy) copy = value.slice(0, i);
+          copy.push(next);
+        } else if (copy) {
+          copy.push(item);
+        }
+      }
+      return copy ?? value;
+    }
+    const target = typeof (value as { toJSON?: unknown }).toJSON === 'function'
+      ? (value as { toJSON: () => unknown }).toJSON()
+      : value;
+    if (target === null || typeof target !== 'object') return target;
+    if (Array.isArray(target)) return walk(target);
+    const rec = target as Record<string, unknown>;
+    if (rec.type === 'file' && typeof rec.file_id === 'string') {
+      imageIds.push(rec.file_id);
       return { type: 'file' };
     }
-    if (value && typeof value === 'object' && value.type === 'image_url' && typeof value.image_url?.url === 'string') {
-      imageIds.push(imageIdentity(value));
+    const imageUrl = rec.image_url;
+    if (rec.type === 'image_url' && imageUrl && typeof imageUrl === 'object'
+      && !Array.isArray(imageUrl) && typeof (imageUrl as { url?: unknown }).url === 'string') {
+      imageIds.push(cachedDataUrlIdentity((imageUrl as { url: string }).url, imageUrl));
       return { type: 'image_url' };
     }
-    return value;
-  }));
-  return { text, imageIds };
+    let copy: Record<string, unknown> | undefined;
+    const keys = Object.keys(rec);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
+      const child = rec[key];
+      const next = walk(child);
+      if (next !== child) {
+        if (!copy) {
+          copy = {};
+          for (let j = 0; j < i; j++) {
+            const prevKey = keys[j]!;
+            copy[prevKey] = rec[prevKey];
+          }
+        }
+        copy[key] = next;
+      } else if (copy) {
+        copy[key] = child;
+      }
+    }
+    return copy ?? target;
+  };
+  return { text: walk(payload), imageIds };
 }
 
 export function imageMetadata(image: MessageImage) {

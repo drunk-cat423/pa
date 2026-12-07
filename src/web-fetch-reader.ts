@@ -2,11 +2,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fetchWebPage, normalizeWebFetchUrl, WebFetchError, type WebFetchConfig } from './web-fetch.js';
 
 type Document = Awaited<ReturnType<typeof fetchWebPage>>;
+type CachedDocument = { document: Document; contentHash: string };
 type FetchDocument = typeof fetchWebPage;
 
 /** One reader per foreground task; neither documents nor cursor authority cross tasks. */
 export class WebFetchReader {
-  private readonly documents = new Map<string, Promise<Document>>();
+  private readonly documents = new Map<string, Promise<CachedDocument>>();
   private readonly cursors = new Map<string, { url: string; offset: number }>();
   private usedBytes = 0;
   private reads = 0;
@@ -32,14 +33,14 @@ export class WebFetchReader {
     const cursor = input.cursor === undefined ? undefined : this.cursors.get(input.cursor);
     if (input.cursor !== undefined && (!cursor || cursor.url !== url))
       throw new Error('网页续读游标无效、已过期或不属于此链接，请勿重试猜测游标。');
-    let document = this.documents.get(url);
-    const cached = Boolean(document);
-    if (!document) {
+    let cachedEntry = this.documents.get(url);
+    const cached = Boolean(cachedEntry);
+    if (!cachedEntry) {
       // Retain failures too: another call for this URL never becomes an implicit retry.
-      document = this.fetchWithRetry(url, signal);
-      this.documents.set(url, document);
+      cachedEntry = this.fetchWithRetry(url, signal);
+      this.documents.set(url, cachedEntry);
     }
-    const response = await document;
+    const { document: response, contentHash } = await cachedEntry;
     if (this.disposed) throw new Error('本轮网页缓存已释放。');
     signal?.throwIfAborted();
     const { text, ...metadata } = response;
@@ -80,15 +81,17 @@ export class WebFetchReader {
       }
     }
     this.usedBytes += Buffer.byteLength(output, 'utf8');
-    return { url: response.url, text: output, coverage: { offset, end: low, totalChars: text.length,
-      contentHash: createHash('sha256').update(text).digest('hex') } };
+    return { url: response.url, text: output, coverage: { offset, end: low, totalChars: text.length, contentHash } };
   }
 
-  private async fetchWithRetry(url: string, signal?: AbortSignal): Promise<Document> {
+  private async fetchWithRetry(url: string, signal?: AbortSignal): Promise<CachedDocument> {
     for (let attempt = 1; ; attempt++) {
       signal?.throwIfAborted();
       this.budget.onNetworkAttempt?.(url, attempt);
-      try { return await this.fetchDocument(url, this.config, signal); }
+      try {
+        const document = await this.fetchDocument(url, this.config, signal);
+        return { document, contentHash: createHash('sha256').update(document.text).digest('hex') };
+      }
       catch (error) {
         // Only transient transport failures: login/403/unsupported formats never benefit from blind retries.
         if (signal?.aborted || attempt >= (this.budget.maxNetworkAttempts ?? 1)

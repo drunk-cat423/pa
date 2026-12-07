@@ -81,10 +81,17 @@ function validDay(day: string): void {
 /** Research artifacts have their own ledger; none are written to chat, Topic or profiles here. */
 export class ResearchStore {
   private readonly root: string;
+  private retentionRunsTableExists?: boolean;
   readonly workflow: ResearchWorkflowStore;
   constructor(private readonly db: DatabaseSync, private readonly transaction: <T>(operation: () => T) => T, dataDir: string) {
     this.root = join(resolve(dataDir), 'research');
     this.workflow = new ResearchWorkflowStore(db,transaction,dataDir);
+  }
+
+  private hasRetentionRunsTable(): boolean {
+    return this.retentionRunsTableExists ??= Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_retention_runs'").get(),
+    );
   }
 
   private identity(conversationId: string, sourceMessageId: string): { actorId: string; personId: string } {
@@ -270,7 +277,7 @@ export class ResearchStore {
 
   nextNotification(routes: readonly ChannelRoute[]): ResearchTaskMetadata | undefined {
     const filter = this.routeFilter(routes);
-    const retention = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_retention_runs'").get()
+    const retention = this.hasRetentionRunsTable()
       ? `AND NOT EXISTS (SELECT 1 FROM research_retention_runs runs,json_each(runs.plan_json,'$.candidates') candidate
           WHERE runs.status IN ('pending','done') AND json_extract(candidate.value,'$.taskId')=t.id)` : '';
     const row = this.db.prepare(`SELECT t.id FROM research_tasks t JOIN conversations c ON c.id=t.conversation_id
@@ -308,14 +315,15 @@ export class ResearchStore {
     });
   }
 
-  checkpoint(id: string, attempt: number, progress: ResearchProgress): void {
-    this.transaction(() => {
+  checkpoint(id: string, attempt: number, progress: ResearchProgress): string | undefined {
+    return this.transaction(() => {
       const task = this.running(id,attempt);
       if (!task.budget) throw new MemoryError('研究预算未保存。');
       for (const [key,max] of [['modelCalls',task.budget.maxModelCalls],['toolCalls',task.budget.maxToolCalls],['searchCalls',task.budget.maxSearchCalls]] as const) {
         integer(progress[key],key,task.usage[key],max);
       }
       const at = timestamp(), error = progress.error === undefined ? null : text(progress.error,'研究错误',2000);
+      let evidenceId: string | undefined;
       if (progress.evidence !== undefined) {
         const evidence = JSON.stringify(progress.evidence);
         if (Buffer.byteLength(evidence,'utf8') > 128_000) throw new MemoryError('单份研究证据过长。');
@@ -323,10 +331,15 @@ export class ResearchStore {
         if (total + Buffer.byteLength(evidence,'utf8') > 4_000_000) throw new MemoryError('研究资料存储已达单任务上限。');
         const ordinal = Number(this.db.prepare('SELECT coalesce(max(ordinal),0)+1 AS ordinal FROM research_evidence WHERE task_id=? AND attempt=?').get(id,attempt)?.ordinal);
         this.db.prepare('INSERT INTO research_evidence VALUES(?,?,?,?,?)').run(id,attempt,ordinal,evidence,at);
+        const globalIndex = Number(this.db.prepare(
+          'SELECT count(*) AS count FROM research_evidence WHERE task_id=? AND (attempt<? OR (attempt=? AND ordinal<=?))',
+        ).get(id,attempt,attempt,ordinal)?.count ?? ordinal);
+        evidenceId = `e${globalIndex}`;
       }
       this.db.prepare('UPDATE research_attempts SET usage_json=?,reason=coalesce(?,reason),updated_at=? WHERE task_id=? AND attempt=?')
         .run(JSON.stringify({modelCalls:progress.modelCalls,toolCalls:progress.toolCalls,searchCalls:progress.searchCalls}),error,at,id,attempt);
       this.db.prepare('UPDATE research_tasks SET updated_at=? WHERE id=?').run(at,id);
+      return evidenceId;
     });
   }
 
@@ -467,7 +480,7 @@ export class ResearchStore {
   }
 
   private contentExpired(id: string, path?: string): boolean {
-    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_retention_runs'").get()) return false;
+    if (!this.hasRetentionRunsTable()) return false;
     if (path) return !!this.db.prepare(`SELECT 1 FROM research_retention_runs r, json_each(r.plan_json,'$.candidates') c,
       json_each(c.value,'$.files') f WHERE r.status IN ('pending','done')
       AND json_extract(c.value,'$.taskId')=? AND json_extract(f.value,'$.path')=? LIMIT 1`).get(id,path);

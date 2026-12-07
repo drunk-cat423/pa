@@ -8,8 +8,11 @@ const CHUNK_BYTES = 8192;
 const LEGACY_MAX_BLOCKS = 2048;
 const MAX_BLOCKS = 32768;
 const MAX_PARTS = 131072;
-const MAX_EMBEDDED_LINES = 8192;
-const MAX_EMBEDDED_DEPTH = 64;
+const LINE_PER_CHUNK_THRESHOLD = 4096;
+const MIN_LINE_CHUNK_CHARS = 512;
+const MAX_LINE_CHUNK_CHARS = 2048;
+const SPLIT_STRING_MIN_CHARS = 256;
+const MAX_SPLIT_DEPTH = 4;
 const MAX_METADATA_BYTES = 4 * 1024 * 1024;
 const MAX_BYTES = 16 * 1024 * 1024;
 const HASH = /^[0-9a-f]{64}$/;
@@ -43,11 +46,15 @@ export function contextFootprint(payload: unknown, version: 1 | 2 = VERSION,
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return undefined;
   const visual = imageTokenPayload(payload);
   if (visual.imageIds.length > MAX_REQUEST_IMAGES) return undefined;
-  const { messages, ...envelope } = visual.text as Record<string, unknown>;
+  const textObj = visual.text as Record<string, unknown>;
+  const { messages, ...envelope } = textObj;
   if (!Array.isArray(messages)) return undefined;
   const blocks = new Map<string, { hash: string; bytes: number; count: number }>();
+  const activeCache: ContextFootprintCache = cache ?? new Map();
   let bytes = 0, count = 0, invalid = false;
   const addBlock = (digest: string, size: number) => {
+    bytes += size;
+    if (bytes > MAX_BYTES) { invalid = true; return; }
     if (++count > (version === 1 ? LEGACY_MAX_BLOCKS : MAX_PARTS)) { invalid = true; return; }
     const key = `${digest}:${size}`;
     const previous = blocks.get(key);
@@ -56,7 +63,8 @@ export function contextFootprint(payload: unknown, version: 1 | 2 = VERSION,
     if (blocks.size > (version === 1 ? LEGACY_MAX_BLOCKS : MAX_BLOCKS)) invalid = true;
   };
   const add = (value: string) => {
-    const cached = cache?.get(value);
+    if (!value || invalid) return;
+    const cached = activeCache.get(value);
     if (cached) {
       for (const chunk of cached) {
         if (invalid) break;
@@ -65,126 +73,126 @@ export function contextFootprint(payload: unknown, version: 1 | 2 = VERSION,
       return;
     }
     const data = Buffer.from(value, 'utf8');
-    const chunks: { hash: string; bytes: number }[] | undefined = cache ? [] : undefined;
+    const chunks: { hash: string; bytes: number }[] = [];
     for (let offset = 0; offset < data.length && !invalid; offset += CHUNK_BYTES) {
       const chunk = data.subarray(offset, offset + CHUNK_BYTES);
       const digest = hash(chunk);
-      chunks?.push({ hash: digest, bytes: chunk.length });
+      chunks.push({ hash: digest, bytes: chunk.length });
       addBlock(digest, chunk.length);
     }
-    if (chunks && !invalid) cache!.set(value, chunks);
+    if (!invalid) activeCache.set(value, chunks);
   };
-  const escaped = (value: string) => JSON.stringify(value).slice(1, -1);
-  // Strings can themselves hold JSON/JSONL history (including inside content[].text).
-  // Parse only to locate boundaries; retain original spelling, whitespace and every
-  // layer of escaping. Property additions cannot shift unrelated field fingerprints.
-  const splitJson = (source: string, encode: (value: string) => string, depth: number) => {
-    // A repeated-alternation regex can overflow V8's regexp stack near 16 MiB.
-    const quoted = (start: number) => {
-      let end = start;
-      while ((end = source.indexOf('"', end + 1)) >= 0) {
-        let slashes = 0;
-        for (let cursor = end - 1; source[cursor] === '\\'; cursor--) slashes++;
-        if (slashes % 2 === 0) return source.slice(start, end + 1);
-      }
-      throw new Error('Invalid serialized context string.');
-    };
-    let offset = 0;
-    const stringPart = (token: string) => {
-      const decoded: unknown = JSON.parse(token);
-      // Nested JSON may spell characters as \uXXXX or \/. Re-escaping those
-      // spellings would change the byte partition, so keep that token intact.
-      if (typeof decoded === 'string' && token === JSON.stringify(decoded) && depth < 8) {
-        const lines = embedded(decoded);
-        if (lines) {
-          add(encode('"'));
-          for (const line of lines) {
-            if (line.json) splitJson(line.text, value => encode(escaped(value)), depth + 1);
-            else add(encode(escaped(line.text)));
-          }
-          add(encode('"'));
-          return;
-        }
-      }
-      add(encode(token));
-    };
-    while (offset < source.length && !invalid) {
-      if (source[offset] === '"') {
-        const token = quoted(offset);
-        offset += token.length;
-        const tail = /^\s*:\s*/.exec(source.slice(offset));
-        if (tail) {
-          const prefix = token + tail[0];
-          offset += tail[0].length;
-          add(encode(prefix));
-          if (source[offset] === '"') {
-            const value = quoted(offset);
-            offset += value.length;
-            stringPart(value);
-          } else {
-            const value = /^[^\s,\[\]{}]+/.exec(source.slice(offset))?.[0] ?? source[offset]!;
-            add(encode(value));
-            offset += value.length;
-          }
-        } else stringPart(token);
-      } else {
-        const token = /^(?:\s+|[^"\s,\[\]{}]+|[\s\S])/.exec(source.slice(offset))![0];
-        add(encode(token));
-        offset += token.length;
-      }
+  const hasSplitString = (value: unknown, depth: number): boolean => {
+    if (typeof value === 'string') return value.length > SPLIT_STRING_MIN_CHARS && value.includes('\n');
+    if (depth >= MAX_SPLIT_DEPTH || value === null || typeof value !== 'object') return false;
+    if (Array.isArray(value)) return value.some(item => hasSplitString(item, depth + 1));
+    if (typeof (value as { toJSON?: unknown }).toJSON === 'function') return false;
+    for (const child of Object.values(value as Record<string, unknown>)) {
+      if (hasSplitString(child, depth + 1)) return true;
     }
+    return false;
   };
-  function embedded(text: string): { text: string; json: boolean }[] | undefined {
-    const isJson = (value: string) => {
-      if (!/^[\s]*[\[{]/.test(value)) return false;
-      // JSON.parse builds the entire candidate before the fingerprint budget
-      // can stop it. Bound structure first without allocating an object tree.
-      let depth = 0, nodes = 0, quoted = false;
-      const limit = MAX_PARTS - count;
-      for (let index = 0; index < value.length; index++) {
-        const char = value[index];
-        if (quoted) {
-          if (char === '\\') index++;
-          else if (char === '"') quoted = false;
-        } else if (char === '"') {
-          quoted = true;
-          nodes++;
-        } else if (char === '[' || char === '{') {
-          if (++depth > MAX_EMBEDDED_DEPTH) return false;
-          nodes++;
-        } else if (char === ']' || char === '}') {
-          if (--depth < 0) return false;
-        } else if (char === ',' || char === ':') nodes++;
-        if (nodes > limit) return false;
+  const lineBoundaryHash = (text: string, start: number, end: number): number => {
+    let h = 2166136261;
+    const step = Math.max(1, (end - start) >> 4);
+    for (let i = start; i < end; i += step) {
+      h ^= text.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  };
+  const emitStringLines = (value: string) => {
+    add('"');
+    const lineByLine = value.length <= LINE_PER_CHUNK_THRESHOLD;
+    let chunkStart = 0;
+    let start = 0;
+    while (start < value.length && !invalid) {
+      const newline = value.indexOf('\n', start);
+      const end = newline < 0 ? value.length : newline + 1;
+      const chunkLen = end - chunkStart;
+      if (lineByLine || end === value.length || chunkLen >= MAX_LINE_CHUNK_CHARS
+        || (chunkLen >= MIN_LINE_CHUNK_CHARS && (lineBoundaryHash(value, start, end) & 3) === 0)) {
+        // Splitting on '\n' (U+000A) never splits a UTF-16 surrogate pair, so escaping per
+        // line-aligned chunk yields the exact same wire bytes as JSON.stringify(value).
+        add(JSON.stringify(value.slice(chunkStart, end)).slice(1, -1));
+        chunkStart = end;
       }
-      if (quoted || depth !== 0) return false;
-      try { JSON.parse(value); return true; } catch { return false; }
-    };
-    if (isJson(text)) return [{ text, json: true }];
-    if (!text.includes('\n')) return undefined;
-    const lines: { text: string; json: boolean }[] = [];
-    const limit = Math.min(MAX_EMBEDDED_LINES, MAX_PARTS - count);
-    let hasJson = false;
-    for (let start = 0; start < text.length;) {
-      // Decide before materializing another line. If splitting exceeds the
-      // budget, stringPart fingerprints the complete original token instead.
-      if (lines.length >= limit) return undefined;
-      const newline = text.indexOf('\n', start);
-      const end = newline < 0 ? text.length : newline + 1;
-      const line = text.slice(start, end);
-      const json = isJson(line);
-      lines.push({ text: line, json });
-      hasJson ||= json;
       start = end;
     }
-    return hasJson ? lines : undefined;
-  }
-  for (const part of version === 1 ? [envelope, ...messages] : [visual.text]) {
-    const serialized = JSON.stringify(part);
-    bytes += Buffer.byteLength(serialized, 'utf8');
-    if (bytes > MAX_BYTES) return undefined;
-    if (version === 1) add(serialized);
-    else splitJson(serialized, value => value, 0);
+    add('"');
+  };
+  const resolveJson = (value: unknown): unknown =>
+    value && typeof value === 'object' && typeof (value as { toJSON?: unknown }).toJSON === 'function'
+      ? (value as { toJSON: () => unknown }).toJSON()
+      : value;
+  const emitValue = (value: unknown, depth: number) => {
+    if (invalid) return;
+    const resolved = resolveJson(value);
+    if (resolved === undefined || typeof resolved === 'function' || typeof resolved === 'symbol') {
+      add('null');
+      return;
+    }
+    if (typeof resolved === 'string') {
+      if (resolved.length > SPLIT_STRING_MIN_CHARS && resolved.includes('\n')) emitStringLines(resolved);
+      else add(JSON.stringify(resolved));
+      return;
+    }
+    if (!hasSplitString(resolved, depth)) {
+      const serialized = JSON.stringify(resolved);
+      add(serialized === undefined ? 'null' : serialized);
+      return;
+    }
+    if (Array.isArray(resolved)) {
+      add('[');
+      for (let i = 0; i < resolved.length && !invalid; i++) {
+        if (i > 0) add(',');
+        emitValue(resolved[i], depth + 1);
+      }
+      add(']');
+      return;
+    }
+    add('{');
+    let first = true;
+    for (const [key, rawChild] of Object.entries(resolved as Record<string, unknown>)) {
+      if (invalid) break;
+      if (rawChild === undefined || typeof rawChild === 'function' || typeof rawChild === 'symbol') continue;
+      const child = resolveJson(rawChild);
+      if (child === undefined || typeof child === 'function' || typeof child === 'symbol') continue;
+      add((first ? '' : ',') + JSON.stringify(key) + ':');
+      first = false;
+      emitValue(child, depth + 1);
+    }
+    add('}');
+  };
+  if (version === 1) {
+    for (const part of [envelope, ...messages]) {
+      const serialized = JSON.stringify(part);
+      if (bytes + Buffer.byteLength(serialized, 'utf8') > MAX_BYTES) return undefined;
+      add(serialized);
+      if (invalid) return undefined;
+    }
+  } else {
+    let first = true;
+    for (const key of Object.keys(textObj)) {
+      if (invalid) return undefined;
+      if (key === 'messages') {
+        add((first ? '{' : ',') + '"messages":[');
+        first = false;
+        for (let i = 0; i < messages.length && !invalid; i++) {
+          if (i > 0) add(',');
+          emitValue(messages[i], 0);
+        }
+        add(']');
+      } else {
+        const rawVal = textObj[key];
+        if (rawVal === undefined || typeof rawVal === 'function' || typeof rawVal === 'symbol') continue;
+        const serialized = JSON.stringify(rawVal);
+        if (serialized === undefined) continue;
+        add((first ? '{' : ',') + JSON.stringify(key) + ':' + serialized);
+        first = false;
+      }
+    }
+    add('}');
     if (invalid) return undefined;
   }
   const footprint = { bytes, blocks: [...blocks.values()], ...(visual.imageIds.length ? { imageIds: visual.imageIds.map(hash) } : {}) };
