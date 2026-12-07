@@ -201,7 +201,11 @@ test('旧画像报错保留为历史，回答阶段仍携带现行契约且不�
   assert.equal(f.requests.length, callsBefore + 2, 'no rule classifier, rewrite or extra model request');
   const prepareTool = preparation.tools.find(tool => tool.function.name === 'prepare_turn');
   assert.match(prepareTool.function.description, /不必连续摘录currentMessage.text/);
-  assert.ok(!response.tools.some(tool => tool.function.name === 'prepare_turn'), 'answer cannot reopen the write phase');
+  assert.deepEqual(response.tools, preparation.tools, 'channel tools stay unified across prepare and answer');
+  assert.equal(response.tool_choice, 'auto');
+  const lastContent = response.messages.at(-1).content;
+  const lastText = typeof lastContent === 'string' ? lastContent : lastContent.map(part => part.text ?? '').join('');
+  assert.equal(JSON.parse(lastText.split('\n').slice(1).join('\n')).stage, 'answer', 'answer cannot reopen the write phase');
   const responseRules = response.messages.filter(message => message.role === 'system').map(message => message.content).join('\n');
   assert.match(responseRules, /当前画像内容契约（本阶段仍不可写入）/);
   assert.match(responseRules, /不必连续摘录currentMessage.text/);

@@ -249,20 +249,37 @@ test('章节报告不继承聊天输出上限，程序组装长正文；伪调�
 
 test('明确检查链接必须真实读取，不能只凭URL文字回答能看到', async t => {
   const f = await fixture(t), h = await f.harness();
+  const requestsBefore = f.requests.length;
   f.plans.set('verify', [request => {
-    assert.deepEqual(request.tool_choice, { type: 'function', function: { name: 'web_fetch' } });
-    return call('web_fetch', { url: sourceUrl });
-  }, request => { assert.match(JSON.stringify(request.messages), /PAGE_EVIDENCE/); return answer('能看到网页正文。'); }]);
+    assert.equal(request.tool_choice, 'auto');
+    assert.match(JSON.stringify(request.messages), /PAGE_EVIDENCE/);
+    return answer('能看到网页正文。');
+  }]);
   assert.equal(await h.handle(f.message('verify', `${sourceUrl}\n能看到内容不？只回答能不能。`)), 'sent');
   assert.deepEqual(f.pages, [sourceUrl]);
+  assert.equal(f.requests.length - requestsBefore, 2);
   f.plans.set('canonical', [request => {
-    assert.deepEqual(request.tool_choice, { type: 'function', function: { name: 'web_fetch' } });
-    return call('web_fetch', { url: 'https://example.com' });
-  }, request => { assert.equal(request.tool_choice, 'auto'); return answer('已读到网页正文。'); }]);
+    assert.equal(request.tool_choice, 'auto');
+    assert.match(JSON.stringify(request.messages), /PAGE_EVIDENCE/);
+    return answer('已读到网页正文。');
+  }]);
   assert.equal(await h.handle(f.message('canonical', 'https://example.com/#readme\n能看到内容吗？')), 'sent');
   assert.deepEqual(f.pages, [sourceUrl, 'https://example.com/']);
-  f.plans.set('skip', [answer('能看到。')]);
-  assert.equal(await h.handle(f.message('skip', `${sourceUrl}\n能看到内容吗？`)), 'failed');
-  const texts = f.inspect(db => db.prepare("SELECT text FROM messages WHERE role='assistant'").all()).map(row => row.text);
-  assert.equal(texts.includes('能看到。'), false);
+  assert.equal(f.requests.length - requestsBefore, 4);
+  f.pageFails(true);
+  f.plans.set('fail-link', [request => {
+    assert.equal(request.tool_choice, 'auto');
+    assert.match(JSON.stringify(request.messages), /本轮指定链接直接读取失败/);
+    return answer('网页暂时无法读取。');
+  }]);
+  assert.equal(await h.handle(f.message('fail-link', `${sourceUrl}\n能看到内容吗？`)), 'sent');
+  const { openConversation } = await import('../dist/runtime.js');
+  const blockedRuntime = await openConversation({ ...f.config, fetch: { ...f.config.fetch, enabled: false } }, 'verify-unattempted', { enableSearch: true });
+  try {
+    f.plans.set('skip-unattempted', [answer('能看到。')]);
+    await assert.rejects(blockedRuntime.prompt('\n' + JSON.stringify({ currentMessage: { eventId: 'skip-unattempted', text: `${sourceUrl}\n能看到内容吗？` } }), {
+      runId: 'skip-unattempted',
+      companionTools: { verifyLink: sourceUrl, prepareTurn: p => ({ prepared: true, mode: p.mode, saved: [] }), readHistory: () => [] },
+    }), /本轮尚未实际读取指定链接/);
+  } finally { await blockedRuntime.close(); }
 });

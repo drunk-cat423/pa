@@ -67,12 +67,16 @@ test('channel wire keeps per-stage system fixed across three modes while link/ta
   assert.equal(f.requests.length, 6);
   const first = text(systems(f.requests[1])[0].content), next = text(systems(f.requests[3])[0].content);
   const retainedWire = sharedPrefix(JSON.stringify(f.requests[1].messages), JSON.stringify(f.requests[3].messages));
-  t.diagnostic(`answer system common prefix=${sharedPrefix(first, next)} chars; system length=${first.length}; retained history=${history.length} chars; message JSON prefix=${retainedWire} chars`);
+  const intraTurnPrefix = sharedPrefix(JSON.stringify(f.requests[0].messages), JSON.stringify(f.requests[1].messages));
+  t.diagnostic(`answer system common prefix=${sharedPrefix(first, next)} chars; system length=${first.length}; retained history=${history.length} chars; intra-turn prefix=${intraTurnPrefix} chars; message JSON prefix=${retainedWire} chars`);
   assert.ok(retainedWire > history.length + first.length);
+  assert.deepEqual(f.requests[1].messages.slice(0, f.requests[0].messages.length), f.requests[0].messages,
+    'prepare request messages must be an exact prefix of answer request messages');
   for (const [index, body] of f.requests.entries()) {
     assert.ok(body.messages.every(message => message.role !== 'developer'), 'Bailian rejects developer messages');
     assert.ok(body.messages.some(message => message.role === 'system'));
-    assert.deepEqual(systems(body), systems(f.requests[index % 2]), 'mode/link/target must not alter the same stage system');
+    assert.deepEqual(systems(body), systems(f.requests[0]), 'prepare and answer must share identical system across all modes');
+    assert.deepEqual(body.tools, f.requests[0].tools, 'prepare and answer must share identical tools across all modes');
     const round = Math.floor(index / 2), ready = index % 2 === 1, state = control(body);
     assert.equal(state.stage, ready ? 'answer' : 'prepare');
     assert.equal(state.mode, ready ? modes[round] : null);
@@ -81,12 +85,15 @@ test('channel wire keeps per-stage system fixed across three modes while link/ta
     assert.equal(text(visible[0].content), inputs[round]); assert.ok(inputs[round].startsWith(history));
     assert.ok(visible.slice(0, -1).some(message => text(message.content).includes('请把链接加入后台研究清单')));
     const names = body.tools.map(tool => tool.function.name);
-    if (!ready) { assert.deepEqual(names, ['prepare_turn']); assert.equal(body.tool_choice.function.name, 'prepare_turn'); }
-    else { assert.ok(names.includes('create_research')); assert.ok(!names.includes('prepare_turn')); }
+    assert.ok(names.includes('prepare_turn'));
+    assert.ok(names.includes('create_research'));
+    if (!ready) assert.equal(body.tool_choice.function.name, 'prepare_turn');
+    else assert.equal(body.tool_choice, 'auto');
   }
-  assert.deepEqual(f.requests[1].tools, f.requests[3].tools); assert.deepEqual(f.requests[3].tools, f.requests[5].tools);
   const events = f.log.events().filter(event => event.event === 'model.request_prepared');
   assert.equal(events.length, 6);
+  assert.equal(new Set(events.map(event => event.details.cachePrefix.systemHash)).size, 1);
+  assert.equal(new Set(events.map(event => event.details.cachePrefix.toolsHash)).size, 1);
   for (const event of events) {
     const body = f.log.artifact(event.callId, 'request');
     assert.deepEqual(event.details.cachePrefix, { version: 1, systemHash: hash(systems(body)), toolsHash: hash(body.tools ?? []) });
@@ -109,11 +116,14 @@ test('save-claim correction closes tools in trailing controls without changing f
     prepareTurn: plan => ({ prepared: true, mode: plan.mode, saved: [] }), readHistory: () => [] } }), '你好。');
   assert.equal(f.requests.length, 3);
   t.diagnostic(`minimum default stage system lengths: prepare=${text(systems(f.requests[0])[0].content).length}; answer=${text(systems(f.requests[1])[0].content).length}`);
+  assert.deepEqual(systems(f.requests[0]), systems(f.requests[1]));
   assert.deepEqual(systems(f.requests[1]), systems(f.requests[2]));
+  assert.deepEqual(f.requests[0].tools, f.requests[1].tools);
+  assert.deepEqual(f.requests[1].tools, f.requests[2].tools);
   assert.equal(control(f.requests[1]).saveClaimCorrection, false);
   assert.equal(control(f.requests[2]).saveClaimCorrection, true);
   assert.equal(control(f.requests[2]).toolsClosed, true);
-  assert.deepEqual(f.requests[2].tools, []); assert.equal(f.requests[2].tool_choice, 'none');
+  assert.equal(f.requests[2].tool_choice, 'none');
   assert.doesNotMatch(JSON.stringify(runtime.recordedTurns()), /\[PA本轮控制｜应用生成\]/,
     'wire-only controls must not accumulate in saved conversation history');
 });
@@ -150,13 +160,20 @@ test('channel tool continuations append to the complete previous wire prefix wit
       assert.ok(answers[index].messages.some(message => message.role === 'tool'
         && text(message.content).includes(`history-visible-${turn}-part-${index}`)), 'new tool results must be visible');
     }
+    assert.deepEqual(answers[0].messages.slice(0, requests[0].messages.length), requests[0].messages,
+      'prepare wire messages must be an exact prefix of the first answer request');
+    for (let index = 0; index < requests.length; index++) {
+      assert.deepEqual(systems(requests[index]), systems(requests[0]), 'system must stay identical across prepare, answer, and toolsClosed');
+      assert.deepEqual(requests[index].tools, requests[0].tools, 'tools must stay identical across prepare, answer, and toolsClosed');
+    }
     const controls = body => body.messages.filter(message => message.role === 'user' && text(message.content).startsWith(controlPrefix));
     assert.deepEqual(requests.map(body => controls(body).length), [1, 2, 2, 3],
       'unchanged controls are replayed at their original position; only changed controls append');
-    assert.deepEqual(requests[0].tools.map(tool => tool.function.name), ['prepare_turn']);
+    assert.ok(requests[0].tools.some(tool => tool.function.name === 'prepare_turn'));
+    assert.ok(requests[0].tools.some(tool => tool.function.name === 'read_history'));
     assert.equal(requests[0].tool_choice.function.name, 'prepare_turn');
-    assert.ok(answers[0].tools.some(tool => tool.function.name === 'read_history'));
-    assert.deepEqual(answers[2].tools, []); assert.equal(answers[2].tool_choice, 'none');
+    assert.equal(answers[0].tool_choice, 'auto');
+    assert.equal(answers[2].tool_choice, 'none');
     assert.equal(JSON.parse(text(controls(requests[0])[0].content).slice(controlPrefix.length)).stage, 'prepare');
     assert.ok(controls(answers[0]).every(message => !text(message.content).includes(turn === 2 ? 'professional' : 'casual')),
       'a new prompt must not inherit the previous prompt controls');
@@ -167,4 +184,39 @@ test('channel tool continuations append to the complete previous wire prefix wit
     .map(event => [event.details.modelCalls, event.details.toolCalls]), [[4, 3], [4, 3]]);
   assert.doesNotMatch(JSON.stringify(runtime.recordedTurns()), /\[PA本轮控制｜应用生成\]/,
     'controls must remain wire-only rather than enter Pi JSONL');
+});
+
+test('unified channel tools still enforce beforeToolCall stage guards across prepare, answer, and toolsClosed', async t => {
+  let prepareCount = 0;
+  let historyCount = 0;
+  const f = await fixture(t, (body, number) => {
+    if (number === 1) return preparationDelta('prepare-1');
+    if (number === 2) return { role: 'assistant', tool_calls: [{ index: 0, id: 'bad-reprepare', type: 'function',
+      function: { name: 'prepare_turn', arguments: JSON.stringify({ intent: 'question', mode: 'standard', updates: [] }) } }] };
+    assert.equal(number, 3);
+    assert.match(text(body.messages.findLast(m => m.role === 'tool').content), /当前阶段不允许该工具/);
+    return { role: 'assistant', content: '已完成回答。' };
+  }, { loop: { maxModelCalls: 4, maxToolCalls: 4 } });
+  const runtime = await f.open('stage-guard');
+  const answer = await runtime.prompt('你好', { runId: 'stage-guard', companionTools: {
+    prepareTurn: plan => { prepareCount++; return { prepared: true, mode: plan.mode, saved: [] }; },
+    readHistory: () => { historyCount++; return []; },
+  } });
+  assert.equal(answer, '已完成回答。');
+  assert.equal(prepareCount, 1);
+  assert.equal(historyCount, 0);
+  const events = f.log.events().filter(event => event.event === 'model.request_prepared');
+  assert.equal(events.length, 3);
+  assert.equal(new Set(events.map(event => event.details.cachePrefix.systemHash)).size, 1);
+  assert.equal(new Set(events.map(event => event.details.cachePrefix.toolsHash)).size, 1);
+  const bad = await fixture(t, () => ({ role: 'assistant', tool_calls: [{ index: 0, id: 'wrong-stage', type: 'function',
+    function: { name: 'read_history', arguments: JSON.stringify({ scope: 'room' }) } }] }));
+  const r2 = await bad.open('wrong-prepare-tool');
+  await assert.rejects(r2.prompt('你好', { runId: 'wrong-prepare', companionTools: {
+    prepareTurn: plan => ({ prepared: true, mode: plan.mode, saved: [] }),
+    readHistory: () => { historyCount++; return []; },
+  } }), /模型未按准备协议/);
+  assert.equal(historyCount, 0);
+  await runtime.close();
+  await r2.close();
 });

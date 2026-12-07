@@ -5,6 +5,8 @@ export interface ExperienceReference { messageId: string; quote: string; subject
 export interface AnswerGroundingPlan {
   freshness: 'stable' | 'current_external';
   searchQuery?: string;
+  startDate?: string;
+  endDate?: string;
   experienceRefs: ExperienceReference[];
 }
 export interface GroundingSource {
@@ -24,13 +26,22 @@ export interface AnswerGroundingReceipt {
   crossPersonExperience: boolean;
   freshness: AnswerGroundingPlan['freshness'];
   searchQuery?: string;
+  startDate?: string;
+  endDate?: string;
 }
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const bounded = (value: unknown, limit: number): value is string => typeof value === 'string' && value.trim().length>0 && [...value].length<=limit;
+const validDate = (value: unknown): value is string => {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === value;
+};
 
 export const ANSWER_GROUNDING_SCHEMA = { type:'object', properties:{
   freshness:{type:'string',enum:['stable','current_external']},
   searchQuery:{type:'string',minLength:1,maxLength:500},
+  startDate:{type:'string',pattern:'^\\d{4}-\\d{2}-\\d{2}$'},
+  endDate:{type:'string',pattern:'^\\d{4}-\\d{2}-\\d{2}$'},
   experienceRefs:{type:'array',maxItems:6,items:{type:'object',properties:{
     messageId:{type:'string',minLength:1,maxLength:128},quote:{type:'string',minLength:1,maxLength:400},
     subjectSenderId:{type:'string',minLength:1,maxLength:512},
@@ -38,10 +49,14 @@ export const ANSWER_GROUNDING_SCHEMA = { type:'object', properties:{
 },required:['freshness','experienceRefs'],additionalProperties:false };
 
 export function validateAnswerGrounding(value: unknown): AnswerGroundingPlan {
-  if(!object(value) || Object.keys(value).some(k=>!['freshness','searchQuery','experienceRefs'].includes(k))
+  if(!object(value) || Object.keys(value).some(k=>!['freshness','searchQuery','startDate','endDate','experienceRefs'].includes(k))
     || !['stable','current_external'].includes(String(value.freshness)) || !Array.isArray(value.experienceRefs)
     || value.experienceRefs.length>6 || (value.searchQuery!==undefined&&!bounded(value.searchQuery,500))) {
     throw new MemoryError('回答依据计划无效。');
+  }
+  if ((value.startDate!==undefined&&!validDate(value.startDate)) || (value.endDate!==undefined&&!validDate(value.endDate))
+    || (value.startDate!==undefined && value.endDate!==undefined && String(value.startDate) > String(value.endDate))) {
+    throw new MemoryError('回答依据日期范围必须是有效的 YYYY-MM-DD 且开始日期不晚于结束日期。');
   }
   for(const ref of value.experienceRefs) {
     if(!object(ref)||Object.keys(ref).some(k=>!['messageId','quote','subjectSenderId'].includes(k))
@@ -77,13 +92,14 @@ export function bindAnswerGrounding(plan: AnswerGroundingPlan, context: AnswerGr
   });
   return {currentSender,references,
     crossPersonExperience:context.roomType==='group'&&references.some(ref=>!samePerson(ref.speaker)||(ref.proposedSubject&&!samePerson(ref.proposedSubject))),
-    freshness:plan.freshness,...(plan.freshness==='current_external'?{searchQuery:plan.searchQuery??[...context.currentQuestion].slice(0,500).join('')}: {})};
+    freshness:plan.freshness,...(plan.freshness==='current_external'?{
+      searchQuery:plan.searchQuery??[...context.currentQuestion].slice(0,500).join(''),
+      ...(plan.startDate?{startDate:plan.startDate}:{}),
+      ...(plan.endDate?{endDate:plan.endDate}:{}),
+    }: {})};
 }
 
-export const ANSWER_GROUNDING_PROMPT = `回答依据计划grounding必须随prepare_turn提交：
-experienceRefs只列本轮回答确实准备提及的个人经历，引用已展示的真人消息id和连续原文quote，最多6条；技术论述、闲聊及仅调整措辞的画像无需引用。subjectSenderId是语义判断的描述对象，只有明确时填写；发言者、描述对象、当前提问者分别判断。“A说B不吃辣”不能算作A或当前提问者的经历。旧摘要/AI发言没有精确真人依据时不用于认定个人经历。
-freshness=current_external用于依赖当前外部事实的问题：当前口碑、最新产品/型号/价格/政策、近期变化等，并给出紧扣当前问题的searchQuery；个人感受、日常交流和稳定概念用stable。当前明确加入后台研究清单时仍按研究流程，不前台搜索。
-程序只核验原文与身份绑定，不替代对象和相关性的语义判断。准备后以answerGrounding实际回执为准；只引用回执绑定的经历，其他人的经历明确署名。未列入的旧背景不能临时改写为当前提问者的经历。`;
+export const ANSWER_GROUNDING_PROMPT = `grounding：experienceRefs列提及真人消息id与连续quote（<=6），明确对象填subjectSenderId（“A说B”不算A或提问者，他人署名，旧摘要/AI不算经历，以回执为准）。freshness=current_external用于外部现况，填searchQuery及可选YYYY-MM-DD的startDate/endDate；其余stable；入研究不前台搜。`;
 
 export const ATTRIBUTION_REVIEW_PROMPT = `只核验候选回复的人物经历归属，不回答新问题、不执行任何操作。
 输入来自应用：currentSender是本轮提问者；每条reference的speaker是原文真实发言者，proposedSubject只是待核验的对象猜测，不是已确认事实。contextBefore+quote+contextAfter是截取的原文上下文，可能描述本人、他人、引语或假设，须结合上下文判断。不能把别人说的“我”或他人的经历改成对当前提问者的“你之前”。

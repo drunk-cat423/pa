@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
 import {openConversation} from '../dist/runtime.js';
-import { bindAnswerGrounding } from '../dist/answer-grounding.js';
+import { bindAnswerGrounding, validateAnswerGrounding } from '../dist/answer-grounding.js';
 import {preparationDelta} from './fixtures/turn-preparation.mjs';
 import { DiagnosticLog } from '../dist/diagnostics.js';
 
@@ -14,8 +14,8 @@ const context={roomType:'group',currentSender:{senderId:'owner',personId:'primar
     {id:'source',role:'user',text:'我之前用的免费插件8个小时才写了几行代码',senderId:'chocolate',personId:'person-chocolate',senderName:'巧克力'},
   ]};
 const references=[{messageId:'source',quote:context.sources[0].text,subjectSenderId:'chocolate'}];
-const plan=(experienceRefs=references,freshness='stable')=>({intent:'question',mode:'standard',updates:[],
-  grounding:{freshness,experienceRefs,...(freshness==='current_external'?{searchQuery:'opencode Go 当前口碑 官方型号'}:{})}});
+const plan=(experienceRefs=references,freshness='stable',extra={})=>({intent:'question',mode:'standard',updates:[],
+  grounding:{freshness,experienceRefs,...(freshness==='current_external'?{searchQuery:'opencode Go 当前口碑 官方型号',...extra}:{})}});
 const tool=(name,args,id='tool')=>({role:'assistant',tool_calls:[{index:0,id,type:'function',function:{name,arguments:JSON.stringify(args)}}]});
 const nativeFetch=globalThis.fetch;
 
@@ -109,14 +109,24 @@ test('跨人物经历才进入有界无工具核验，修正回复和原始草�
 test('现况回答强制先搜索绑定的当前问题，日期未核验的结果必须明示且不自动追加搜索',async t=>{
   const search={enabled:true,budgetId:'current',model:'deepseek-flash',maxRequests:1,maxUses:1,maxTokens:1024,timeoutMs:1000,maxResults:5};
   const f=await fixture(t,(body,n)=>{
-    if(n===1)return preparationDelta('prepare',plan([],'current_external'));
-    if(n===2){assert.equal(body.tool_choice.function.name,'web_search');return tool('web_search',{query:'无关查询'});}
-    assert.equal(n,3);return {role:'assistant',content:'检索结果显示有相关讨论，不能确认当前完整口碑。'};
+    if(n===1)return preparationDelta('prepare',plan([],'current_external',{startDate:'2026-10-01',endDate:'2026-10-15'}));
+    assert.equal(n,2);assert.equal(body.tool_choice,'auto');
+    const prepareToolResult=body.messages.findLast(m=>m.role==='tool').content;
+    assert.match(prepareToolResult,/https:\/\/example\.org\/old/);
+    assert.match(prepareToolResult,/有相关讨论，但发布时间较旧/);
+    return {role:'assistant',content:'检索结果显示有相关讨论，不能确认当前完整口碑。'};
   },{search},()=>new Response(JSON.stringify({content:[{type:'web_search_tool_result',content:[
     {type:'web_search_result',url:'https://example.org/old',title:'旧讨论',page_age:'2020-01-01'},
   ]},{type:'text',text:'有相关讨论，但发布时间较旧。'}],usage:{input_tokens:10,output_tokens:10}})));
   const runtime=await f.open('current-search'),answer=await runtime.prompt('现在口碑如何？',metadata());
-  assert.equal(f.requests.length,3);assert.equal(f.nativeRequests.length,1);
-  assert.match(f.nativeRequests[0].messages[0].content[0].text,/opencode Go 当前口碑 官方型号/);
+  assert.equal(f.requests.length,2);assert.equal(f.nativeRequests.length,1);
+  const searchInput=f.nativeRequests[0].messages[0].content[0].text;
+  assert.match(searchInput,/opencode Go 当前口碑 官方型号/);
+  assert.deepEqual(JSON.parse(searchInput.split('\n')[1]).requestedDateRange,{startDate:'2026-10-01',endDate:'2026-10-15'});
   assert.match(answer,/来源日期与现况尚未独立核验/);assert.equal(runtime.recordedTurns().at(-1).assistant.text,answer);
+  assert.throws(()=>validateAnswerGrounding(plan([],'current_external',{startDate:'2026-10-20',endDate:'2026-10-10'}).grounding));
+  const unavailable=await fixture(t,()=>preparationDelta('prepare',plan([],'current_external')));
+  const unavailableRuntime=await unavailable.open('unavailable-search');
+  assert.equal(await unavailableRuntime.prompt('现在口碑如何？',metadata()),'本次未能核验当前外部信息，暂时不能确认现在的口碑、型号或其他现况；请勿把已有背景当作最新结论。');
+  assert.equal(unavailable.requests.length,1);
 });
