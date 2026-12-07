@@ -25,7 +25,11 @@ const maxTransientTickFailures = 5;
 const taskCommand = /^\/task(?:\s+([\s\S]*))?$/u;
 const taskIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const sourceKeyPattern = /^qq-task:[a-f0-9]{64}$/;
-const explicitDispatch = /后台|委派|派给|交给|开(?:个|一项|\s*个)?任务|建(?:个|一项|\s*个)?任务/u;
+const legacyPublishCommand = /^(?:可以[，,\s]*)?(?:把这版上线|把任务\s+[A-Za-z0-9_-]{1,100}\s*第\s*[1-9]\d{0,5}\s*版上线)[。！!]?$/u;
+const explicitDispatch = /后台|异步|委派|派给|交给|开(?:个|一项|\s*个)?任务|建(?:个|一项|\s*个)?任务/u;
+const continueGate = /续办|继续|再做|再写|再改|修改|润色|补充|追加|调整|改一下|改改|重写|优化|完善|更新|加(?:上|入|个|点|些|一段|几句|内容|结论|标题|说明)/u;
+const reclaimGate = /重领|领取|发我|发给我|发一下|发过来|再发|补发|重发|重新发|没收到|未收到/u;
+const cancelGate = /取消|停止|中止|作废|撤回|不用做|别做/u;
 const asksCodex = /(?:让|请|用|交给|派给|委派|调用|叫|ask\s+|have\s+|use\s+)\s*Codex\b|^\s*Codex\b/iu;
 const readIntent = /分析|检查|查看|看[看下]|看一[下眼]|阅读|读一读|审查|梳理|解释|说明|了解|inspect|review|analy[sz]e|explain/iu;
 // Reject direct requests to act while allowing questions such as “解释如何部署”.
@@ -40,11 +44,12 @@ const state = {
 
 function label(value: string): string { return state[value as keyof typeof state] ?? value; }
 const usage = [
+  '/task 列表',
   '/task 新建 <要求>',
   '/task 查询 <任务号> [版本]',
-  '/task 续办 <任务号> <版本> <新要求>',
-  '/task 取消 <任务号> <版本>',
-  '/task 重领 <任务号> <版本>',
+  '/task 续办 <任务号> [版本] <新要求>',
+  '/task 取消 <任务号> [版本]',
+  '/task 重领 <任务号> [版本]',
   '/task 历史 [旧任务号]',
 ].join('\n');
 
@@ -77,6 +82,33 @@ function businessError(error: unknown): MemoryError {
 
 function safeText(text: string): string { return text.replace(/<(?=\/?(?:qqbot-|@))/gi, '〈'); }
 
+function extractQuoteText(quote?: InboundMessage['quote']): string {
+  if (!quote) return '';
+  const parts: string[] = [];
+  const legacyText = (quote as { text?: unknown }).text;
+  if (typeof legacyText === 'string' && legacyText.trim()) parts.push(legacyText.trim());
+  if (Array.isArray(quote.inlineMessages)) {
+    for (const item of quote.inlineMessages) {
+      if (typeof item?.text === 'string' && item.text.trim()) parts.push(item.text.trim());
+    }
+  }
+  return parts.join('\n');
+}
+
+function withQuoteContext(goal: string, quoteText: string): string {
+  if (!quoteText || goal.includes(quoteText)) return goal;
+  const header = '\n\n[引用内容]\n';
+  if (goal.length + header.length >= 4000) return goal;
+  const budget = 4000 - goal.length - header.length;
+  if (quoteText.length <= budget) return goal + header + quoteText;
+  let clipped = '';
+  for (const ch of quoteText) {
+    if (clipped.length + ch.length > Math.max(0, budget - 1)) break;
+    clipped += ch;
+  }
+  return clipped ? goal + header + clipped + '…' : goal;
+}
+
 export function hasQQCoordinatorCutover(dataDir: string): boolean {
   const file = join(dataDir, databaseName);
   if (!existsSync(file)) return false;
@@ -94,6 +126,7 @@ export class QQTaskRouter {
   private readonly databasePath: string;
   private readonly configured: boolean;
   private readonly awaitingReply = new Set<string>();
+  private readonly quotes = new Map<string, InboundMessage['quote']>();
   private store?: TaskCoordinatorStore;
   private deliveryStore?: TaskDeliveryStore;
   private evidence?: DatabaseSync;
@@ -134,6 +167,16 @@ export class QQTaskRouter {
 
   matches(route: ChannelRoute): boolean {
     return JSON.stringify([route.channel, route.accountId, route.roomType, route.roomId]) === this.roomKey;
+  }
+
+  isCommand(message: InboundMessage): boolean {
+    const text = message.text.trim();
+    return Boolean(taskCommand.exec(text))
+      || (legacyPublishCommand.test(text) && this.canUse(message.route, message.senderId));
+  }
+
+  setQuote(sourceId: string, quote?: InboundMessage['quote']): void {
+    if (quote && sourceId) this.quotes.set(sourceId, quote);
   }
 
   start(): void {
@@ -308,6 +351,7 @@ export class QQTaskRouter {
   }
 
   finishReply(sourceId: string): void {
+    this.quotes.delete(sourceId);
     if (this.awaitingReply.size && this.awaitingReply.delete(this.sourceKey(sourceId))) {
       this.kick();
     }
@@ -397,9 +441,41 @@ export class QQTaskRouter {
       ...(!this.configured && status.phase !== 'closed' ? ['后台执行当前已暂停。'] : []),
       ...(status.cancelRequestedAt !== undefined && status.phase !== 'closed' ? ['已请求取消，等待确认。'] : []),
       ...(status.conclusion ? [[...safeText(status.conclusion.summary)].slice(0, 650).join('')] : []),
-      ...(report ? ['自动通知' + label(report.status) + '。'] : []),
+      ...(report ? ['自动通知' + label(report.status) + '。'
+        + (report.status === 'rejected' || report.status === 'unknown' ? '可发 /task 重领 ' + this.displayId(status.taskId) + ' 重新发送。' : '')] : []),
       ...(files ? ['文件：' + files] : []),
     ].join('\n');
+  }
+
+  private headRevision(taskId: string): number {
+    if (!this.store || this.failed) throw new MemoryError('后台任务服务暂不可用。');
+    const current = this.store.status(this.owner, taskId);
+    if (!current) throw new MemoryError('这条私聊下没有找到该任务。');
+    return current.revision;
+  }
+
+  private list(limit = 10): string {
+    if (this.failed) throw new MemoryError('后台任务服务暂不可用。');
+    if (!this.store) {
+      if (this.configured) throw new MemoryError('后台任务服务暂不可用。');
+      return '当前还没有后台任务。';
+    }
+    const items = this.store.listTasks(this.owner, limit);
+    if (!items.length) return '当前还没有后台任务。';
+    return items.map(item => {
+      const normalized = safeText(item.goal).replace(/\s+/g, ' ').trim();
+      const chars = [...normalized];
+      const preview = chars.length > 40 ? chars.slice(0, 40).join('') + '…' : normalized;
+      return `任务 ${this.displayId(item.taskId)}（第 ${item.headRevision} 版）· ${label(item.conclusionStatus ?? item.phase)} · ${preview}`;
+    }).join('\n');
+  }
+
+  private cancel(taskId: string, revision: number): string {
+    if (!this.store || this.failed) throw new MemoryError('后台任务服务暂不可用。');
+    const result = this.store.cancel(this.owner, taskId, revision);
+    if (result.disposition === 'already_closed') return '这版任务已经结案。';
+    this.kick();
+    return result.disposition === 'cancelled' ? '这版任务已取消。' : '已请求取消，执行方是否停止还在核对。';
   }
 
   private revise(sourceId: string, taskId: string, revision: number, goal: string): string {
@@ -442,14 +518,19 @@ export class QQTaskRouter {
 
   async command(message: InboundMessage, sourceId: string): Promise<string | undefined> {
     const text = message.text.trim();
-    if (/^(?:可以[，,\s]*)?(?:把这版上线|把任务\s+[A-Za-z0-9_-]{1,100}\s*第\s*[1-9]\d{0,5}\s*版上线)[。！!]?$/u.test(text)
+    if (legacyPublishCommand.test(text)
         && this.canUse(message.route, message.senderId)) return '旧 Codex 任务的 QQ 发布入口已停用。';
     const command = taskCommand.exec(text);
     if (!command) return undefined;
     if (!this.canUse(message.route, message.senderId)) return '此入口仅对已配置的本人 QQ 私聊开放。';
     const [, action = '', args = ''] = /^(\S+)(?:\s+([\s\S]*))?$/u.exec(command[1]?.trim() ?? '') ?? [];
-    const [, id, version, goal] = /^(\S+)(?:\s+(\S+))?(?:\s+([\s\S]*))?$/u.exec(args) ?? [];
+    const [, id, rest = ''] = /^(\S+)(?:\s+([\s\S]*))?$/u.exec(args) ?? [];
+    const [, version, goal] = /^(\S+)(?:\s+([\s\S]*))?$/u.exec(rest) ?? [];
     try {
+      if (action === '列表') {
+        if (version || (id && !/^[1-9]\d*$/.test(id))) return usage;
+        return this.list(id ? Math.min(20, requiredVersion(id)) : 10);
+      }
       if (action === '历史') {
         if (version) throw new MemoryError('请输入 /task 历史 [旧任务号]。');
         return this.history ? await this.history(id) : '暂未配置旧任务查询。原有任务记录继续保留。';
@@ -458,7 +539,7 @@ export class QQTaskRouter {
         if (goal) return usage;
         return this.status(this.requiredId(id), version === undefined ? undefined : requiredVersion(version));
       }
-      if (!this.configured) return '后台任务当前只开放查询。用 /task 查询 查看任务，用 /task 历史 查看已配置的旧任务。';
+      if (!this.configured) return '后台任务当前只开放查询。用 /task 查询 查看任务，用 /task 列表 查看任务列表，用 /task 历史 查看已配置的旧任务。';
       if (message.images?.length || message.imageSources?.length) return '后台任务只接收文字要求，请把所需信息写在消息里。';
       if (action === '分析') {
         const [, project, question] = /^(\S+)\s+([\s\S]+)$/u.exec(args) ?? [];
@@ -470,43 +551,67 @@ export class QQTaskRouter {
         case '发起':
           if (asksCodex.test(args)) throw new MemoryError(this.config.codexRead
             ? '需要 Codex 查项目时，请用 /task 分析 <已登记项目> <问题>。' : '当前未启用 Codex 项目分析。');
-          return this.queue(sourceId, requiredGoal(args), 'markdown');
-        case '续办': return this.revise(sourceId, this.requiredId(id), requiredVersion(version), requiredGoal(goal));
+          return this.queue(sourceId, withQuoteContext(requiredGoal(args), extractQuoteText(message.quote)), 'markdown');
+        case '续办': {
+          const taskId = this.requiredId(id);
+          const [, rawToken2, rawToken3 = ''] = /^(\S+)\s+([\s\S]*)$/u.exec(rest.trim()) ?? [];
+          const hasExplicitVersion = Boolean(rawToken2 && /^[1-9]\d*$/.test(rawToken2) && rawToken3.trim());
+          const targetRevision = hasExplicitVersion ? requiredVersion(rawToken2) : this.headRevision(taskId);
+          return this.revise(sourceId, taskId, targetRevision, requiredGoal(hasExplicitVersion ? rawToken3 : rest));
+        }
         case '取消': {
           if (goal) return usage;
-          if (!this.store || this.failed) throw new MemoryError('后台任务服务暂不可用。');
-          const result = this.store.cancel(this.owner, this.requiredId(id), requiredVersion(version));
-          if (result.disposition === 'already_closed') return '这版任务已经结案。';
-          this.kick();
-          return result.disposition === 'cancelled' ? '这版任务已取消。' : '已请求取消，执行方是否停止还在核对。';
+          const taskId = this.requiredId(id);
+          const targetRevision = version === undefined ? this.headRevision(taskId) : requiredVersion(version);
+          return this.cancel(taskId, targetRevision);
         }
-        case '重领':
+        case '重领': {
           if (goal) return usage;
-          return this.reclaim(sourceId, this.requiredId(id), requiredVersion(version));
+          const taskId = this.requiredId(id);
+          const targetRevision = version === undefined ? this.headRevision(taskId) : requiredVersion(version);
+          return this.reclaim(sourceId, taskId, targetRevision);
+        }
         default: return this.config.codexRead ? usage + '\n/task 分析 <已登记项目> <问题>' : usage;
       }
     } catch (error) { return businessError(error).message; }
   }
 
   context(route: ChannelRoute, senderId: string, sourceId: string, currentText: string,
-    hasImages: boolean): TaskToolContext | undefined {
+    hasImages: boolean, quote?: InboundMessage['quote']): TaskToolContext | undefined {
     if (!this.configured || !this.canUse(route, senderId)) return undefined;
     return { execute: async (name, params) => {
       try {
         if (!this.canUse(route, senderId) || this.failed) throw new MemoryError('后台任务服务暂不可用。');
-        return this.execute(name, params, sourceId, currentText, hasImages);
+        return this.execute(name, params, sourceId, currentText, hasImages, quote ?? this.quotes.get(sourceId));
       } catch (error) { throw businessError(error); }
     } };
   }
 
-  private execute(name: TaskToolName, params: unknown, sourceId: string, currentText: string, hasImages: boolean) {
+  private execute(name: TaskToolName, params: unknown, sourceId: string, currentText: string, hasImages: boolean,
+    quote?: InboundMessage['quote']) {
     if (!params || typeof params !== 'object' || Array.isArray(params)) throw new MemoryError('任务参数无效。');
     const input = params as Record<string, unknown>;
     const fields = { analyze_project: ['project'], delegate_task: ['prompt', 'delivery'], continue_coding_task: ['id', 'revision', 'prompt'],
-      coding_status: ['id', 'revision'], send_coding_result: ['id', 'revision'] }[name];
+      coding_status: ['id', 'revision'], send_coding_result: ['id', 'revision'], list_tasks: ['limit'], cancel_task: ['id', 'revision'] }[name];
     if (!fields || Object.keys(input).some(key => !fields.includes(key))) throw new MemoryError('任务参数包含未允许字段。');
     if (name === 'coding_status') return { status: this.status(this.requiredId(input.id),
       input.revision === undefined ? undefined : requiredVersion(input.revision)) };
+    if (name === 'list_tasks') {
+      if (!this.store || this.failed) throw new MemoryError('后台任务服务暂不可用。');
+      const limit = input.limit === undefined ? 10 : requiredVersion(input.limit);
+      if (limit > 20) throw new MemoryError('任务列表数量需为 1 到 20 的整数。');
+      const items = this.store.listTasks(this.owner, limit);
+      return {
+        tasks: items.map(item => ({
+          id: this.displayId(item.taskId),
+          revision: item.headRevision,
+          status: label(item.conclusionStatus ?? item.phase),
+          goal: item.goal,
+          updatedAt: item.updatedAt,
+        })),
+        summary: this.list(limit),
+      };
+    }
     if (hasImages) throw new MemoryError('后台文字任务只处理文字要求。');
     if (name === 'analyze_project') {
       if (!asksCodex.test(currentText) || !readIntent.test(currentText)) {
@@ -523,15 +628,20 @@ export class QQTaskRouter {
       if (input.delivery !== undefined && input.delivery !== 'markdown' && input.delivery !== 'text') {
         throw new MemoryError('交付格式需为 markdown 或 text。');
       }
-      return { saved: true, confirmation: this.queue(sourceId, requiredGoal(input.prompt), input.delivery === 'text' ? 'text' : 'markdown') };
+      const goal = withQuoteContext(requiredGoal(input.prompt), extractQuoteText(quote));
+      return { saved: true, confirmation: this.queue(sourceId, goal, input.delivery === 'text' ? 'text' : 'markdown') };
     }
     const id = this.requiredId(input.id);
-    const version = requiredVersion(input.revision);
+    const version = input.revision === undefined ? this.headRevision(id) : requiredVersion(input.revision);
     if (name === 'continue_coding_task') {
-      if (!/续办|继续|再做|再写|再改|修改/u.test(currentText)) throw new MemoryError('需由本人当前私聊明确续办。');
+      if (!continueGate.test(currentText)) throw new MemoryError('需由本人当前私聊明确续办。');
       return { saved: true, confirmation: this.revise(sourceId, id, version, requiredGoal(input.prompt)) };
     }
-    if (!/重领|领取|发我|发给我|再发|补发/u.test(currentText)) throw new MemoryError('需由本人当前私聊明确重领。');
+    if (name === 'cancel_task') {
+      if (!cancelGate.test(currentText)) throw new MemoryError('需由本人当前私聊明确要求取消。');
+      return { saved: true, confirmation: this.cancel(id, version) };
+    }
+    if (!reclaimGate.test(currentText)) throw new MemoryError('需由本人当前私聊明确重领。');
     return { saved: true, confirmation: this.reclaim(sourceId, id, version) };
   }
 }

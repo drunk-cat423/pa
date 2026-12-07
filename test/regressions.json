@@ -608,6 +608,30 @@
       "name": "QQChannel 并发令牌去重、退避重连超过5次且2次RESUME失败后回退IDENTIFY，明确鉴权失败仍停止",
       "basis": "incident",
       "reason": "瞬断5次/15.5秒即强杀守护进程、RESUME失败不回退IDENTIFY及并发getToken重复请求与双倍60秒过期扣减。"
+    },
+    {
+      "file": "test/channel-async.test.mjs",
+      "name": "splitMarkdown 保留 URL 完整性、优先按句末和空白断行并保持代码块闭合",
+      "basis": "user_issue",
+      "reason": "修复长行分段 O(n^2) 扫描及 URL 被腰斩问题，优先句末/空白断行并维持围栏代码块闭合。"
+    },
+    {
+      "file": "test/channel-async.test.mjs",
+      "name": "QQ 长回复先用满被动额度再转主动、Markdown 拒绝单段回退纯文本而不重试 uncertain、中途失败提示 /result",
+      "basis": "incident",
+      "reason": "避免超 5 段回复整批切换主动消息浪费被动额度，支持 Markdown rejected 单段回退纯文本并禁止重试 uncertain，中途失败提示 /result。"
+    },
+    {
+      "file": "test/channel-async.test.mjs",
+      "name": "纯图消息图片失败仍发送错误回执，多图按最大3并发保序准备，快控制命令不被慢LLM阻塞",
+      "basis": "incident",
+      "reason": "纯图消息失败静默丢失错误通知、多图串行准备过慢、快本地控制命令被慢 LLM 或投递阻塞。"
+    },
+    {
+      "file": "test/task-coordinator-p6.test.mjs",
+      "name": "QQ /task 列表、省略版本续办取消重领、引用正文透传、自然语言工具门禁与送达重领提示",
+      "basis": "user_issue",
+      "reason": "移动端 /task 命令简化为可选版本与支持列表、cancel_task/list_tasks、引用上下文及自然语言表达放宽。"
     }
   ]
 }

@@ -45,6 +45,8 @@ export class ChannelHarness {
   // retain only resolvers; the production ingress returns after admission.
   private readonly waiters = new Map<string, { key: string; resolve: (value: HarnessResult) => void; reject: (error: unknown) => void }>();
   private readonly busyRooms = new Map<string,string>();
+  private readonly runningLlmRooms = new Set<string>();
+  private readonly busyControls = new Map<string,string>();
   private nextRoom = 0;
   private readonly jobs = new Set<Promise<unknown>>();
   private computing = 0;
@@ -196,6 +198,37 @@ export class ChannelHarness {
     return admitted.then(result => this.closed ? 'ignored' : typeof result === 'function' ? result() : result);
   }
 
+  private async prepareImages(sources: NonNullable<InboundMessage['imageSources']>): Promise<NonNullable<InboundMessage['images']>> {
+    const images = new Array<NonNullable<InboundMessage['images']>[number]>(sources.length);
+    const localAbort = new AbortController();
+    const signal = AbortSignal.any([this.admissionAbort.signal, localAbort.signal]);
+    let nextIndex = 0;
+    let firstError: unknown;
+    const workerCount = Math.min(3, sources.length);
+    await Promise.allSettled(Array.from({ length: workerCount }, async () => {
+      while (!localAbort.signal.aborted && !this.admissionAbort.signal.aborted) {
+        const index = nextIndex++;
+        if (index >= sources.length) return;
+        const source = sources[index]!;
+        try {
+          const prepared = await this.imageAssets.prepare(source, signal);
+          images[index] = {
+            ...prepared,
+            ...(source.quoted ? { quoted: true } : {}),
+            ...(source.referenceHash ? { referenceHash: source.referenceHash } : {}),
+            ...(source.sourceSenderId ? { sourceSenderId: source.sourceSenderId } : {}),
+          };
+        } catch (error) {
+          if (firstError === undefined) firstError = error;
+          localAbort.abort();
+          return;
+        }
+      }
+    }));
+    if (firstError !== undefined) throw firstError;
+    return images;
+  }
+
   private async accept(key: string, message: InboundMessage, waitForResult: boolean): Promise<HarnessResult | (() => Promise<HarnessResult>)> {
     if (this.fatal) throw this.fatal;
     const conversation = await this.open(key,message.route);
@@ -203,10 +236,7 @@ export class ChannelHarness {
     if (conversation.hasInbound(message.eventId)) return 'duplicate';
     if (message.imageSources?.length) {
       try {
-        const images = [];
-        for (const source of message.imageSources) images.push({ ...await this.imageAssets.prepare(source,this.admissionAbort.signal),
-          ...(source.quoted ? { quoted: true } : {}), ...(source.referenceHash ? { referenceHash: source.referenceHash } : {}),
-          ...(source.sourceSenderId ? { sourceSenderId: source.sourceSenderId } : {}) });
+        const images = await this.prepareImages(message.imageSources);
         const { imageSources: _sources, ...safe } = message;
         message = { ...safe, images };
       } catch (error) {
@@ -217,7 +247,7 @@ export class ChannelHarness {
           ...(message.mentionedSenderIds?{mentionedSenderIds:message.mentionedSenderIds}:{}),
           ...(message.senderName?{senderName:message.senderName.slice(0,100)}:{})});
         if (!source) return 'duplicate';
-        if (!this.closed && message.text.trim() && (message.route.roomType === 'private' || message.mentioned)) {
+        if (!this.closed && (message.route.roomType === 'private' || message.mentioned)) {
           await this.output(message.route, async () => {
             try { await this.transport.send({ route: message.route, replyToMessageId: message.eventId,
               text: error.message, deliveryMode: 'passive', plainText: true }); } catch {}
@@ -240,7 +270,64 @@ export class ChannelHarness {
     };
   }
 
+  private isLocalControlTask(input: InboundMessage): boolean {
+    return Boolean(parseMemoryRequest(input.text) || RESULT_COMMAND.test(input.text) || this.coordinator?.isCommand(input));
+  }
+
+  private failPump(error: unknown): void {
+    this.fatal = error;
+    for (const waiting of this.waiters.values()) waiting.reject(error);
+    this.waiters.clear();
+    this.onTaskError?.();
+  }
+
+  private launchTask(key: string, conversation: RecordedConversation,
+    task: NonNullable<ReturnType<RecordedConversation['claimNextTask']>>, occupyCompute: boolean): void {
+    let released = !occupyCompute;
+    const release = () => {
+      if (!released) {
+        released = true;
+        this.computing--;
+        this.runningLlmRooms.delete(key);
+        this.pump();
+      }
+    };
+    const running = Promise.resolve().then(() => this.process(conversation, task.input, { id: task.messageId,
+      actorId: conversation.findActor(task.input.senderId)!, senderId: task.input.senderId, text: task.input.text }, task.id, release)).then(result => {
+      this.waiters.get(task.id)?.resolve(result);
+      this.onTaskResult?.(result);
+    }).catch(error => {
+      this.failPump(error);
+    }).finally(() => {
+      this.coordinator?.finishReply(task.messageId);
+      this.waiters.delete(task.id);
+      release();
+      if (occupyCompute) this.busyRooms.delete(key);
+      else this.busyControls.delete(key);
+      this.jobs.delete(running);
+      this.pump();
+    });
+    this.jobs.add(running);
+  }
+
   private pump(): void {
+    if (!this.started || !this.runAllowed() || this.closed || this.fatal) return;
+    // Fast local control commands (/memory, /result, /task) never call the LLM
+    // or consume compute slots; run them promptly without waiting behind busyRooms/outputs.
+    try {
+      for (const route of this.routes) {
+        const key = channelConversationKey(route);
+        const conversation = this.conversations.get(key);
+        if (!conversation || this.busyControls.has(key) || this.runningLlmRooms.has(key)) continue;
+        const controlTask = conversation.tasks('queued').find(task => this.isLocalControlTask(task.input));
+        if (!controlTask || !conversation.claimTask(controlTask.id)) continue;
+        this.busyControls.set(key, controlTask.id);
+        this.launchTask(key, conversation, controlTask, false);
+      }
+    } catch (error) {
+      this.failPump(error);
+      return;
+    }
     while (this.started && this.runAllowed() && !this.closed && !this.fatal && this.computing < (this.config.tasks?.maxConcurrent ?? 2)) {
       let selected: {key: string; conversation: RecordedConversation; task: ReturnType<RecordedConversation['claimNextTask']>} | undefined;
       try {
@@ -248,36 +335,26 @@ export class ChannelHarness {
           const index=(this.nextRoom+checked)%this.routes.length;
           const key=channelConversationKey(this.routes[index]!);
           const conversation=this.conversations.get(key);
-          if(!conversation||this.busyRooms.has(key)||this.outputs.has(key)) continue;
+          if(!conversation||this.busyRooms.has(key)||this.busyControls.has(key)||this.outputs.has(key)) continue;
           const task=conversation.claimNextTask();
           if(!task) continue;
           this.nextRoom=(index+1)%this.routes.length;
           selected={key,conversation,task}; break;
         }
       } catch(error) {
-        this.fatal=error;
-        for(const waiting of this.waiters.values()) waiting.reject(error);
-        this.waiters.clear(); this.onTaskError?.(); return;
+        this.failPump(error); return;
       }
       if(!selected?.task) return;
       const {key,conversation,task}=selected;
-      this.busyRooms.set(key,task.id);
-      this.computing++;
-      let released = false;
-      const release = () => { if (!released) { released = true; this.computing--; this.pump(); } };
-      const running = Promise.resolve().then(() => this.process(conversation,task.input,{id:task.messageId,
-        actorId:conversation.findActor(task.input.senderId)!,senderId:task.input.senderId,text:task.input.text},task.id,release)).then(result => {
-          this.waiters.get(task.id)?.resolve(result);
-          this.onTaskResult?.(result);
-        }).catch(error => {
-          this.fatal=error;
-          for(const waiting of this.waiters.values()) waiting.reject(error);
-          this.waiters.clear(); this.onTaskError?.();
-        }).finally(() => {
-          this.coordinator?.finishReply(task.messageId);
-          this.waiters.delete(task.id); release(); this.busyRooms.delete(key); this.jobs.delete(running); this.pump();
-        });
-      this.jobs.add(running);
+      if (this.isLocalControlTask(task.input)) {
+        this.busyControls.set(key, task.id);
+        this.launchTask(key, conversation, task, false);
+      } else {
+        this.busyRooms.set(key,task.id);
+        this.runningLlmRooms.add(key);
+        this.computing++;
+        this.launchTask(key, conversation, task, true);
+      }
     }
   }
 
@@ -341,6 +418,9 @@ export class ChannelHarness {
     }
     // Reserve before invoking Pi; errors also consume the attempt. No automatic retry.
     this.calls++;
+    if (message.quote && this.coordinator?.matches(message.route)) {
+      this.coordinator.setQuote(source.id, message.quote);
+    }
     let reply;
     let replyOffset = 0;
     try {
@@ -404,11 +484,25 @@ export class ChannelHarness {
     return this.output(message.route, async () => {
     const qq = message.route.channel === 'qq';
     const renderedBody = appendReferenceUrls(reply.text, reply.referenceUrls);
-    let text = renderedBody;
-    let parts = qq ? splitMarkdown(text) : splitReply(text);
-    const activeBatch = qq && (!this.passiveAvailable(message, replyOffset) || parts.length > QQ_PASSIVE_REPLY_LIMIT - replyOffset);
-    if (activeBatch) text = `回复 ${toPlainText(message.senderName ?? '提问者').slice(0, 50)} · ${taskId?.slice(0, 8) ?? ''}\n问题：${[...toPlainText(message.text)].slice(0, 80).join('')}\n\n${text}`;
-    if (activeBatch) parts = splitMarkdown(text);
+    let parts = qq ? splitMarkdown(renderedBody) : splitReply(renderedBody);
+    let activeStart = parts.length;
+    if (qq) {
+      const remainingPassive = this.passiveAvailable(message, replyOffset)
+        ? Math.max(0, QQ_PASSIVE_REPLY_LIMIT - replyOffset)
+        : 0;
+      if (parts.length > remainingPassive) {
+        activeStart = remainingPassive;
+        const header = `回复 ${toPlainText(message.senderName ?? '提问者').slice(0, 50)} · ${taskId?.slice(0, 8) ?? ''}\n问题：${[...toPlainText(message.text)].slice(0, 80).join('')}`;
+        const firstActive = parts[activeStart];
+        if (firstActive !== undefined) {
+          parts = [
+            ...parts.slice(0, activeStart),
+            ...splitMarkdown(`${header}\n\n${firstActive}`),
+            ...parts.slice(activeStart + 1),
+          ];
+        }
+      }
+    }
     if (!parts.length) {
       conversation.acknowledge(reply.deliveryId, 'uncertain');
       return 'rejected';
@@ -420,7 +514,7 @@ export class ChannelHarness {
         conversation.acknowledge(reply.deliveryId, 'uncertain');
         return 'uncertain';
       }
-      const mode = activeBatch || !this.passiveAvailable(message, replyOffset) ? 'active' : 'passive';
+      const mode = partIndex >= activeStart || !this.passiveAvailable(message, replyOffset) ? 'active' : 'passive';
       const slot = mode === 'passive' ? replyOffset++ : undefined;
       conversation.beginDeliveryPart(reply.deliveryId, partIndex, mode, slot === undefined ? undefined : slot + 1);
       let delivery: DeliveryResult;
@@ -429,10 +523,28 @@ export class ChannelHarness {
           ...(mode === 'passive' ? { replyToMessageId: message.eventId } : {}),
           text: part, partIndex: slot ?? partIndex, ...(qq ? { markdown: true } : {}) });
       } catch { delivery = { status: 'uncertain' }; }
+      if (qq && delivery.status === 'rejected' && !this.closed) {
+        try {
+          delivery = await this.transport.send({ route: message.route, deliveryMode: mode,
+            ...(mode === 'passive' ? { replyToMessageId: message.eventId } : {}),
+            text: part, partIndex: slot ?? partIndex, plainText: true });
+        } catch { delivery = { status: 'uncertain' }; }
+      }
       conversation.acknowledgePart(reply.deliveryId, partIndex, delivery.status,
         delivery.status === 'sent' ? delivery.externalMessageId : undefined,
         delivery.status === 'sent' ? delivery.referenceIndex : undefined);
-      if (delivery.status !== 'sent') return delivery.status;
+      if (delivery.status !== 'sent') {
+        if (parts.length > 1 && partIndex > 0 && !this.closed) {
+          const hintMode = this.passiveAvailable(message, replyOffset) ? 'passive' : 'active';
+          const hintSlot = hintMode === 'passive' ? replyOffset++ : undefined;
+          try {
+            await this.transport.send({ route: message.route, deliveryMode: hintMode,
+              ...(hintMode === 'passive' ? { replyToMessageId: message.eventId } : {}),
+              text: '如未收全可发送 /result 取回。', partIndex: hintSlot ?? partIndex, plainText: true });
+          } catch {}
+        }
+        return delivery.status;
+      }
     }
     return 'sent';
     });
@@ -444,7 +556,7 @@ export class ChannelHarness {
     const researchClosing = this.research?.abort();
     const reminderClosing=this.reminders.close();
     const trendingClosing=this.trending?.close();
-    for (const [id,waiting] of this.waiters) if(this.busyRooms.get(waiting.key)!==id) {
+    for (const [id,waiting] of this.waiters) if(this.busyRooms.get(waiting.key)!==id && this.busyControls.get(waiting.key)!==id) {
       waiting.resolve('ignored'); this.waiters.delete(id);
     }
     // Abort model work first; in-flight transport receipts still need the open store.
