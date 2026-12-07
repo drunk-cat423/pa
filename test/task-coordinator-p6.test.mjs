@@ -12,7 +12,7 @@ import { codexOwnerKey } from '../dist/codex-service.js';
 import { ChannelHarness } from '../dist/channel-harness.js';
 import { QQChannel } from '../dist/qq-channel.js';
 import { QQTaskRouter } from '../dist/task-coordinator/qq-router.js';
-import { isPreparationRequest, preparationDelta } from './fixtures/turn-preparation.mjs';
+import { currentMessage, isPreparationRequest, preparationDelta } from './fixtures/turn-preparation.mjs';
 
 const account = 'fixture-app';
 const member = 'owner-private';
@@ -396,4 +396,130 @@ test('idle QQTaskRouter does not invoke serializeOutput when no delivery is pend
   router.handleTickError(busyError);
   assert.equal(router.info().failed, true, '5 consecutive transient SQLITE_BUSY ticks should fail');
   assert.equal(failures, 1);
+});
+
+test('QQ /task 列表、省略版本续办取消重领、引用正文透传、自然语言工具门禁与送达重领提示', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'pa-p6-ux-'));
+  const dataDir = join(directory, 'data');
+  await mkdir(dataDir, { recursive: true });
+  const sent = [], toolCalls = [], startedGoals = [], errors = [];
+  let failNextFile = true;
+  const holdGate = Promise.withResolvers();
+  const model = createServer(async (request, response) => {
+    try {
+      const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
+      if (isPreparationRequest(body)) return replyModel(response, preparationDelta('prepare-ux'), 'tool_calls');
+      const userText = currentMessage(body)?.text ?? '';
+      const hasActionResult = body.messages.some(message => message.role === 'assistant'
+        && message.tool_calls?.some(tc => tc.function.name !== 'prepare_turn'));
+      if (hasActionResult) {
+        const lastTool = body.messages.findLast(message => message.role === 'tool');
+        return replyModel(response, { role: 'assistant', content: `工具回执：${lastTool.content}` }, 'stop');
+      }
+      let call;
+      if (userText.includes('异步整理')) call = { name: 'delegate_task', arguments: { prompt: '整理这段会议纪要' } };
+      else if (userText.includes('任务1加一段结论')) call = { name: 'continue_coding_task', arguments: { id: '1', prompt: '加一段总结结论' } };
+      else if (userText.includes('润色任务1')) call = { name: 'continue_coding_task', arguments: { id: '1', prompt: '润色全文措辞' } };
+      else if (userText.includes('任务1没收到')) call = { name: 'send_coding_result', arguments: { id: '1' } };
+      else if (userText.includes('再发一次任务1')) call = { name: 'send_coding_result', arguments: { id: '1' } };
+      else if (userText.includes('列出最近任务')) call = { name: 'list_tasks', arguments: { limit: 5 } };
+      else if (userText.includes('取消任务3')) call = { name: 'cancel_task', arguments: { id: '3' } };
+      if (!call) return replyModel(response, { role: 'assistant', content: '收到。' }, 'stop');
+      toolCalls.push(call);
+      return replyModel(response, { role: 'assistant', tool_calls: [{
+        index: 0, id: `ux-${toolCalls.length}`, type: 'function',
+        function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+      }] }, 'tool_calls');
+    } catch (error) {
+      errors.push(error);
+      response.destroy();
+    }
+  });
+  await new Promise(resolve => model.listen(0, '127.0.0.1', resolve));
+  const config = {
+    cwd: directory, dataDir, provider: 'fixture', model: 'fixture', apiKey: 'local-key',
+    baseUrl: `http://127.0.0.1:${model.address().port}/v1`, contextWindow: 131072, maxOutputTokens: 2048,
+    timeoutMs: 5000, taskCoordinator: { enabled: true },
+  };
+  const policy = { version: 1, ownerBindings: [{ route: ownerRoute, senderId: member }] };
+  const harness = new ChannelHarness(config, [ownerRoute], {
+    async send(message) {
+      sent.push(message);
+      if (message.file && failNextFile) {
+        failNextFile = false;
+        return { status: 'unknown' };
+      }
+      return { status: 'sent', externalMessageId: `msg-${sent.length}` };
+    },
+  }, 0, policy, undefined, undefined, undefined, {
+    async taskGenerator(attempt) {
+      startedGoals.push(attempt.goal);
+      if (attempt.goal.includes('阻塞待取消')) await holdGate.promise;
+      return `# 结果\n\n${attempt.goal}\n`;
+    },
+  });
+  t.after(async () => {
+    holdGate.resolve();
+    await harness.close();
+    model.closeAllConnections();
+    await new Promise(resolve => model.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+    assert.deepEqual(errors, []);
+  });
+  await harness.start();
+
+  const sendMsg = (eventId, text, extra = {}) => harness.handle({
+    route: ownerRoute, eventId, senderId: member, senderName: '主人', mentioned: true,
+    sentAt: new Date().toISOString(), text, ...extra,
+  });
+  const replyFor = eventId => sent.find(item => item.replyToMessageId === eventId)?.text ?? '';
+
+  assert.equal(await sendMsg('list-empty', '/task 列表'), 'sent');
+  assert.match(replyFor('list-empty'), /还没有后台任务/);
+
+  assert.equal(await sendMsg('new-quote', '/task 新建 整理引用要点', {
+    quote: { messageId: 'q-1', inlineMessages: [{ text: '需要整理的第一段引用原文' }] },
+  }), 'sent');
+  assert.match(replyFor('new-quote'), /任务 1（第 1 版）/);
+  await observe(() => startedGoals.length === 1, '任务 1 开始执行');
+  assert.match(startedGoals[0], /整理引用要点\n\n\[引用内容\]\n需要整理的第一段引用原文/);
+  await observe(() => sent.some(item => item.file && item.deliveryMode === 'active'), '任务 1 文件首次发送');
+
+  assert.equal(await sendMsg('query-unknown', '/task 查询 1'), 'sent');
+  assert.match(replyFor('query-unknown'), /送达未确认。可发 \/task 重领 1 重新发送。/);
+
+  assert.equal(await sendMsg('nat-dispatch', '异步整理这段会议纪要'), 'sent');
+  assert.match(replyFor('nat-dispatch'), /任务 2（第 1 版）/);
+  await observe(() => startedGoals.length === 2, '任务 2 开始执行');
+
+  assert.equal(await sendMsg('revise-no-ver', '/task 续办 1 改为分点列出'), 'sent');
+  assert.match(replyFor('revise-no-ver'), /任务 1（第 2 版）/);
+  await observe(() => startedGoals.length === 3, '任务 1 第 2 版开始执行');
+
+  assert.equal(await sendMsg('nat-cont-1', '任务1加一段结论'), 'sent');
+  assert.match(replyFor('nat-cont-1'), /任务 1（第 3 版）/);
+  await observe(() => startedGoals.length === 4, '任务 1 第 3 版开始执行');
+
+  assert.equal(await sendMsg('nat-cont-2', '润色任务1'), 'sent');
+  assert.match(replyFor('nat-cont-2'), /任务 1（第 4 版）/);
+  await observe(() => startedGoals.length === 5, '任务 1 第 4 版开始执行');
+
+  assert.equal(await sendMsg('nat-reclaim-1', '任务1没收到'), 'sent');
+  assert.match(replyFor('nat-reclaim-1'), /已登记重领任务 1（第 4 版）/);
+  assert.equal(await sendMsg('nat-reclaim-2', '再发一次任务1'), 'sent');
+  assert.match(replyFor('nat-reclaim-2'), /已登记重领任务 1（第 4 版）/);
+
+  assert.equal(await sendMsg('list-cmd', '/task 列表'), 'sent');
+  assert.match(replyFor('list-cmd'), /任务 2（第 1 版）[\s\S]*任务 1（第 4 版）/);
+
+  assert.equal(await sendMsg('nat-list', '列出最近任务'), 'sent');
+  assert.match(replyFor('nat-list'), /任务 2（第 1 版）[\s\S]*任务 1（第 4 版）/);
+
+  assert.equal(await sendMsg('new-cancel', '/task 新建 阻塞待取消任务'), 'sent');
+  await observe(() => startedGoals.some(goal => goal.includes('阻塞待取消')), '任务 3 进入执行');
+  assert.equal(await sendMsg('nat-cancel', '取消任务3'), 'sent');
+  assert.match(replyFor('nat-cancel'), /取消/);
+  holdGate.resolve();
+  assert.equal(await sendMsg('cmd-cancel', '/task 取消 2'), 'sent');
+  assert.match(replyFor('cmd-cancel'), /已经结案/);
 });

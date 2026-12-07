@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { ChannelHarness, channelConversationKey } from '../dist/channel-harness.js';
+import { ImageAssetError, ImageAssets } from '../dist/image-assets.js';
+import { MARKDOWN_CHUNK_BYTES, splitMarkdown } from '../dist/markdown-chunks.js';
 import { QQChannel } from '../dist/qq-channel.js';
 import { ConversationStore } from '../dist/store.js';
 import { downgradeSchema30 } from './fixtures/legacy-schema.mjs';
@@ -22,8 +24,9 @@ async function until(predicate, description) {
 
 function currentInput(body) {
   const user = conversationMessages(body).findLast(message => message.role === 'user');
-  const raw = typeof user.content === 'string' ? user.content : user.content.map(part => part.text ?? '').join('');
-  return JSON.parse(raw.slice(raw.lastIndexOf('\n') + 1));
+  const raw = typeof user.content === 'string' ? user.content : user.content.map(part => part.text ?? '').join('\n');
+  const line = raw.split('\n').findLast(item => item.startsWith('{') && item.includes('"currentMessage"'));
+  return JSON.parse(line ?? raw.slice(raw.lastIndexOf('\n') + 1));
 }
 
 async function fixture(t, maxConcurrent = 2) {
@@ -283,4 +286,177 @@ test('QQChannel 并发令牌去重、退避重连超过5次且2次RESUME失败�
   const authCh=makeChannel('bad-app');
   await assert.rejects(authCh.start(),/QQ channel closed/);
   assert.equal(statuses.at(-1),'connection_failed');
+});
+
+test('splitMarkdown 保留 URL 完整性、优先按句末和空白断行并保持代码块闭合', () => {
+  const prefixText = '先看这段说明。' + '字'.repeat(440);
+  const url = 'https://example.com/very/long/path/that/must/stay/intact?alpha=1&beta=2';
+  const sentenceInput = `${prefixText} ${url} 后面继续补充说明。` + '甲'.repeat(400);
+  const sentenceChunks = splitMarkdown(sentenceInput);
+  assert.ok(sentenceChunks.length >= 2);
+  assert.equal(sentenceChunks.join(''), sentenceInput);
+  assert.ok(sentenceChunks.every(chunk => Buffer.byteLength(chunk) <= MARKDOWN_CHUNK_BYTES));
+  assert.ok(sentenceChunks.some(chunk => chunk.includes(url)), 'URL spanning boundary must not be split in half');
+
+  const hugeUrl = 'https://example.com/' + 'a'.repeat(2200);
+  const hugeChunks = splitMarkdown(hugeUrl);
+  assert.equal(hugeChunks.join(''), hugeUrl);
+  assert.ok(hugeChunks.length >= 2);
+  assert.ok(hugeChunks.every(chunk => Buffer.byteLength(chunk) <= MARKDOWN_CHUNK_BYTES));
+
+  const code = '```ts\n' + 'const item = 1; '.repeat(140) + '\n```';
+  const codeChunks = splitMarkdown(code);
+  assert.ok(codeChunks.length >= 2);
+  assert.ok(codeChunks.every(chunk => Buffer.byteLength(chunk) <= MARKDOWN_CHUNK_BYTES));
+  assert.ok(codeChunks[0].endsWith('\n```'));
+  assert.ok(codeChunks[1].startsWith('```ts\n'));
+});
+
+test('QQ 长回复先用满被动额度再转主动、Markdown 拒绝单段回退纯文本而不重试 uncertain、中途失败提示 /result', async t => {
+  const f = await fixture(t);
+  f.config.contextWindow = 131072;
+  const h = f.harness();
+  const longAnswer = Array.from({ length: 7 }, (_, i) => `第${i + 1}段：` + '甲'.repeat(420)).join('\n');
+  f.plans.set('split-quota', [{ answer: longAnswer }]);
+  assert.equal(await h.handle(f.message('split-quota', '长回复测试')), 'sent');
+  assert.ok(f.sent.length >= 7);
+  const passiveParts = f.sent.slice(0, 5);
+  const activeParts = f.sent.slice(5);
+  assert.ok(passiveParts.every((part, idx) => part.deliveryMode === 'passive' && part.partIndex === idx && part.replyToMessageId === 'split-quota'));
+  assert.ok(activeParts.every(part => part.deliveryMode === 'active' && part.replyToMessageId === undefined));
+  assert.match(activeParts[0].text, /^回复 甲 · /);
+  assert.doesNotMatch(activeParts[1].text, /^回复 甲 · /);
+
+  const mdFallbackAttempts = [];
+  f.plans.set('md-reject', [{ answer: '**加粗回复**' }]);
+  f.send(async message => {
+    mdFallbackAttempts.push({ markdown: message.markdown, plainText: message.plainText, text: message.text });
+    if (message.markdown) return { status: 'rejected' };
+    return { status: 'sent', externalMessageId: 'plain-ok' };
+  });
+  assert.equal(await h.handle(f.message('md-reject', 'Markdown回退测试')), 'sent');
+  assert.equal(mdFallbackAttempts.length, 2);
+  assert.equal(mdFallbackAttempts[0].markdown, true);
+  assert.equal(mdFallbackAttempts[1].markdown, undefined);
+  assert.equal(mdFallbackAttempts[1].plainText, true);
+  assert.equal(mdFallbackAttempts[1].text, '**加粗回复**');
+
+  const uncertainAttempts = [];
+  f.plans.set('mid-uncertain', [{ answer: '甲'.repeat(480) + '乙'.repeat(480) }]);
+  f.send(async message => {
+    uncertainAttempts.push({ markdown: message.markdown, plainText: message.plainText, text: message.text });
+    if (uncertainAttempts.length === 1) return { status: 'sent', externalMessageId: 'part-1-ok' };
+    if (uncertainAttempts.length === 2) return { status: 'uncertain' };
+    return { status: 'sent', externalMessageId: 'hint-ok' };
+  });
+  assert.equal(await h.handle(f.message('mid-uncertain', '中途未知测试')), 'uncertain');
+  assert.equal(uncertainAttempts.length, 3, 'uncertain part must not retry, followed by single /result hint');
+  assert.match(uncertainAttempts[2].text, /如未收全可发送 \/result 取回。/);
+  assert.equal(uncertainAttempts[2].plainText, true);
+});
+
+test('纯图消息图片失败仍发送错误回执，多图按最大3并发保序准备，快控制命令不被慢LLM阻塞', async t => {
+  const f = await fixture(t, 1);
+  f.config.contextWindow = 131072;
+  f.config.provider = 'deepseek';
+  f.config.model = 'deepseek-flash';
+  let activePrepares = 0, maxActivePrepares = 0;
+  const preparedImages = new Map();
+  t.mock.method(ImageAssets.prototype, 'prepare', async source => {
+    if (source.url.endsWith('/fail')) throw new ImageAssetError('download');
+    activePrepares++;
+    maxActivePrepares = Math.max(maxActivePrepares, activePrepares);
+    const index = Number(source.url.split('/').at(-1));
+    await new Promise(resolve => setTimeout(resolve, index === 0 ? 40 : 10));
+    activePrepares--;
+    const id = String(index + 1).repeat(64);
+    const stored = { imageId: id, fileId: `file-${index}`, mimeType: 'image/png', bytes: 128, width: 1, height: 1, tokenEstimate: 1024 };
+    preparedImages.set(id, stored);
+    return stored;
+  });
+  t.mock.method(ImageAssets.prototype, 'loadContent', id => {
+    const image = preparedImages.get(id);
+    return image ? { image, content: { type: 'file', file_id: image.fileId, bytes: image.bytes } } : undefined;
+  });
+
+  const privRoute = { channel: 'qq', accountId: 'bot', roomType: 'private', roomId: 'alice' };
+  let outputGate;
+  const h = new ChannelHarness(f.config, [f.route, privRoute], {
+    send: async message => {
+      f.sent.push(message);
+      if (outputGate && message.replyToMessageId === 'slow-output') await outputGate.promise;
+      return { status: 'sent', externalMessageId: 'ux-' + f.sent.length };
+    },
+  }, 0);
+  const slowGate = f.gate();
+  const slowOutputGate = f.gate();
+  try {
+  assert.equal(await h.handle({ route: privRoute, eventId: 'priv-img-fail', senderId: 'alice', senderName: '甲',
+    text: '   ', mentioned: false, sentAt: new Date().toISOString(),
+    imageSources: [{ url: 'https://multimedia.nt.qq.com.cn/fail' }] }), 'failed');
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].route.roomId, 'alice');
+  assert.match(f.sent[0].text, /图片下载失败/);
+
+  assert.equal(await h.handle(f.message('grp-img-fail', '', {
+    mentioned: true, imageSources: [{ url: 'https://multimedia.nt.qq.com.cn/fail' }],
+  })), 'failed');
+  assert.equal(f.sent.length, 2);
+  assert.match(f.sent[1].text, /图片下载失败/);
+
+  assert.equal(await h.handle(f.message('grp-unmentioned-img-fail', '', {
+    mentioned: false, imageSources: [{ url: 'https://multimedia.nt.qq.com.cn/fail' }],
+  })), 'failed');
+  assert.equal(f.sent.length, 2, 'unmentioned group image-only error stays silent');
+
+  f.plans.set('multi-img', [{ answer: '五张图已收到' }]);
+  assert.equal(await h.handle(f.message('multi-img', '看看这五张图', {
+    imageSources: Array.from({ length: 5 }, (_, i) => ({ url: `https://multimedia.nt.qq.com.cn/${i}` })),
+  })), 'sent');
+  assert.equal(maxActivePrepares, 3);
+  const storedImages = f.inspect(db => db.prepare(`SELECT mi.image_id FROM message_images mi
+    JOIN messages m ON m.id = mi.message_id WHERE m.external_event_id = 'multi-img' ORDER BY mi.ordinal`).all());
+  assert.deepEqual(storedImages.map(row => row.image_id), Array.from({ length: 5 }, (_, i) => String(i + 1).repeat(64)));
+
+  f.plans.set('slow-llm', [{ gate: slowGate, answer: '慢LLM回答' }]);
+  const slowPromise = h.handle(f.message('slow-llm', '请慢慢分析'));
+  await until(() => f.requests.some(req => req.input.currentMessage.eventId === 'slow-llm'), '慢LLM进入模型调用');
+  const sentBeforeControl = f.sent.length;
+  // Max compute concurrency is 1 and occupied by f.route; privRoute's control command still executes immediately.
+  assert.equal(await h.handle({ route: privRoute, eventId: 'fast-memory-other', senderId: 'alice', senderName: '甲',
+    text: '/memory query', mentioned: false, sentAt: new Date().toISOString() }), 'sent');
+  assert.equal(f.sent.length, sentBeforeControl + 1);
+  assert.equal(f.sent.at(-1).replyToMessageId, 'fast-memory-other');
+  // Same-room control command waits cleanly for initializing/active LLM run without racing, then executes promptly once LLM ends (even during slow output).
+  const sameRoomControl = h.handle(f.message('fast-memory-same', '/memory query'));
+  // Also race a second control command immediately while slow-llm is still initializing/running, and verify strict per-room order.
+  slowGate.release();
+  assert.deepEqual(await Promise.all([slowPromise, sameRoomControl]), ['sent', 'sent']);
+  assert.equal(f.sent.at(-2).replyToMessageId, 'slow-llm');
+  assert.equal(f.sent.at(-1).replyToMessageId, 'fast-memory-same');
+
+  // Fire slow chat and fast control back-to-back so the control task lands during the chat task's initialization window.
+  f.plans.set('race-slow', [{ answer: '先发慢回复' }]);
+  const raceSlow = h.handle(f.message('race-slow', '竞态慢请求'));
+  const raceFast = h.handle(f.message('race-fast', '/memory query'));
+  assert.deepEqual(await Promise.all([raceSlow, raceFast]), ['sent', 'sent']);
+  assert.equal(f.sent.at(-2).replyToMessageId, 'race-slow');
+  assert.equal(f.sent.at(-1).replyToMessageId, 'race-fast');
+
+  outputGate = slowOutputGate;
+  f.plans.set('slow-output', [{ answer: '慢投递回复' }]);
+  const slowOutPromise = h.handle(f.message('slow-output', '慢投递测试'));
+  await until(() => f.sent.some(item => item.replyToMessageId === 'slow-output'), '慢投递占用 outputs');
+  const duringOutputControl = h.handle(f.message('fast-during-output', '/memory query'));
+  await until(() => f.inspect(db => db.prepare("SELECT status FROM channel_tasks t JOIN messages m ON m.id=t.message_id WHERE m.external_event_id='fast-during-output'").get())?.status === 'completed',
+    '快控制命令在慢投递期间先完成本地执行');
+  slowOutputGate.release();
+  assert.deepEqual(await Promise.all([slowOutPromise, duringOutputControl]), ['sent', 'sent']);
+  assert.equal(f.sent.at(-2).replyToMessageId, 'slow-output');
+  assert.equal(f.sent.at(-1).replyToMessageId, 'fast-during-output');
+  } finally {
+    slowGate.release();
+    slowOutputGate.release();
+    await h.close();
+  }
 });

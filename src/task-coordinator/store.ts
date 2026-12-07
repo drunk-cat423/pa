@@ -47,6 +47,15 @@ export type TaskStatus = TaskReceipt & { spec: TaskSpec; cancelRequestedAt?: num
   | { phase: 'closed'; conclusion: TaskOutcome }
 );
 
+export interface TaskSummary {
+  taskId: string;
+  headRevision: number;
+  goal: string;
+  phase: TaskPhase;
+  conclusionStatus: TaskOutcomeStatus | null;
+  updatedAt: number;
+}
+
 export type TaskCoordinatorErrorCode = 'invalid_request' | 'not_found' | 'conflict' | 'invalid_state';
 
 export class TaskCoordinatorError extends Error {
@@ -255,6 +264,31 @@ export class TaskCoordinatorStore {
     if (row.phase === 'closed' && conclusion) return { ...receipt, phase: row.phase, conclusion };
     if (row.phase !== 'closed') return { ...receipt, phase: row.phase, conclusion: null };
     throw new Error('Closed task revision has no conclusion.');
+  }
+
+  listTasks(owner: string, limit = 10): TaskSummary[] {
+    boundedText(owner, 'owner', MAX_OWNER_BYTES);
+    positiveInteger(limit, 'limit');
+    const bounded = Math.min(limit, 50);
+    const rows = this.db.prepare(`SELECT t.task_id, t.head_revision, r.goal, r.phase, c.status AS conclusion_status,
+        COALESCE(c.created_at, r.cancel_requested_at, r.created_at) AS updated_at
+      FROM tasks t
+      JOIN task_revisions r ON r.task_id = t.task_id AND r.revision = t.head_revision
+      LEFT JOIN task_conclusions c ON c.task_id = r.task_id AND c.revision = r.revision
+      WHERE t.owner = ?
+      ORDER BY t.created_at DESC
+      LIMIT ?`).all(owner, bounded) as Array<{
+        task_id: string; head_revision: number; goal: string; phase: TaskPhase;
+        conclusion_status: TaskOutcomeStatus | null; updated_at: number;
+      }>;
+    return rows.map(row => ({
+      taskId: row.task_id,
+      headRevision: row.head_revision,
+      goal: row.goal,
+      phase: row.phase,
+      conclusionStatus: row.conclusion_status,
+      updatedAt: row.updated_at,
+    }));
   }
 
   revise(owner: string, sourceKey: string, taskId: string, expectedRevision: number, newGoal: string,
