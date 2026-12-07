@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, existsSync, lstatSync, readFileSync } from 'node:fs';
 import { lstat, open, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { PaConfig } from './config.js';
 import { acquireConversationLock } from './conversation-lock.js';
 import { requestTimeData } from './request-time.js';
@@ -109,8 +110,13 @@ async function waitForLedgerLock(signal?: AbortSignal): Promise<void> {
   });
 }
 
+interface SearchLedger {
+  reserve(check: (counters: { reservedCount: number; maxServerSearches: number | null }) => void, query: string): Promise<string>;
+  recordOutcome(event: Exclude<LedgerEvent, { type: 'reserved' }>): Promise<void>;
+}
+
 async function withSearchLedger<T>(config: PaConfig, budgetId: string,
-  callback: (directory: string, entries: LedgerEvent[], append: (event: LedgerEvent) => Promise<void>) => Promise<T>,
+  callback: (directory: string, ledger: SearchLedger) => Promise<T>,
   signal?: AbortSignal): Promise<T> {
   const deadline = Date.now() + LEDGER_LOCK_WAIT_MS;
   let lock: Awaited<ReturnType<typeof acquireConversationLock>>;
@@ -126,7 +132,7 @@ async function withSearchLedger<T>(config: PaConfig, budgetId: string,
       await waitForLedgerLock(signal);
     }
   }
-  try { return await withLedger(lock.directory, (entries, append) => callback(lock.directory, entries, append)); }
+  try { return await withLedger(lock.directory, ledger => callback(lock.directory, ledger)); }
   finally {
     try { await lock.release(); } catch { throw new WebSearchPersistenceError(); }
   }
@@ -344,53 +350,214 @@ function validateLedgerLine(value: unknown): LedgerEvent {
   throw new WebSearchPersistenceError();
 }
 
-async function withLedger<T>(directory: string, callback: (entries: LedgerEvent[], append: (event: LedgerEvent) => Promise<void>) => Promise<T>): Promise<T> {
-  const path = join(directory, 'search-attempts.jsonl');
+async function assertRegularFileIfExists(path: string): Promise<void> {
+  try {
+    const stat = await lstat(path);
+    if (!stat.isFile() || stat.isSymbolicLink()) throw new WebSearchPersistenceError();
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) {
+      if (error instanceof WebSearchPersistenceError) throw error;
+      throw new WebSearchPersistenceError();
+    }
+  }
+}
+
+async function appendAuditEvent(auditPath: string, event: LedgerEvent): Promise<void> {
   let handle: FileHandle | undefined;
   try {
-    try {
-      const stat = await lstat(path);
-      if (!stat.isFile() || stat.isSymbolicLink()) throw new WebSearchPersistenceError();
-    } catch (error) {
-      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
-    }
     const noFollow = constants.O_NOFOLLOW ?? 0;
-    handle = await open(path, constants.O_RDWR | constants.O_APPEND | constants.O_CREAT | noFollow, 0o600);
+    handle = await open(auditPath, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | noFollow, 0o600);
     if (!(await handle.stat()).isFile()) throw new WebSearchPersistenceError();
-    const raw = await handle.readFile('utf8');
-    const lines = raw.split('\n');
-    if (lines.at(-1) === '') lines.pop();
-    const entries = lines.map(line => {
-      if (!line) throw new WebSearchPersistenceError();
-      try { return validateLedgerLine(JSON.parse(line)); } catch { throw new WebSearchPersistenceError(); }
-    });
-    const attempts = new Map<string, boolean>();
-    for (const event of entries) {
-      const completed = attempts.get(event.attemptId);
-      if (event.type === 'reserved') {
-        if (completed !== undefined || attempts.has(event.attemptId)) throw new WebSearchPersistenceError();
-        attempts.set(event.attemptId, false);
-      } else {
-        if (completed !== false) throw new WebSearchPersistenceError();
-        attempts.set(event.attemptId, true);
+    await handle.writeFile(`${JSON.stringify(event)}\n`, 'utf8');
+  } catch (error) {
+    if (error instanceof WebSearchPersistenceError) throw error;
+    throw new WebSearchPersistenceError();
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+function initBudgetDatabase(db: DatabaseSync, auditPath: string): void {
+  db.exec('PRAGMA busy_timeout = 5000;');
+  const mode = db.prepare('PRAGMA journal_mode').get() as { journal_mode?: string } | undefined;
+  if (mode?.journal_mode?.toLowerCase() !== 'wal') {
+    db.exec('PRAGMA journal_mode = WAL;');
+  }
+  db.exec('PRAGMA synchronous = NORMAL;');
+  const hasMeta = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='search_budget_meta'").get());
+  if (!hasMeta) {
+    db.exec(`BEGIN IMMEDIATE;
+      CREATE TABLE IF NOT EXISTS search_budget_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS search_attempts (
+        attempt_id TEXT PRIMARY KEY,
+        status TEXT NOT NULL CHECK(status IN ('reserved', 'completed', 'failed')),
+        query TEXT NOT NULL,
+        reserved_at TEXT NOT NULL,
+        finished_at TEXT,
+        server_searches INTEGER,
+        reason TEXT
+      );
+      CREATE TABLE IF NOT EXISTS search_budget_counters (
+        id INTEGER PRIMARY KEY CHECK(id = 1),
+        reserved_count INTEGER NOT NULL DEFAULT 0,
+        completed_count INTEGER NOT NULL DEFAULT 0,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        max_server_searches INTEGER
+      );
+      INSERT OR IGNORE INTO search_budget_counters(id, reserved_count, completed_count, failed_count, max_server_searches)
+      VALUES (1, 0, 0, 0, NULL);
+      COMMIT;`);
+  }
+  const imported = db.prepare("SELECT value FROM search_budget_meta WHERE key='legacy_imported'").get() as { value?: string } | undefined;
+  if (imported?.value === '1') return;
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const recheck = db.prepare("SELECT value FROM search_budget_meta WHERE key='legacy_imported'").get() as { value?: string } | undefined;
+    if (recheck?.value !== '1') {
+      if (existsSync(auditPath)) {
+        const stat = lstatSync(auditPath);
+        if (!stat.isFile() || stat.isSymbolicLink()) throw new WebSearchPersistenceError();
+        const raw = readFileSync(auditPath, 'utf8');
+        const lines = raw.split('\n');
+        if (lines.at(-1) === '') lines.pop();
+        const attempts = new Map<string, {
+          status: 'reserved' | 'completed' | 'failed';
+          query: string;
+          reservedAt: string;
+          finishedAt: string | null;
+          serverSearches: number | null;
+          reason: string | null;
+        }>();
+        let reservedCount = 0;
+        let completedCount = 0;
+        let failedCount = 0;
+        let maxServerSearches: number | null = null;
+        for (const line of lines) {
+          if (!line) throw new WebSearchPersistenceError();
+          let event: LedgerEvent;
+          try { event = validateLedgerLine(JSON.parse(line)); } catch { throw new WebSearchPersistenceError(); }
+          const existing = attempts.get(event.attemptId);
+          if (event.type === 'reserved') {
+            if (existing !== undefined) throw new WebSearchPersistenceError();
+            attempts.set(event.attemptId, {
+              status: 'reserved', query: event.query, reservedAt: event.timestamp,
+              finishedAt: null, serverSearches: null, reason: null,
+            });
+            reservedCount++;
+          } else {
+            if (!existing || existing.status !== 'reserved') throw new WebSearchPersistenceError();
+            existing.status = event.type;
+            existing.finishedAt = event.timestamp;
+            if (event.type === 'completed') {
+              completedCount++;
+              existing.serverSearches = event.usage.serverSearches;
+              if (event.usage.serverSearches !== null && (maxServerSearches === null || event.usage.serverSearches > maxServerSearches)) {
+                maxServerSearches = event.usage.serverSearches;
+              }
+            } else {
+              failedCount++;
+              existing.reason = event.reason;
+            }
+          }
+        }
+        const insertAttempt = db.prepare(
+          'INSERT OR REPLACE INTO search_attempts(attempt_id, status, query, reserved_at, finished_at, server_searches, reason) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        );
+        for (const [attemptId, row] of attempts) {
+          insertAttempt.run(attemptId, row.status, row.query, row.reservedAt, row.finishedAt, row.serverSearches, row.reason);
+        }
+        db.prepare(
+          'UPDATE search_budget_counters SET reserved_count=?, completed_count=?, failed_count=?, max_server_searches=? WHERE id=1',
+        ).run(reservedCount, completedCount, failedCount, maxServerSearches);
       }
+      db.prepare("INSERT OR REPLACE INTO search_budget_meta(key, value) VALUES ('legacy_imported', '1')").run();
     }
-    const append = async (event: LedgerEvent) => {
-      if (event.type === 'reserved' ? attempts.has(event.attemptId) : attempts.get(event.attemptId) !== false) {
-        throw new WebSearchPersistenceError();
-      }
-      try {
-        await handle!.writeFile(`${JSON.stringify(event)}\n`, 'utf8');
-        await handle!.sync();
-        entries.push(event);
-        attempts.set(event.attemptId, event.type !== 'reserved');
-      } catch { throw new WebSearchPersistenceError(); }
+    db.exec('COMMIT;');
+  } catch (error) {
+    try { db.exec('ROLLBACK;'); } catch { /* ignore */ }
+    if (error instanceof WebSearchPersistenceError) throw error;
+    throw new WebSearchPersistenceError();
+  }
+}
+
+async function withLedger<T>(directory: string, callback: (ledger: SearchLedger) => Promise<T>): Promise<T> {
+  const dbPath = join(directory, 'search-budget.sqlite');
+  const auditPath = join(directory, 'search-attempts.jsonl');
+  let db: DatabaseSync | undefined;
+  try {
+    await Promise.all([
+      assertRegularFileIfExists(dbPath),
+      assertRegularFileIfExists(`${dbPath}-wal`),
+      assertRegularFileIfExists(`${dbPath}-shm`),
+      assertRegularFileIfExists(auditPath),
+    ]);
+    db = new DatabaseSync(dbPath);
+    initBudgetDatabase(db, auditPath);
+    const ledger: SearchLedger = {
+      async reserve(check, query) {
+        const row = db!.prepare('SELECT reserved_count, max_server_searches FROM search_budget_counters WHERE id = 1').get() as {
+          reserved_count: number;
+          max_server_searches: number | null;
+        } | undefined;
+        if (!row) throw new WebSearchPersistenceError();
+        check({ reservedCount: Number(row.reserved_count), maxServerSearches: row.max_server_searches === null ? null : Number(row.max_server_searches) });
+        const attemptId = randomUUID();
+        const timestamp = new Date().toISOString();
+        try {
+          db!.exec('BEGIN IMMEDIATE;');
+          db!.prepare('INSERT INTO search_attempts(attempt_id, status, query, reserved_at) VALUES (?, \'reserved\', ?, ?)').run(attemptId, query, timestamp);
+          db!.prepare('UPDATE search_budget_counters SET reserved_count = reserved_count + 1 WHERE id = 1').run();
+          db!.exec('COMMIT;');
+        } catch {
+          try { db!.exec('ROLLBACK;'); } catch { /* ignore */ }
+          throw new WebSearchPersistenceError();
+        }
+        await appendAuditEvent(auditPath, { type: 'reserved', attemptId, timestamp, query });
+        return attemptId;
+      },
+      async recordOutcome(event) {
+        try {
+          db!.exec('BEGIN IMMEDIATE;');
+          if (event.type === 'completed') {
+            const res = db!.prepare(
+              "UPDATE search_attempts SET status = 'completed', finished_at = ?, server_searches = ? WHERE attempt_id = ? AND status = 'reserved'",
+            ).run(event.timestamp, event.usage.serverSearches, event.attemptId);
+            if (res.changes !== 1) throw new WebSearchPersistenceError();
+            db!.prepare(
+              `UPDATE search_budget_counters
+               SET completed_count = completed_count + 1,
+                   max_server_searches = CASE
+                     WHEN ? IS NOT NULL AND (max_server_searches IS NULL OR ? > max_server_searches) THEN ?
+                     ELSE max_server_searches
+                   END
+               WHERE id = 1`,
+            ).run(event.usage.serverSearches, event.usage.serverSearches, event.usage.serverSearches);
+          } else {
+            const res = db!.prepare(
+              "UPDATE search_attempts SET status = 'failed', finished_at = ?, reason = ? WHERE attempt_id = ? AND status = 'reserved'",
+            ).run(event.timestamp, event.reason, event.attemptId);
+            if (res.changes !== 1) throw new WebSearchPersistenceError();
+            db!.prepare('UPDATE search_budget_counters SET failed_count = failed_count + 1 WHERE id = 1').run();
+          }
+          db!.exec('COMMIT;');
+        } catch (error) {
+          try { db!.exec('ROLLBACK;'); } catch { /* ignore */ }
+          if (error instanceof WebSearchPersistenceError) throw error;
+          throw new WebSearchPersistenceError();
+        }
+        await appendAuditEvent(auditPath, event);
+      },
     };
-    return await callback(entries, append);
+    return await callback(ledger);
   } catch (error) {
     if (error instanceof WebSearchPersistenceError || error instanceof WebSearchError || error instanceof DiagnosticPersistenceError) throw error;
     throw new WebSearchPersistenceError();
-  } finally { await handle?.close().catch(() => {}); }
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
 }
 
 function checkedDateRange(range?: SearchDateRange): SearchDateRange | null {
@@ -425,22 +592,20 @@ export async function searchDeepSeek(config: PaConfig, query: string, signal?: A
 
   const releaseSlot = await acquireSearchSlot(signal);
   try {
-    const { directory, attemptId } = await withSearchLedger(config, search.budgetId, async (directory, entries, append) => {
+    const { directory, attemptId } = await withSearchLedger(config, search.budgetId, async (directory, ledger) => {
       if (signal?.aborted) throw new WebSearchError('网页搜索已取消。');
-      const reservations = entries.filter(entry => entry.type === 'reserved');
-      if (search.maxUses > 0 && entries.some(entry => entry.type === 'completed' && entry.usage.serverSearches !== null
-        && entry.usage.serverSearches > search.maxUses)) {
-        throw new WebSearchError('服务端上次报告的搜索次数超过请求上限，此预算已暂停。');
-      }
-      if (search.maxRequests > 0 && reservations.length >= search.maxRequests) {
-        throw new WebSearchError('网页搜索请求预算已用尽。');
-      }
-      const attemptId = randomUUID();
-      await append({ type: 'reserved', attemptId, timestamp: new Date().toISOString(), query });
+      const attemptId = await ledger.reserve(({ reservedCount, maxServerSearches }) => {
+        if (search.maxUses > 0 && maxServerSearches !== null && maxServerSearches > search.maxUses) {
+          throw new WebSearchError('服务端上次报告的搜索次数超过请求上限，此预算已暂停。');
+        }
+        if (search.maxRequests > 0 && reservedCount >= search.maxRequests) {
+          throw new WebSearchError('网页搜索请求预算已用尽。');
+        }
+      }, query);
       return { directory, attemptId };
     }, signal);
-    const append = (event: LedgerEvent) => withSearchLedger(config, search.budgetId,
-      async (_directory, _entries, append) => append(event));
+    const append = (event: Exclude<LedgerEvent, { type: 'reserved' }>) => withSearchLedger(config, search.budgetId,
+      async (_directory, ledger) => ledger.recordOutcome(event));
     const clock = requestTimeData();
     const body = {
       model: search.model, max_tokens: search.maxTokens,

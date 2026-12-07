@@ -258,12 +258,16 @@ export class ResearchService {
           ...(section ? { sectionId: section.id, expectedVersion: section.version } : {}) }));
         activeCycle = cycle;
         const base = { ...current };
+        let lastRecordedEvidence: { id: string; tool: string; input: unknown; result: unknown } | undefined;
         const record = (event: ResearchRuntimeEvent) => {
           current = { modelCalls: base.modelCalls + event.modelCalls, toolCalls: base.toolCalls + event.toolCalls,
             searchCalls: base.searchCalls + event.searchCalls };
-          persist(() => store.checkpoint(task.id, task.attempt, { ...current,
+          const evidenceId = persist(() => store.checkpoint(task.id, task.attempt, { ...current,
             ...(event.tool ? { evidence: { tool: event.tool, input: event.input, result: event.result,
               ...(event.error ? { error: event.error } : {}) } } : {}) }));
+          if (evidenceId && event.tool && !event.error) {
+            lastRecordedEvidence = { id: evidenceId, tool: event.tool, input: event.input, result: event.result };
+          }
         };
         let stopReason = 'unknown';
         const remaining = budget.maxModelCalls - current.modelCalls;
@@ -282,6 +286,10 @@ export class ResearchService {
                 if(tool==='read_research_material' && result && typeof result==='object' && 'id' in result && typeof result.id==='string' && /^e[1-9][0-9]*$/.test(result.id)) {
                   const original=store.evidence(task.id,Number(result.id.slice(1)));
                   return original && ['web_fetch','web_search'].includes(original.tool) ? {id:result.id}:undefined;
+                }
+                if (lastRecordedEvidence && lastRecordedEvidence.tool === tool
+                  && lastRecordedEvidence.input === toolInput && lastRecordedEvidence.result === result) {
+                  return { id: lastRecordedEvidence.id };
                 }
                 const evidence=store.get(task.id)!.evidence;
                 const index=evidence.findLastIndex(item=>item.tool===tool&&JSON.stringify(item.input)===JSON.stringify(toolInput)&&JSON.stringify(item.result)===JSON.stringify(result));

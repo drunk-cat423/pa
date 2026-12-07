@@ -109,70 +109,91 @@ function cancellable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-async function publicDnsLookup(hostname: string, signal: AbortSignal, proxy?: URL): Promise<{ address: string; family: number }[]> {
+async function queryPublicDnsRecord(hostname: string, type: 'A' | 'AAAA', signal: AbortSignal,
+  proxy?: URL): Promise<{ address: string; family: number }[]> {
+  if (signal.aborted) throw signal.reason;
   const addresses: { address: string; family: number }[] = [];
-  // Explicit deployment option, never a fallback after a system DNS rejection.
-  for (const type of ['A', 'AAAA']) {
-    if (signal.aborted) throw signal.reason;
-    let request: http.ClientRequest | undefined;
-    let response: http.IncomingMessage | undefined;
-    let proxyResponse: Awaited<ReturnType<typeof requestThroughWebFetchProxy>> | undefined;
-    try {
-      if (proxy) {
-        proxyResponse = await requestThroughWebFetchProxy({
-          url: new URL(`https://cloudflare-dns.com/dns-query?${new URLSearchParams({ name: hostname, type })}`),
-          address: '1.1.1.1', signal,
-          headers: { Host: 'cloudflare-dns.com', Accept: 'application/dns-json', 'Accept-Encoding': 'identity' },
-        }, proxy);
-        response = proxyResponse.body;
-      } else response = await cancellable(new Promise<http.IncomingMessage>((resolve, reject) => {
-        request = https.request({
-          hostname: '1.1.1.1', port: 443, servername: 'cloudflare-dns.com',
-          path: `/dns-query?${new URLSearchParams({ name: hostname, type })}`,
-          method: 'GET', agent: false, rejectUnauthorized: true, signal,
-          headers: { Host: 'cloudflare-dns.com', Accept: 'application/dns-json', 'Accept-Encoding': 'identity' },
-        }, resolve);
-        request.on('error', reject);
-        request.end();
-      }), signal);
-      if (response.statusCode !== 200) fail('address');
-      const mime = response.headers['content-type'];
-      if (typeof mime !== 'string' || !['application/dns-json', 'application/json'].includes(mime.split(';')[0]!.trim().toLowerCase())) fail('address');
-      if (response.headers['content-encoding'] && response.headers['content-encoding'] !== 'identity') fail('address');
-      const declaredSize = response.headers['content-length'];
-      if (declaredSize !== undefined && (typeof declaredSize !== 'string' || !/^\d+$/.test(declaredSize) || Number(declaredSize) > 65_536)) fail('address');
-      const chunks: Uint8Array[] = [];
-      let size = 0;
-      const iterator = response[Symbol.asyncIterator]();
-      while (true) {
-        const chunk = await cancellable(iterator.next(), signal);
-        if (chunk.done) break;
-        if (!(chunk.value instanceof Uint8Array)) fail('address');
-        size += chunk.value.byteLength;
-        if (size > 65_536) fail('address');
-        chunks.push(chunk.value);
-      }
-      let result: unknown;
-      try { result = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size))); }
-      catch { return fail('address'); }
-      if (!result || typeof result !== 'object' || Array.isArray(result)) fail('address');
-      const record = result as { Status?: unknown; Answer?: unknown };
-      if (record.Status !== 0 || (record.Answer !== undefined && !Array.isArray(record.Answer))) fail('address');
-      for (const answer of record.Answer ?? []) {
-        if (!answer || typeof answer !== 'object' || Array.isArray(answer)) fail('address');
-        const item = answer as { type?: unknown; data?: unknown };
-        if (item.type !== 1 && item.type !== 28) continue;
-        const family = item.type === 1 ? 4 : 6;
-        if (typeof item.data !== 'string' || isIP(item.data) !== family) fail('address');
-        addresses.push({ address: item.data, family });
-      }
-    } finally {
-      proxyResponse?.destroy();
-      response?.destroy();
-      request?.destroy();
+  let request: http.ClientRequest | undefined;
+  let response: http.IncomingMessage | undefined;
+  let proxyResponse: Awaited<ReturnType<typeof requestThroughWebFetchProxy>> | undefined;
+  try {
+    if (proxy) {
+      proxyResponse = await requestThroughWebFetchProxy({
+        url: new URL(`https://cloudflare-dns.com/dns-query?${new URLSearchParams({ name: hostname, type })}`),
+        address: '1.1.1.1', signal,
+        headers: { Host: 'cloudflare-dns.com', Accept: 'application/dns-json', 'Accept-Encoding': 'identity' },
+      }, proxy);
+      response = proxyResponse.body;
+    } else response = await cancellable(new Promise<http.IncomingMessage>((resolve, reject) => {
+      request = https.request({
+        hostname: '1.1.1.1', port: 443, servername: 'cloudflare-dns.com',
+        path: `/dns-query?${new URLSearchParams({ name: hostname, type })}`,
+        method: 'GET', agent: false, rejectUnauthorized: true, signal,
+        headers: { Host: 'cloudflare-dns.com', Accept: 'application/dns-json', 'Accept-Encoding': 'identity' },
+      }, resolve);
+      request.on('error', reject);
+      request.end();
+    }), signal);
+    if (response.statusCode !== 200) fail('address');
+    const mime = response.headers['content-type'];
+    if (typeof mime !== 'string' || !['application/dns-json', 'application/json'].includes(mime.split(';')[0]!.trim().toLowerCase())) fail('address');
+    if (response.headers['content-encoding'] && response.headers['content-encoding'] !== 'identity') fail('address');
+    const declaredSize = response.headers['content-length'];
+    if (declaredSize !== undefined && (typeof declaredSize !== 'string' || !/^\d+$/.test(declaredSize) || Number(declaredSize) > 65_536)) fail('address');
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    const iterator = response[Symbol.asyncIterator]();
+    while (true) {
+      const chunk = await cancellable(iterator.next(), signal);
+      if (chunk.done) break;
+      if (!(chunk.value instanceof Uint8Array)) fail('address');
+      size += chunk.value.byteLength;
+      if (size > 65_536) fail('address');
+      chunks.push(chunk.value);
     }
+    let result: unknown;
+    try { result = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size))); }
+    catch { return fail('address'); }
+    if (!result || typeof result !== 'object' || Array.isArray(result)) fail('address');
+    const record = result as { Status?: unknown; Answer?: unknown };
+    if (record.Status !== 0 || (record.Answer !== undefined && !Array.isArray(record.Answer))) fail('address');
+    for (const answer of record.Answer ?? []) {
+      if (!answer || typeof answer !== 'object' || Array.isArray(answer)) fail('address');
+      const item = answer as { type?: unknown; data?: unknown };
+      if (item.type !== 1 && item.type !== 28) continue;
+      const family = item.type === 1 ? 4 : 6;
+      if (typeof item.data !== 'string' || isIP(item.data) !== family) fail('address');
+      addresses.push({ address: item.data, family });
+    }
+    return addresses;
+  } finally {
+    proxyResponse?.destroy();
+    response?.destroy();
+    request?.destroy();
   }
-  return addresses;
+}
+
+async function publicDnsLookup(hostname: string, signal: AbortSignal, proxy?: URL): Promise<{ address: string; family: number }[]> {
+  if (signal.aborted) throw signal.reason;
+  // Explicit deployment option, never a fallback after a system DNS rejection.
+  if (proxy) {
+    // Keep proxied DoH sequential so a failed A lookup exits early without opening a second CONNECT tunnel.
+    const aRecords = await queryPublicDnsRecord(hostname, 'A', signal, proxy);
+    const aaaaRecords = await queryPublicDnsRecord(hostname, 'AAAA', signal, proxy);
+    return [...aRecords, ...aaaaRecords];
+  }
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(signal.reason);
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    const abortSibling = (error: unknown) => { controller.abort(error); throw error; };
+    const aPromise = queryPublicDnsRecord(hostname, 'A', controller.signal).catch(abortSibling);
+    const aaaaPromise = queryPublicDnsRecord(hostname, 'AAAA', controller.signal).catch(abortSibling);
+    const [aRecords, aaaaRecords] = await Promise.all([aPromise, aaaaPromise]);
+    return [...aRecords, ...aaaaRecords];
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
 }
 
 const entities: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
@@ -190,6 +211,13 @@ const voidTags = new Set('area base br col embed hr img input link meta param so
 const skipTags = new Set('script style head nav footer template noscript svg math iframe object'.split(' '));
 const rawTags = new Set(['script', 'style']);
 const blockTags = new Set('address article aside blockquote div dl dt dd fieldset figcaption figure h1 h2 h3 h4 h5 h6 header hr li main ol p pre section table tbody thead tfoot tr ul'.split(' '));
+const RAW_END_PATTERNS: Record<string, RegExp> = { script: /<\/script\s*>/gi, style: /<\/style\s*>/gi };
+const DOCTYPE_RE = /^!doctype\s+html(?:\s[^<>]*)?$/i;
+const TAG_RE = /^(\/?)\s*([a-zA-Z][a-zA-Z0-9:-]*)([\s\S]*)$/;
+const SELF_CLOSING_RE = /\/\s*$/;
+const ATTR_RE = /\s+([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'`=<>]+)))?/y;
+const HIDDEN_STYLE_RE = /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))(?:\s*!important)?\s*(?:;|$)/i;
+const WS_SPLIT_RE = /\s+/;
 
 function htmlText(html: string): { text: string; dateEvidence: WebFetchDateEvidence[] } {
   const stack: { tag: string; hidden: boolean; metadataHidden: boolean }[] = [];
@@ -203,7 +231,7 @@ function htmlText(html: string): { text: string; dateEvidence: WebFetchDateEvide
     if (++tokens > 100_000) fail('html');
     const raw = stack.at(-1);
     if (raw && rawTags.has(raw.tag)) {
-      const end = new RegExp(`</${raw.tag}\\s*>`, 'gi');
+      const end = RAW_END_PATTERNS[raw.tag]!;
       end.lastIndex = index;
       const match = end.exec(html);
       if (!match) fail('html');
@@ -235,8 +263,8 @@ function htmlText(html: string): { text: string; dateEvidence: WebFetchDateEvide
     if (end === html.length || quote) fail('html');
     const source = html.slice(index + 1, end);
     index = end + 1;
-    if (/^!doctype\s+html(?:\s[^<>]*)?$/i.test(source)) continue;
-    const match = /^(\/?)\s*([a-zA-Z][a-zA-Z0-9:-]*)([\s\S]*)$/.exec(source);
+    if (DOCTYPE_RE.test(source)) continue;
+    const match = TAG_RE.exec(source);
     if (!match) fail('html');
     const closing = match[1] === '/';
     const tag = match[2]!.toLowerCase();
@@ -258,28 +286,27 @@ function htmlText(html: string): { text: string; dateEvidence: WebFetchDateEvide
       || (['td', 'th'].includes(top) && ['td', 'th', 'tr'].includes(tag)))) {
       boundary(top); stack.pop();
     }
-    const selfClosing = /\/\s*$/.test(attributes);
+    const selfClosing = SELF_CLOSING_RE.test(attributes);
     // HTML ignores a self-closing slash on non-void elements. Do not expose text
     // that a browser would still consider inside a hidden/raw element.
     const insideSvg = tag === 'svg' || stack.some(entry => entry.tag === 'svg');
     if (selfClosing && !voidTags.has(tag) && (!insideSvg || rawTags.has(tag))) fail('html');
-    if (selfClosing) attributes = attributes.replace(/\/\s*$/, '');
+    if (selfClosing) attributes = attributes.replace(SELF_CLOSING_RE, '');
+    attributes = attributes.trimEnd();
     const attrs = new Map<string, string>();
-    const attribute = /\s+([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'`=<>]+)))?/y;
     let offset = 0;
     while (offset < attributes.length) {
-      if (!attributes.slice(offset).trim()) break;
-      attribute.lastIndex = offset;
-      const item = attribute.exec(attributes);
+      ATTR_RE.lastIndex = offset;
+      const item = ATTR_RE.exec(attributes);
       if (!item) fail('html');
       const name = item[1]!.toLowerCase();
       if (attrs.has(name)) fail('html');
       attrs.set(name, decodeEntities(item[2] ?? item[3] ?? item[4] ?? ''));
-      offset = attribute.lastIndex;
+      offset = ATTR_RE.lastIndex;
     }
     const ownMetadataHidden = attrs.has('hidden') || attrs.has('inert')
       || attrs.get('aria-hidden')?.trim().toLowerCase() === 'true'
-      || /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))(?:\s*!important)?\s*(?:;|$)/i.test(attrs.get('style') ?? '');
+      || HIDDEN_STYLE_RE.test(attrs.get('style') ?? '');
     const metadataHidden = stack.some(entry => entry.metadataHidden) || ownMetadataHidden
       || tag === 'title' || (skipTags.has(tag) && tag !== 'head');
     const hidden = !visible() || skipTags.has(tag) || ownMetadataHidden;
@@ -292,7 +319,7 @@ function htmlText(html: string): { text: string; dateEvidence: WebFetchDateEvide
         dateCandidates.push({ kind: property.endsWith('published_time') ? 'published' : 'modified', value: attributeValue, source: `meta:${property}` });
       }
     }
-    const itemprop = (attrs.get('itemprop') ?? '').trim().toLowerCase().split(/\s+/);
+    const itemprop = (attrs.get('itemprop') ?? '').trim().toLowerCase().split(WS_SPLIT_RE);
     const property = itemprop.find(value => value === 'datepublished' || value === 'datemodified');
     if (!metadataHidden && (inHead || inBody) && property) {
       const kind: 'published' | 'modified' = property === 'datepublished' ? 'published' : 'modified';
