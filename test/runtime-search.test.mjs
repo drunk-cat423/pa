@@ -17,7 +17,7 @@ test('harness真实Pi自主工具循环、查询实参、普通聊天不自动�
     const body = JSON.parse(Buffer.concat(chunks).toString()); requests.push(body);
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     const preparing=body.tool_choice?.function?.name==='prepare_turn';
-    const search = !preparing && body.tools?.some(tool => tool.function.name === 'web_search') && requests.filter(r=>r.tools?.some(tool=>tool.function.name==='web_search')).length===1;
+    const search = !preparing && body.tools?.some(tool => tool.function.name === 'web_search') && requests.filter(r=>r.tool_choice==='auto'&&r.tools?.some(tool=>tool.function.name==='web_search')).length===1;
     const delta = preparing ? {role:'assistant',tool_calls:[{index:0,id:'prepare-'+requests.length,type:'function',function:{name:'prepare_turn',arguments:JSON.stringify({intent:'question',mode:'standard',updates:[],grounding:{freshness:'stable',experienceRefs:[]}})}}]} : search ? { role: 'assistant', tool_calls: [{ index: 0, id: 'call_search_1', type: 'function',
       function: { name: 'web_search', arguments: JSON.stringify({ query: 'SQLite 官方文档', startDate: '2026-10-08', endDate: '2026-10-15' }) } }] } : { role: 'assistant', content: '检索完成' };
     for (const choices of [[{ index: 0, delta, finish_reason: null }],
@@ -55,9 +55,10 @@ test('harness真实Pi自主工具循环、查询实参、普通聊天不自动�
   assert.match(reply.text, /检索完成/);
   assert.equal(reply.referenceUrls, undefined);
   assert.equal(requests.length, 3);
-  assert.deepEqual(requests[0].tools.map(tool => tool.function.name), ['prepare_turn']);
+  const expectedTools = ['prepare_turn', 'read_history', 'web_search', 'web_fetch'];
+  assert.deepEqual(requests[0].tools.map(tool => tool.function.name), expectedTools);
   assert.deepEqual(requests[0].tool_choice,{type:'function',function:{name:'prepare_turn'}});
-  assert.deepEqual(requests[1].tools.map(tool=>tool.function.name),['read_history','web_search','web_fetch']);
+  assert.deepEqual(requests[1].tools.map(tool=>tool.function.name), expectedTools);
   assert.equal(requests[1].tool_choice, 'auto');
   assert.equal(requests[2].messages.filter(message => message.role === 'tool').length, 2);
   assert.equal(nativeQueries.length, 1);
