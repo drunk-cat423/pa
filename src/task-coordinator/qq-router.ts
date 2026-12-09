@@ -12,6 +12,7 @@ import { TaskDeliveryStore } from './delivery-store.js';
 import { TaskDeliveryWorker, type ChannelDeliveryPart } from './delivery.js';
 import { createTaskExecutionHost, TASK_TEXT_CAPABILITY, TASK_TEXT_RESULT_FORMAT, type TaskTextGenerator } from './execution-host.js';
 import { PROJECT_READ_CAPABILITY } from './codex-read-adapter.js';
+import { decodeCodexReadMaterialRef, encodeCodexReadMaterialRef, isCodexReadRefSpec } from '../codex-read-project.js';
 import { inImmediateTransaction, isTransientSqliteBusy } from './schema.js';
 import { TaskCoordinatorError, TaskCoordinatorStore, type TaskReceipt } from './store.js';
 
@@ -417,13 +418,18 @@ export class QQTaskRouter {
     // A configuration refresh can move the pin between delivery of the same QQ event.
     const pin = previous?.spec.capability === PROJECT_READ_CAPABILITY && previous.spec.materials[0] === project
       ? previous.spec : undefined;
-    const commit = pin?.materials[1] ?? config.projects[project]!;
+    const commit = (pin?.materials[1] ? decodeCodexReadMaterialRef(pin.materials[1]) : undefined) ?? config.projects[project];
+    if (!commit || !isCodexReadRefSpec(commit)) {
+      throw new MemoryError('登记项目缺少有效的提交号或分支引用配置。');
+    }
     const receipt = this.store!.submit(this.owner, key, {
-      goal, capability: PROJECT_READ_CAPABILITY, materials: [project, commit], deadlineAt: pin?.deadlineAt ?? deadlineAt, budget: 1,
+      goal, capability: PROJECT_READ_CAPABILITY, materials: [project, encodeCodexReadMaterialRef(commit)],
+      deadlineAt: pin?.deadlineAt ?? deadlineAt, budget: 1,
       inputFormats: [], outputFormats: [TASK_TEXT_RESULT_FORMAT], requiredArtifactFormats: [TASK_TEXT_RESULT_FORMAT],
     });
     this.kick();
-    return '已接下 Codex 只读分析' + this.formatReceipt(receipt) + '。项目 ' + project + '，提交 ' + commit
+    const refText = (/^[0-9a-f]{40}$/.test(commit) ? '提交 ' : '引用 ') + commit;
+    return '已接下 Codex 只读分析' + this.formatReceipt(receipt) + '。项目 ' + project + '，' + refText
       + '。完成后会把分析报告发到这条私聊。用 /task 查询 ' + this.displayId(receipt.taskId) + ' 可查进度。';
   }
 
@@ -437,7 +443,13 @@ export class QQTaskRouter {
     const files = result?.artifacts.map(item => item.reference + (item.available ? '' : '（暂不可领取）')).join('、');
     return [
       this.formatReceipt(status) + ' · ' + label(status.conclusion?.status ?? status.phase),
-      ...(status.spec.capability === PROJECT_READ_CAPABILITY ? ['Codex 只读分析：项目 ' + status.spec.materials[0] + '，提交 ' + status.spec.materials[1] + '。'] : []),
+      ...(status.spec.capability === PROJECT_READ_CAPABILITY
+        ? [(() => {
+            const ref = status.spec.materials[1] ? decodeCodexReadMaterialRef(status.spec.materials[1]) : '';
+            return 'Codex 只读分析：项目 ' + status.spec.materials[0] + '，'
+              + (/^[0-9a-f]{40}$/.test(ref) ? '提交 ' : '引用 ') + ref + '。';
+          })()]
+        : []),
       ...(!this.configured && status.phase !== 'closed' ? ['后台执行当前已暂停。'] : []),
       ...(status.cancelRequestedAt !== undefined && status.phase !== 'closed' ? ['已请求取消，等待确认。'] : []),
       ...(status.conclusion ? [[...safeText(status.conclusion.summary)].slice(0, 650).join('')] : []),

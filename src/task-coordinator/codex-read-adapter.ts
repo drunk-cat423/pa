@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { request } from 'node:http';
+import { decodeCodexReadMaterialRef, isCodexReadRefSpec } from '../codex-read-project.js';
 import { TaskCoordinatorError } from './store.js';
 import {
   MAX_WORKER_REPORT_BYTES, WORKER_PROTOCOL_VERSION,
@@ -13,7 +14,17 @@ export const CODEX_READ_POOL = 'codex-read-local';
 const maxResultBytes = 32 * 1024;
 const artifact = { reference: 'result.md', format: 'text/markdown' };
 type Result = Extract<WorkerEvent, { kind: 'result' }>;
-type ServiceReply = { state: 'running' | 'succeeded' | 'failed' | 'unknown' | 'ended_unknown' | 'absent' | 'refused'; text?: string };
+type ServiceReply = {
+  state: 'running' | 'succeeded' | 'failed' | 'unknown' | 'ended_unknown' | 'absent' | 'refused';
+  text?: string;
+  resolvedCommit?: string;
+};
+
+function readResolvedCommit(value: object): string | undefined {
+  return 'resolvedCommit' in value && typeof value.resolvedCommit === 'string' && /^[a-f0-9]{40}$/.test(value.resolvedCommit)
+    ? value.resolvedCommit
+    : undefined;
+}
 
 async function call(socketPath: string, path: string, signal: AbortSignal, body?: string): Promise<ServiceReply> {
   let connected = false;
@@ -43,11 +54,20 @@ async function call(socketPath: string, path: string, signal: AbortSignal, body?
     if (response.statusCode !== 200 && response.statusCode !== 202) return { state: 'unknown' };
     const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
     if (!value || typeof value !== 'object' || !('state' in value)) return { state: 'unknown' };
+    const resolvedCommit = readResolvedCommit(value);
     if (value.state === 'succeeded' || value.state === 'failed') {
-      return 'text' in value && typeof value.text === 'string' ? { state: value.state, text: value.text } : { state: value.state };
+      return {
+        state: value.state,
+        ...('text' in value && typeof value.text === 'string' ? { text: value.text } : {}),
+        ...(resolvedCommit ? { resolvedCommit } : {}),
+      };
     }
-    if (value.state === 'unknown' && 'stopped' in value && value.stopped === true) return { state: 'ended_unknown' };
-    if (value.state === 'running' || value.state === 'absent') return { state: value.state };
+    if (value.state === 'unknown' && 'stopped' in value && value.stopped === true) {
+      return { state: 'ended_unknown', ...(resolvedCommit ? { resolvedCommit } : {}) };
+    }
+    if (value.state === 'running' || value.state === 'absent') {
+      return { state: value.state, ...(resolvedCommit ? { resolvedCommit } : {}) };
+    }
   } catch (error) {
     // Refused local connect means no bytes crossed the socket. All later failures must be reconciled by key.
     if (body !== undefined && !connected && error instanceof Error && 'code' in error
@@ -58,9 +78,15 @@ async function call(socketPath: string, path: string, signal: AbortSignal, body?
 
 export function createCodexReadAdapter(socketPath: string, projects: Readonly<Record<string, string>> | undefined,
   connection: () => WorkerConnection, materialsFor: (key: string) => readonly string[] | undefined): WorkerAdapter {
+  const resolvedCommits = new Map<string, string>();
   function finish(fence: WorkerAttemptFence, reply: ServiceReply, materials: readonly string[]): void {
-    const [project, commit] = materials;
-    const source = project + ' @ ' + commit;
+    const project = materials[0]!;
+    const commit = decodeCodexReadMaterialRef(materials[1]!);
+    const resolved = reply.resolvedCommit ?? resolvedCommits.get(fence.attemptKey);
+    resolvedCommits.delete(fence.attemptKey);
+    const source = resolved && resolved !== commit
+      ? `${project} @ ${commit} (${resolved})`
+      : `${project} @ ${resolved ?? commit}`;
     let outcome: Result['outcome'] = 'failed';
     let summary = 'Codex 未完成项目分析：' + source;
     const artifacts: { reference: string; format: string }[] = [];
@@ -70,7 +96,13 @@ export function createCodexReadAdapter(socketPath: string, projects: Readonly<Re
         || /[\p{Surrogate}]/u.test(text)) {
         summary = 'Codex 已结束，但结果文件为空、超长或编码无效：' + source;
       } else {
-        const bytes = Buffer.from(text);
+        const baselineNote = resolved && resolved !== commit
+          ? `\n\n---\n分析基线：${project} @ ${resolved}（${commit}）\n`
+          : '';
+        const finalText = baselineNote && Buffer.byteLength(text + baselineNote) <= maxResultBytes
+          ? text + baselineNote
+          : text;
+        const bytes = Buffer.from(finalText);
         try {
           connection().stageArtifact(fence, { ...artifact, bytes, sha256: createHash('sha256').update(bytes).digest('hex') });
           outcome = 'succeeded';
@@ -99,13 +131,15 @@ export function createCodexReadAdapter(socketPath: string, projects: Readonly<Re
       idempotentStart: true, canInspect: true, canStop: false, canResume: false,
     },
     async start(attempt: WorkerStart, signal: AbortSignal) {
-      const [project, commit] = attempt.materials;
+      const [project, rawCommit] = attempt.materials;
+      const commit = rawCommit === undefined ? undefined : decodeCodexReadMaterialRef(rawCommit);
       if (attempt.budget < 1 || !project || !commit || attempt.materials.length !== 2 || !projects
-        || !Object.hasOwn(projects, project) || projects[project] !== commit || !/^[a-f0-9]{40}$/.test(commit)) {
+        || !Object.hasOwn(projects, project) || projects[project] !== commit || !isCodexReadRefSpec(commit)) {
         return { disposition: 'rejected' };
       }
       const { attemptKey, goal, deadlineAt } = attempt;
       const reply = await call(socketPath, '/attempts', signal, JSON.stringify({ attemptKey, project, commit, goal, deadlineAt }));
+      if (reply.resolvedCommit) resolvedCommits.set(attemptKey, reply.resolvedCommit);
       if (reply.state === 'refused') return { disposition: 'rejected' };
       if (reply.state === 'absent' || reply.state === 'unknown' || reply.state === 'ended_unknown') return { disposition: 'unknown' };
       if (reply.state !== 'running') finish(attempt, reply, attempt.materials);
@@ -114,7 +148,10 @@ export function createCodexReadAdapter(socketPath: string, projects: Readonly<Re
     async inspect(fence, signal) {
       const reply = await call(socketPath, '/attempts/' + encodeURIComponent(fence.attemptKey), signal);
       if (reply.state === 'running') return { disposition: 'running' };
-      if (reply.state === 'ended_unknown') return { disposition: 'finished' };
+      if (reply.state === 'ended_unknown') {
+        resolvedCommits.delete(fence.attemptKey);
+        return { disposition: 'finished' };
+      }
       if (reply.state !== 'succeeded' && reply.state !== 'failed') return { disposition: 'unknown' };
       const materials = materialsFor(fence.attemptKey);
       if (!materials) return { disposition: 'unknown' };
