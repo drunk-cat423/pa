@@ -3,6 +3,13 @@ import type { MessageImage } from './image-context.js';
 
 export interface InboundImage extends ImageSource { quoted?: boolean; sourceSenderId?: string; referenceHash?: string }
 
+export interface InboundDocument {
+  url: string;
+  filename?: string;
+  contentType?: string;
+  size?: number;
+}
+
 export interface ChannelRoute {
   channel: string;
   accountId: string;
@@ -44,6 +51,7 @@ export interface InboundMessage {
   mentionedSenderIds?: string[];
   quote?: MessageQuote;
   imageSources?: InboundImage[];
+  documentSources?: InboundDocument[];
   images?: MessageImage[];
 }
 

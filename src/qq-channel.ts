@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import type { DeliveryResult, InboundMessage, InboundImage, MessageQuote, OutboundMessage } from './channel-types.js';
+import type { DeliveryResult, InboundDocument, InboundMessage, InboundImage, MessageQuote, OutboundMessage } from './channel-types.js';
+import { isSupportedDocumentSource } from './document-assets.js';
 import { toPlainText } from './plain-text.js';
 
 const API = 'https://api.bot.qq.com';
@@ -172,31 +173,52 @@ export function normalizeQQMessage(event: unknown, accountId: string, botId: str
   const text = privateMessage ? content : stripBotPrefix(content, selfIds.filter(Boolean));
   const quote = normalizeQuote(data);
   const imageSources: InboundImage[] = [];
+  const documentSources: InboundDocument[] = [];
   const rootQuoted = data.message_type === 103;
   const referenceHash = quote ? createHash('sha256').update(JSON.stringify([quote.messageId, quote.referenceIndex])).digest('hex') : undefined;
-  function images(node: JsonObject, quoted: boolean, depth: number): void {
+  function collectAttachments(node: JsonObject, quoted: boolean, depth: number): void {
     if (depth > 4) return;
     const author = object(node.author) ? node.author : undefined;
     const sourceSenderId = referenceId(author?.member_openid ?? author?.user_openid ?? author?.id);
     if (Array.isArray(node.attachments)) for (const attachment of node.attachments) {
-      if (!object(attachment) || !nonEmptyString(attachment.url) || typeof attachment.content_type !== 'string'
-        || !attachment.content_type.startsWith('image/')) continue;
-      imageSources.push({ url: attachment.url.startsWith('//') ? `https:${attachment.url}` : attachment.url,
-        contentType: attachment.content_type,
-        ...(typeof attachment.width === 'number' ? { width: attachment.width } : {}),
-        ...(typeof attachment.height === 'number' ? { height: attachment.height } : {}),
-        ...(typeof attachment.size === 'number' ? { size: attachment.size } : {}),
-        ...(quoted ? { quoted: true, ...(referenceHash ? { referenceHash } : {}) } : {}),
-        ...(sourceSenderId ? { sourceSenderId } : {}) });
+      if (!object(attachment) || !nonEmptyString(attachment.url)) continue;
+      const contentType = typeof attachment.content_type === 'string' ? attachment.content_type : undefined;
+      const normalizedUrl = attachment.url.startsWith('//') ? `https:${attachment.url}` : attachment.url;
+      if (contentType && contentType.startsWith('image/')) {
+        imageSources.push({ url: normalizedUrl,
+          contentType,
+          ...(typeof attachment.width === 'number' ? { width: attachment.width } : {}),
+          ...(typeof attachment.height === 'number' ? { height: attachment.height } : {}),
+          ...(typeof attachment.size === 'number' ? { size: attachment.size } : {}),
+          ...(quoted ? { quoted: true, ...(referenceHash ? { referenceHash } : {}) } : {}),
+          ...(sourceSenderId ? { sourceSenderId } : {}) });
+        continue;
+      }
+      if (privateMessage && documentSources.length < 3) {
+        const filename = nonEmptyString(attachment.filename) && attachment.filename.length <= 512
+          ? attachment.filename
+          : (nonEmptyString(attachment.file_name) && attachment.file_name.length <= 512 ? attachment.file_name : undefined);
+        const docCandidate = {
+          url: normalizedUrl,
+          ...(filename ? { filename } : {}),
+          ...(contentType ? { contentType } : {}),
+        };
+        if (isSupportedDocumentSource(docCandidate)) {
+          documentSources.push({
+            ...docCandidate,
+            ...(typeof attachment.size === 'number' ? { size: attachment.size } : {}),
+          });
+        }
+      }
     }
     if (Array.isArray(node.msg_elements)) for (const [index,element] of node.msg_elements.entries()) {
-      if (object(element)) images(element, quoted || element.message_type === 103
+      if (object(element)) collectAttachments(element, quoted || element.message_type === 103
         || Boolean(quote?.referenceIndex && String(element.msg_idx) === quote.referenceIndex)
         || (depth === 0 && rootQuoted && index === 0), depth + 1);
     }
   }
-  images(data, false, 0);
-  if (!text.trim() && !imageSources.length && !quote) return undefined;
+  collectAttachments(data, false, 0);
+  if (!text.trim() && !imageSources.length && !documentSources.length && !quote) return undefined;
   return {
     route: { channel: 'qq', accountId, roomId, roomType: privateMessage ? 'private' : 'group' },
     eventId: data.id,
@@ -208,6 +230,7 @@ export function normalizeQQMessage(event: unknown, accountId: string, botId: str
     ...(mentionedSenderIds.length ? { mentionedSenderIds } : {}),
     ...(quote ? { quote } : {}),
     ...(imageSources.length ? { imageSources } : {}),
+    ...(documentSources.length ? { documentSources } : {}),
   };
 }
 

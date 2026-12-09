@@ -650,6 +650,18 @@
       "name": "ResearchService.cancel_research 中止正在运行的任务而不关闭服务且不发通知",
       "basis": "critical",
       "reason": "取消运行中的研究任务必须仅中止当前任务并跳过通知，不得误关闭整个后台研究服务。"
+    },
+    {
+      "file": "test/document-inbox.test.mjs",
+      "name": "DocumentAssets enforces host whitelist, redirect error, size cap, binary check, symlink safety, isolation, and FTS5",
+      "basis": "critical",
+      "reason": "私聊文档附件必须强制校验 QQ 白名单主机、禁止重定向、限制 2MB 体积、防符号链接逃逸并按 conversation_key 严格隔离。"
+    },
+    {
+      "file": "test/document-inbox.test.mjs",
+      "name": "ChannelHarness end-to-end DM document inbox, /doc commands, group rejection, and error handling",
+      "basis": "critical",
+      "reason": "文档收件箱与 /doc 指令仅限 QQ 私聊，群聊必须拒绝，重放消息不得重复下载或将带鉴权 URL 落入任务表。"
     }
   ]
 }
