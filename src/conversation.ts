@@ -43,6 +43,7 @@ export interface RecordedConversation {
   prepareMarkdownDelivery(deliveryId: string, renderedBody: string, texts: readonly string[]): void;
   beginDeliveryPart(deliveryId: string, partIndex: number, mode?: 'passive' | 'active', replySlot?: number): void;
   acknowledgePart(deliveryId: string, partIndex: number, status: 'sent' | 'uncertain' | 'rejected', externalMessageId?: string, referenceIndex?: string): void;
+  recordSystemNotice(text: string, externalMessageId?: string, referenceIndex?: string): string;
   claimTask(id: string): boolean;
   releaseUnstartedTask(id: string): boolean;
   queuedTaskCount(): number;
@@ -255,6 +256,10 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
         usable();
         persist(() => openedStore.ackDeliveryPart(conversation.id, deliveryId, partIndex, status, externalMessageId, referenceIndex));
         background.start();
+      },
+      recordSystemNotice(text, externalMessageId, referenceIndex) {
+        usable();
+        return persist(() => openedStore.recordSystemNotice(conversation.id, text, externalMessageId, referenceIndex), text);
       },
       claimTask(id) { usable(); return persist(() => openedStore.claimChannelTask(id)); },
       releaseUnstartedTask(id) { return persist(() => openedStore.releaseUnstartedChannelTask(conversation.id,id)); },

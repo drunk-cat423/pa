@@ -1618,6 +1618,20 @@ export class ConversationStore {
     });
   }
 
+  recordSystemNotice(conversationId: string, text: string, _externalMessageId?: string, _referenceIndex?: string): string {
+    if (typeof text !== 'string' || !text.trim()) throw new Error('系统通知内容不能为空。');
+    return this.memoryTransaction(() => {
+      this.requireMemoryConversation(conversationId);
+      const messageId = randomUUID();
+      const createdAt = now();
+      this.db.prepare("INSERT INTO messages(id,conversation_id,role,text,created_at,message_kind) VALUES(?,?,'assistant',?,?,'chat')")
+        .run(messageId, conversationId, text, createdAt);
+      this.db.prepare('INSERT INTO conversation_context_messages(message_id,conversation_id) VALUES(?,?)')
+        .run(messageId, conversationId);
+      return messageId;
+    });
+  }
+
   answerPage(conversationId: string, answerId: string, page: number): { answerId: string; page: number; count: number; text: string } | undefined {
     if (!Number.isSafeInteger(page) || page < 0) return undefined;
     const row = this.db.prepare(`SELECT a.summary,a.pages_json FROM answer_documents a JOIN deliveries d ON d.id=a.id

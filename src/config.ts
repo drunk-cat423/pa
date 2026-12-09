@@ -20,6 +20,7 @@ export interface PaConfig {
   fetch?: WebFetchConfig;
   research?: { enabled: boolean; maxModelCalls: number; maxToolCalls: number; maxSearchCalls: number };
   trending?: { enabled: boolean; groupIds: string[] };
+  briefing?: { enabled: boolean; time: string; userIds: string[]; includeTrending: boolean };
   codex?: { socketPath: string };
   codexRead?: { socketPath: string; projects: Readonly<Record<string, string>> };
   taskCoordinator?: { enabled: boolean };
@@ -148,6 +149,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
     loop,
     research,
     trending: readTrendingConfig(env),
+    briefing: readBriefingConfig(env),
     ...(codexRead ? { codexRead } : {}),
     ...(codexSocket ? { codex: { socketPath: codexSocket } } : {}),
     ...(taskCoordinatorFlag === 'true' ? { taskCoordinator: { enabled: true } } : {}),
@@ -165,6 +167,32 @@ export function readTrendingConfig(env:NodeJS.ProcessEnv):NonNullable<PaConfig['
   if(flag==='true'&&(!groupIds.length||groupIds.some(id=>!allowed.has(id))))
     throw new Error('开启 Trending 需要显式 PA_TRENDING_GROUP_IDS，且必须是 PA_QQ_ALLOWED_GROUPS 的非空子集。');
   return {enabled:flag==='true',groupIds};
+}
+
+export function readBriefingConfig(env: NodeJS.ProcessEnv): NonNullable<PaConfig['briefing']> {
+  const flag = env.PA_BRIEFING_ENABLED?.trim() || 'false';
+  if (!['true', 'false'].includes(flag)) throw new Error('PA_BRIEFING_ENABLED 必须为 true 或 false。');
+  const time = env.PA_BRIEFING_TIME?.trim() || '08:30';
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) {
+    throw new Error('PA_BRIEFING_TIME 必须是 24 小时制 HH:mm 格式（例如 08:30）。');
+  }
+  const userIds = [...new Set((env.PA_BRIEFING_USER_IDS ?? '').split(',').map(id => id.trim()).filter(Boolean))];
+  if (flag === 'true' && userIds.length && env.PA_QQ_ALLOWED_USERS !== undefined) {
+    const allowedUsers = new Set(env.PA_QQ_ALLOWED_USERS.split(',').map(id => id.trim()).filter(Boolean));
+    if (userIds.some(id => !allowedUsers.has(id))) {
+      throw new Error('PA_BRIEFING_USER_IDS 必须是 PA_QQ_ALLOWED_USERS 的子集。');
+    }
+  }
+  const includeTrendingFlag = env.PA_BRIEFING_INCLUDE_TRENDING?.trim() || 'true';
+  if (!['true', 'false'].includes(includeTrendingFlag)) {
+    throw new Error('PA_BRIEFING_INCLUDE_TRENDING 必须为 true 或 false。');
+  }
+  return {
+    enabled: flag === 'true',
+    time,
+    userIds,
+    includeTrending: includeTrendingFlag === 'true',
+  };
 }
 
 export function readWebFetchConfig(env: NodeJS.ProcessEnv): WebFetchConfig {
