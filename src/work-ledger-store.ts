@@ -6,6 +6,7 @@ import type {
   NotificationOutcome, ReminderHistoryItem, ReminderInput, ReminderLease,
   ReminderListOptions, ReminderRecurrence, ReminderUpdatePatch, WorkItem, WorkNotification,
 } from './work-ledger-types.js';
+import { routeKey } from './channel-utils.js';
 
 type Tx = <T>(operation: () => T) => T;
 const MAX_GOAL = 2000;
@@ -16,7 +17,6 @@ export const REMINDER_RECEIPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const VALID_RECURRENCES = new Set<ReminderRecurrence>(['once', 'daily', 'weekdays', 'weekly', 'monthly']);
 const MAINTENANCE_BATCH = 100;
 const iso = (ms: number) => new Date(ms).toISOString();
-const routeKey = (route: ChannelRoute) => JSON.stringify([route.channel,route.accountId,route.roomType,route.roomId]);
 
 export function nextRecurrenceMs(scheduledMs: number, nowMs: number, recurrence: ReminderRecurrence): number {
   if (!Number.isSafeInteger(scheduledMs) || !Number.isSafeInteger(nowMs) || scheduledMs < 0) {

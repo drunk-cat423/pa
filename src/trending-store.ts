@@ -4,6 +4,7 @@ import {DatabaseSync} from 'node:sqlite';
 import type {ChannelRoute} from './channel-types.js';
 import type {TrendingSnapshot,TrendingDigest,TrendingGenerationProgress} from './trending-content.js';
 import {trendingDueAt,TRENDING_CATCHUP_MS} from './trending-schedule.js';
+import {beijingDate,routeKey} from './channel-utils.js';
 
 export type TrendingCode = 'collect_failed'|'collect_exhausted'|'generation_unknown'|'digest_invalid'|'delivery_uncertain'|'delivery_rejected'|'route_unavailable'|'expired'|'persistence_failed'|'internal_error';
 export interface TrendingEdition {
@@ -58,14 +59,14 @@ export class TrendingStore {
   requestManual(id:string,routes:readonly ChannelRoute[],at=Date.now()):TrendingEdition {
     if(!/^[a-zA-Z0-9_-]{1,80}$/.test(id)||!routes.length||routes.some(r=>r.channel!=='qq'||r.roomType!=='group'||!r.roomId||!r.accountId))throw new Error('手工日报编号或QQ群路由无效。');
     const targets=[...new Map(routes.map(r=>[routeKey(r),{...r}])).values()];
-    const edition=this.create({id:`manual:${id}`,date:new Date(at+8*3_600_000).toISOString().slice(0,10),manual:true,state:'pending',
+    const edition=this.create({id:`manual:${id}`,date:beijingDate(at),manual:true,state:'pending',
       routes:targets,attempts:0,nextAttemptAt:0,createdAt:at,updatedAt:at});
     if(JSON.stringify(edition.routes.map(routeKey).sort())!==JSON.stringify(targets.map(routeKey).sort()))throw new Error('同一手工日报编号不能变更群路由。');
     return edition;
   }
   /** Correct an already delivered degraded formal edition without touching its receipts. */
   requestAiSupplement(date:string,at=Date.now()):TrendingEdition {
-    const today=new Date(at+8*3_600_000).toISOString().slice(0,10);
+    const today=beijingDate(at);
     if(date!==today)throw new Error('仅能补充北京时间今天的已投递降级日报。');
     const result=this.transaction(()=>{
       const original=this.get(date),id=`manual:ai-summary-${date}`;
@@ -90,7 +91,7 @@ export class TrendingStore {
   }
   /** Explicit recovery preserves the failed edition and its original frozen routes. Never retries delivery. */
   requestRecovery(date:string,at=Date.now()):TrendingEdition {
-    const today=new Date(at+8*3_600_000).toISOString().slice(0,10);
+    const today=beijingDate(at);
     if(date!==today)throw new Error('仅能恢复北京时间今天的正式日报。');
     const result=this.transaction(()=>{
       const edition=this.get(date);
@@ -119,14 +120,14 @@ export class TrendingStore {
     return result;
   }
   pendingRecovery(at:number):TrendingEdition|undefined {return this.safe(()=>{
-    const date=new Date(at+8*3_600_000).toISOString().slice(0,10);
+    const date=beijingDate(at);
     const edition=this.get(date);
     return edition?.recovery&&edition.nextAttemptAt<=at&&((edition.recovery.status==='requested'&&['failed','uncertain'].includes(edition.state)
       &&['generation_unknown','digest_invalid'].includes(edition.code??''))||(edition.recovery.status==='ready'&&edition.state==='ready'))?edition:undefined;
   });}
   prepareRecovery(id:string,at:number):TrendingEdition|undefined {return this.transaction(()=>{
     const edition=this.get(id);
-    if(!edition||edition.manual||edition.date!==new Date(at+8*3_600_000).toISOString().slice(0,10)||edition.recovery?.status!=='requested'
+    if(!edition||edition.manual||edition.date!==beijingDate(at)||edition.recovery?.status!=='requested'
       ||!['failed','uncertain'].includes(edition.state)||!['generation_unknown','digest_invalid'].includes(edition.code??'')||edition.parts||this.db.prepare('SELECT 1 FROM parts WHERE edition_id=? LIMIT 1').get(id))return undefined;
     delete edition.digest;edition.state='generating';edition.recovery.status='ready';edition.updatedAt=at;delete edition.code;
     this.db.prepare('UPDATE editions SET body=? WHERE id=?').run(JSON.stringify(edition),id);return edition;
@@ -134,7 +135,7 @@ export class TrendingStore {
   nextPendingWakeAt(at:number):number|undefined {return this.safe(()=>{
     let earliest:number|undefined;
     const consider=(value:unknown)=>{if(value==null)return;const n=Number(value);if(Number.isFinite(n))earliest=earliest===undefined?n:Math.min(earliest,n);};
-    const date=new Date(at+8*3_600_000).toISOString().slice(0,10);
+    const date=beijingDate(at);
     const recovery=this.get(date);
     if(recovery?.recovery&&((recovery.recovery.status==='requested'&&['failed','uncertain'].includes(recovery.state)
       &&['generation_unknown','digest_invalid'].includes(recovery.code??''))||(recovery.recovery.status==='ready'&&recovery.state==='ready'))) {
@@ -184,8 +185,8 @@ export class TrendingStore {
     }
   });}
   expire(at:number):void {
-    const today=new Date(at+8*3_600_000).toISOString().slice(0,10);
-    const cutoff=at>=trendingDueAt(today)+TRENDING_CATCHUP_MS?today:new Date(at+8*3_600_000-86_400_000).toISOString().slice(0,10);
+    const today=beijingDate(at);
+    const cutoff=at>=trendingDueAt(today)+TRENDING_CATCHUP_MS?today:beijingDate(at-86_400_000);
     for(const row of this.safe(()=>this.db.prepare(`SELECT body FROM editions WHERE manual=1 AND date<?
       AND json_extract(body,'$.supplementOf') IS NOT NULL AND json_extract(body,'$.state') IN ('pending','collect_failed','ready')`).all(today))){
       const edition=JSON.parse(String(row.body)) as TrendingEdition;
@@ -207,4 +208,4 @@ export class TrendingStore {
   }
   close():void {this.safe(()=>this.db.close());}
 }
-export const routeKey=(route:ChannelRoute)=>JSON.stringify([route.channel,route.accountId,route.roomType,route.roomId]);
+export {routeKey};

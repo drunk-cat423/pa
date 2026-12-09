@@ -11,7 +11,13 @@
     "test": "npm run build && node --test test/*.test.mjs",
     "start": "node --env-file-if-exists=.env dist/cli.js",
     "dev": "npm run build && npm start",
-    "check:config": "node --env-file-if-exists=.env dist/cli.js check"
+    "check:config": "node --env-file-if-exists=.env dist/cli.js check",
+    "qq": "node --env-file-if-exists=.env dist/qq-cli.js",
+    "trending": "node --env-file-if-exists=.env dist/trending-cli.js",
+    "memory:jobs": "node --env-file-if-exists=.env dist/memory-jobs-cli.js",
+    "memory:backfill": "node --env-file-if-exists=.env dist/memory-backfill-cli.js",
+    "logs": "node --env-file-if-exists=.env dist/logs-cli.js",
+    "verify:all": "npm run check && node scripts/repo-check.mjs all"
   },
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.1.0"

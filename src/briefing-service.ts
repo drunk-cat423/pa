@@ -8,10 +8,10 @@ import { DiagnosticPersistenceError } from './diagnostics.js';
 import {
   BriefingPersistenceError,
   BriefingStore,
-  briefingRouteKey,
   type BriefingEdition,
   type BriefingStatus,
 } from './briefing-store.js';
+import { beijingDate, routeKey, safeMentionText } from './channel-utils.js';
 
 const DAY = 86_400_000;
 const OFFSET = 8 * 60 * 60_000;
@@ -22,9 +22,9 @@ const MAX_TRENDING_ITEMS = 5;
 const MAX_CONTEXT_SUMMARY_CHARS = 2000;
 const HINT_LINE = '可直接回复，例如「把第2个项目加入研究清单」或「把今天第1个提醒改到下午3点」。';
 
-const dayAt = (at: number): string => new Date(at + OFFSET).toISOString().slice(0, 10);
+const dayAt = beijingDate;
 const hhmmAt = (at: number): string => new Date(at + OFFSET).toISOString().slice(11, 16);
-const safeText = (text: string): string => text.replace(/<(?=\/?(?:qqbot-|@))/gi, '〈');
+const safeText = safeMentionText;
 
 function singleLine(text: string): string {
   return safeText(text).replace(/\s+/g, ' ').trim();
@@ -695,7 +695,7 @@ export class BriefingService {
     } else if (at < due + CATCHUP_MS) {
       const targets = this.targetRoutes(this.allowedRoutes());
       const hasPending = targets.some(route => {
-        const edition = this.store?.getScheduled(date, briefingRouteKey(route));
+        const edition = this.store?.getScheduled(date, routeKey(route));
         return !edition || edition.status === 'pending';
       });
       if (hasPending) consider(at + 1_000);
@@ -755,8 +755,8 @@ export class BriefingService {
 
       for (const route of this.targetRoutes()) {
         if (!this.enabled()) return;
-        const key = briefingRouteKey(route);
-        if (!this.allowedRoutes().some(allowed => briefingRouteKey(allowed) === key)) continue;
+        const key = routeKey(route);
+        if (!this.allowedRoutes().some(allowed => routeKey(allowed) === key)) continue;
 
         let edition = store.getScheduled(date, key);
         if (!edition) {
@@ -778,7 +778,7 @@ export class BriefingService {
             this.expireStale(sendAt);
             return;
           }
-          if (!this.allowedRoutes().some(allowed => briefingRouteKey(allowed) === key)) return;
+          if (!this.allowedRoutes().some(allowed => routeKey(allowed) === key)) return;
           if (!store.beginSend(edition.id, sendAt)) return;
           let result: DeliveryResult;
           try {
@@ -850,7 +850,7 @@ export class BriefingService {
     const at = this.now();
     return this.storage().recordManual({
       date: dayAt(at),
-      routeKey: briefingRouteKey(route),
+      routeKey: routeKey(route),
       status,
       text: content.displayText,
       summaryText: content.contextSummary,
