@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { ChannelRoute } from './channel-types.js';
+import { routeKey } from './channel-utils.js';
 
 export type BriefingStatus = 'pending' | 'sending' | 'sent' | 'uncertain' | 'rejected' | 'expired';
 
@@ -26,8 +26,7 @@ export class BriefingPersistenceError extends Error {
   }
 }
 
-export const briefingRouteKey = (route: ChannelRoute): string =>
-  JSON.stringify([route.channel, route.accountId, route.roomType, route.roomId]);
+export { routeKey as briefingRouteKey };
 
 function mapEdition(row: Record<string, unknown>): BriefingEdition {
   return {

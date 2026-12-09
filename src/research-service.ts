@@ -14,11 +14,10 @@ import { projectResearchMaterials, withMaterialOmissionGap } from './research-ma
 import { ResearchMaterialReader } from './research-material-reader.js';
 import { assembleResearchReport, hasFetchedSource, isResearchSourceMaterial, lightweightResearchPlan, parseResearchPlan, parseResearchReview, parseResearchSection, researchSources, researchStagePrompt } from './research-workflow.js';
 import type { ResearchPhase, ResearchSection } from './research-workflow-types.js';
+import { routeKey, truncateUtf8 } from './channel-utils.js';
 
 export type ResearchSender = (message: Pick<OutboundMessage, 'text' | 'file'>) => Promise<DeliveryResult>;
-const routeKey = (route: ChannelRoute) => JSON.stringify([route.channel, route.accountId, route.roomType, route.roomId]);
-const boundedText = (text: string, bytes: number) => Buffer.byteLength(text, 'utf8') <= bytes ? text
-  : Buffer.from(text, 'utf8').subarray(0, bytes).toString('utf8').replace(/\ufffd$/u, '') + '\n[此材料片段已截断]';
+const boundedText = (text: string, bytes: number) => truncateUtf8(text, bytes, '\n[此材料片段已截断]');
 const publicTask = (task: ResearchTask) => ({ id: task.id, title: task.title, status: task.status, attempt: task.attempt,
   reportVersion: task.reportVersion, createdAt: task.createdAt });
 const shortPlain = (value: string, limit: number) => {

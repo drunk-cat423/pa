@@ -6,8 +6,8 @@ import {MemoryError} from './memory-types.js';
 import type {ReminderToolContext,ReminderToolName} from './reminder-tools.js';
 import type {ReminderInput,ReminderRecurrence,ReminderUpdatePatch,WorkItem} from './work-ledger-types.js';
 import {requestTimeData} from './request-time.js';
+import {routeKey,safeMentionText} from './channel-utils.js';
 
-const routeKey=(r:ChannelRoute)=>JSON.stringify([r.channel,r.accountId,r.roomType,r.roomId]);
 const RECURRENCE_LABELS: Record<ReminderRecurrence, string> = {
   once: '默认提醒一次',
   daily: '每天重复',
@@ -21,7 +21,7 @@ const publicItem=(w:WorkItem)=>({id:w.id,goal:w.goal,remindAt:w.remindAt,timeZon
   ...(w.notificationStatus?{notificationStatus:w.notificationStatus}:{}),version:w.version});
 const displayTime=(iso:string)=>requestTimeData(new Date(iso)).currentTime.replace('T',' ').replace('+08:00','');
 // Only the separately supplied, trusted sender can become a QQ @ target.
-const safeText=(text:string)=>text.replace(/<(?=\/?(?:qqbot-|@))/gi,'〈');
+const safeText=safeMentionText;
 
 /** The clock and transport are ordinary program work; no model/runtime is imported. */
 export class ReminderService {

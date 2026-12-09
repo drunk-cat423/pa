@@ -680,6 +680,18 @@
       "name": "end-to-end adapter and QQ ChannelHarness dispatch dynamic branch:main and wildcard * with frozen resolvedCommit",
       "basis": "critical",
       "reason": "PA 端配置 branch:<分支名> 和 * 必须通过适配器与 QQ 路由完整透传并在摘要和产物中记录冻结提交号。"
+    },
+    {
+      "file": "test/channel-utils-and-turn-state.test.mjs",
+      "name": "TurnState 正确封装状态重置、归属核验门禁、工具关闭条件与未确认保存承诺检测",
+      "basis": "critical",
+      "reason": "拆分 TurnState 后必须保持重置保留 fatal、归属核验预留预算及未确认保存/提醒承诺拦截不变。"
+    },
+    {
+      "file": "test/channel-utils-and-turn-state.test.mjs",
+      "name": "CLI 参数解析支持 --help、--search 与子命令，且迁移重导出与 SCHEMA_VERSION 保持兼容",
+      "basis": "critical",
+      "reason": "保证拆分存储迁移与统一 CLI 后 SCHEMA_VERSION=33、自动记忆迁移重导出及 --search/--help 解析完全向后兼容。"
     }
   ]
 }
