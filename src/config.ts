@@ -9,6 +9,7 @@ export interface PaConfig {
   dataDir: string;
   provider: string;
   model: string;
+  prepareModel?: string;
   apiKey: string;
   baseUrl?: string;
   contextWindow: number;
@@ -97,6 +98,11 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
   if (missing.length) {
     throw new Error(`缺少配置：${missing.join('、')}。请复制 .env.example 为 .env 并填写，参见 README。`);
   }
+  const rawPrepareModel = env.PA_PREPARE_MODEL?.trim();
+  if (rawPrepareModel && !/^[a-zA-Z0-9_.:/-]{1,120}$/.test(rawPrepareModel)) {
+    throw new Error('PA_PREPARE_MODEL 格式无效，仅允许 1 到 120 位字母、数字或 _ . : / - 字符。');
+  }
+  const prepareModel = rawPrepareModel && rawPrepareModel !== model ? rawPrepareModel : undefined;
   const contextWindow = positiveInteger(env, 'PA_CONTEXT_WINDOW', 32768);
   const maxOutputTokens = positiveInteger(env, 'PA_MAX_OUTPUT_TOKENS', 2048);
   const timeoutMs = positiveInteger(env, 'PA_TIMEOUT_MS', 60000);
@@ -141,6 +147,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
     dataDir: readDataDir(env, cwd),
     provider: provider!,
     model: model!,
+    ...(prepareModel ? { prepareModel } : {}),
     apiKey: apiKey!,
     ...(baseUrl ? { baseUrl } : {}),
     contextWindow,

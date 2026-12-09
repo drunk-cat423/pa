@@ -117,7 +117,7 @@ test('最终上下文达到85%才整理；摘要与检查点后消息跨新轮�
     started.resolve(input);
     await wait(signal, gate.promise);
     return extracted(input);
-  }, { contextWindow: 42000 });
+  }, { contextWindow: 39000 });
   const h = f.harness();
   for (const i of [1, 2]) {
     assert.equal(await h.handle(f.message(`capacity-history-${i}`, `${i}:` + '史'.repeat(1666), { route: f.privateRoute })), 'sent');
