@@ -710,6 +710,18 @@
       "name": "多库联调验证所有 7 个只读 API、HTML 安全头与 XSS 转义、研究 ID 校验及 64 KiB 截断",
       "basis": "critical",
       "reason": "防止研究接口路径穿越或符号链接逃逸、防止数据库正文脚本注入前端 DOM、保证多库只读查询零写入且不泄露凭据。"
+    },
+    {
+      "file": "test/prompt-budget-and-prepare-model.test.mjs",
+      "name": "32K default channel prompt slimming fits research:true and lowers baseline ratio while preserving tool schemas",
+      "basis": "critical",
+      "reason": "32K 默认渠道开启研究工具时原有提示词与工具描述超窗（ratio>1），精简后必须可入窗且不改动任何 JSON Schema 字段、枚举、正则与必填校验。"
+    },
+    {
+      "file": "test/prompt-budget-and-prepare-model.test.mjs",
+      "name": "PA_PREPARE_MODEL routes prepare_turn to fast-prep, keeps answer on main model, enforces guards, and isolates token calibration",
+      "basis": "critical",
+      "reason": "PA_PREPARE_MODEL 快速准备阶段必须仅切 Call 1 线缆模型，主回答仍用 PA_MODEL 并执行安全护栏，且准备模型用量绝不能污染主模型 token 校准（含重启恢复）。"
     }
   ]
 }
