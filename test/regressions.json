@@ -632,6 +632,24 @@
       "name": "QQ /task 列表、省略版本续办取消重领、引用正文透传、自然语言工具门禁与送达重领提示",
       "basis": "user_issue",
       "reason": "移动端 /task 命令简化为可选版本与支持列表、cancel_task/list_tasks、引用上下文及自然语言表达放宽。"
+    },
+    {
+      "file": "test/reminder-recurrence-and-snooze.test.mjs",
+      "name": "updateReminder 校验与跨房间权限边界，list_reminders 跨室与7天历史过滤",
+      "basis": "critical",
+      "reason": "私聊可管理本人跨房间提醒但不迁移投递路由，群聊严格隔离在本群；7天历史与待提醒按可见性隔离。"
+    },
+    {
+      "file": "test/reminder-recurrence-and-snooze.test.mjs",
+      "name": "rejected 有界退避重试最多2次，uncertain 与权限变更永不重试",
+      "basis": "critical",
+      "reason": "明确拒绝的投递最多按 60s/300s 退避重试两次，uncertain 投递与权限变更拒绝永不自动重发。"
+    },
+    {
+      "file": "test/research-cancel.test.mjs",
+      "name": "ResearchService.cancel_research 中止正在运行的任务而不关闭服务且不发通知",
+      "basis": "critical",
+      "reason": "取消运行中的研究任务必须仅中止当前任务并跳过通知，不得误关闭整个后台研究服务。"
     }
   ]
 }

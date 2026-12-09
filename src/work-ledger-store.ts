@@ -2,15 +2,68 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { MemoryError } from './memory-types.js';
 import type { ChannelRoute } from './channel-types.js';
-import type { NotificationOutcome, ReminderInput, ReminderLease, WorkItem, WorkNotification } from './work-ledger-types.js';
+import type {
+  NotificationOutcome, ReminderHistoryItem, ReminderInput, ReminderLease,
+  ReminderListOptions, ReminderRecurrence, ReminderUpdatePatch, WorkItem, WorkNotification,
+} from './work-ledger-types.js';
 
 type Tx = <T>(operation: () => T) => T;
 const MAX_GOAL = 2000;
 const LEASE_MS = 60_000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
 export const REMINDER_RECEIPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const VALID_RECURRENCES = new Set<ReminderRecurrence>(['once', 'daily', 'weekdays', 'weekly', 'monthly']);
 const MAINTENANCE_BATCH = 100;
 const iso = (ms: number) => new Date(ms).toISOString();
 const routeKey = (route: ChannelRoute) => JSON.stringify([route.channel,route.accountId,route.roomType,route.roomId]);
+
+export function nextRecurrenceMs(scheduledMs: number, nowMs: number, recurrence: ReminderRecurrence): number {
+  if (!Number.isSafeInteger(scheduledMs) || !Number.isSafeInteger(nowMs) || scheduledMs < 0) {
+    throw new MemoryError('周期提醒时间参数无效。');
+  }
+  const threshold = Math.max(scheduledMs, nowMs);
+  if (recurrence === 'daily') {
+    const k = Math.max(1, Math.floor((threshold - scheduledMs) / DAY_MS) + 1);
+    return scheduledMs + k * DAY_MS;
+  }
+  if (recurrence === 'weekly') {
+    const step = 7 * DAY_MS;
+    const k = Math.max(1, Math.floor((threshold - scheduledMs) / step) + 1);
+    return scheduledMs + k * step;
+  }
+  if (recurrence === 'weekdays') {
+    const k = Math.max(1, Math.floor((threshold - scheduledMs) / DAY_MS) + 1);
+    let candidate = scheduledMs + k * DAY_MS;
+    while (true) {
+      const dow = new Date(candidate + SHANGHAI_OFFSET_MS).getUTCDay();
+      if (dow >= 1 && dow <= 5) return candidate;
+      candidate += DAY_MS;
+    }
+  }
+  if (recurrence === 'monthly') {
+    const base = new Date(scheduledMs + SHANGHAI_OFFSET_MS);
+    const baseYear = base.getUTCFullYear();
+    const baseMonth = base.getUTCMonth();
+    const baseDay = base.getUTCDate();
+    const hour = base.getUTCHours();
+    const minute = base.getUTCMinutes();
+    const second = base.getUTCSeconds();
+    const msPart = base.getUTCMilliseconds();
+    const thresholdDate = new Date(threshold + SHANGHAI_OFFSET_MS);
+    let monthsOffset = Math.max(1, (thresholdDate.getUTCFullYear() - baseYear) * 12 + (thresholdDate.getUTCMonth() - baseMonth) - 1);
+    while (true) {
+      const totalMonths = baseMonth + monthsOffset;
+      const targetYear = baseYear + Math.floor(totalMonths / 12);
+      const targetMonth = totalMonths % 12;
+      const lastDay = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
+      const candidate = Date.UTC(targetYear, targetMonth, Math.min(baseDay, lastDay), hour, minute, second, msPart) - SHANGHAI_OFFSET_MS;
+      if (candidate > threshold) return candidate;
+      monthsOffset++;
+    }
+  }
+  throw new MemoryError('单次提醒没有下一个周期。');
+}
 
 export function migrateWorkLedger(db: DatabaseSync): void {
   db.exec(`
@@ -69,7 +122,41 @@ export function migrateReminderDelivery(db: DatabaseSync): void {
 }
 
 export class WorkLedgerStore {
-  constructor(private readonly db: DatabaseSync, private readonly transaction: Tx) {}
+  constructor(private readonly db: DatabaseSync, private readonly transaction: Tx) {
+    this.ensureExtensionTables();
+  }
+
+  private ensureExtensionTables(): void {
+    const baseReady = this.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('work_items','work_notifications')").get();
+    if (Number(baseReady?.n ?? 0) < 2) return;
+    const existingTables = this.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('work_reminder_rules','work_reminder_history','work_notification_retries')").get();
+    const existingIndexes = this.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='index' AND name IN ('work_reminder_history_owner','work_reminder_history_expiry')").get();
+    if (Number(existingTables?.n ?? 0) === 3 && Number(existingIndexes?.n ?? 0) === 2) return;
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS work_reminder_rules (
+        work_id TEXT PRIMARY KEY REFERENCES work_items(id) ON DELETE CASCADE,
+        recurrence TEXT NOT NULL CHECK(recurrence IN ('once','daily','weekdays','weekly','monthly'))
+      );
+      CREATE TABLE IF NOT EXISTS work_reminder_history (
+        notification_id TEXT PRIMARY KEY,
+        work_id TEXT NOT NULL,
+        owner_person_id TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        remind_at INTEGER NOT NULL,
+        source_route_json TEXT NOT NULL,
+        recurrence TEXT NOT NULL,
+        sent_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS work_reminder_history_owner ON work_reminder_history(owner_person_id, sent_at DESC);
+      CREATE INDEX IF NOT EXISTS work_reminder_history_expiry ON work_reminder_history(expires_at);
+      CREATE TABLE IF NOT EXISTS work_notification_retries (
+        notification_id TEXT PRIMARY KEY REFERENCES work_notifications(id) ON DELETE CASCADE,
+        retry_count INTEGER NOT NULL,
+        next_retry_at INTEGER NOT NULL
+      );
+    `);
+  }
 
   createReminder(conversationId: string, sourceMessageId: string, input: ReminderInput): WorkItem {
     return this.transaction(() => {
@@ -79,16 +166,18 @@ export class WorkLedgerStore {
       const remindAt = Date.parse(input.remindAt);
       if (!Number.isSafeInteger(remindAt) || !Number.isFinite(new Date(remindAt).getTime()) || remindAt < 0) throw new MemoryError('提醒时间无效。');
       const key = input.key.trim();
+      const recurrence: ReminderRecurrence = input.recurrence ?? 'once';
       const receipt = this.db.prepare(`SELECT owner_person_id,input_hash FROM work_delivery_receipts WHERE origin_message_id=? AND idempotency_key=?`).get(sourceMessageId,key);
       if (receipt) {
-        if (receipt.owner_person_id !== source.personId || receipt.input_hash !== this.inputHash(source.personId,input.goal.trim(),remindAt,input.timezone,JSON.stringify(source.route)))
+        if (receipt.owner_person_id !== source.personId || receipt.input_hash !== this.inputHash(source.personId,input.goal.trim(),remindAt,input.timezone,JSON.stringify(source.route),recurrence))
           throw new MemoryError('相同幂等键已用于不同提醒内容。');
         throw new MemoryError('该提醒已提醒，不能重复安排。');
       }
       const existing = this.db.prepare(`SELECT * FROM work_items WHERE origin_message_id=? AND idempotency_key=?`)
         .get(sourceMessageId, key);
       if (existing) {
-        if (existing.owner_person_id !== source.personId || existing.goal !== input.goal.trim() || Number(existing.remind_at) !== remindAt || existing.timezone !== input.timezone || existing.source_route_json !== JSON.stringify(source.route))
+        const existingRecurrence = this.getRecurrence(String(existing.id));
+        if (existing.owner_person_id !== source.personId || existing.goal !== input.goal.trim() || Number(existing.remind_at) !== remindAt || existing.timezone !== input.timezone || existing.source_route_json !== JSON.stringify(source.route) || existingRecurrence !== recurrence)
           throw new MemoryError('相同幂等键已用于不同提醒内容。');
         return this.mapWork(existing);
       }
@@ -96,6 +185,7 @@ export class WorkLedgerStore {
       const id = randomUUID(), now = Date.now(), goal = input.goal.trim(), routeJson = JSON.stringify(source.route);
       this.db.prepare(`INSERT INTO work_items VALUES(?,?, 'reminder', ?,?,?,?,?,'scheduled',1,?,?,?,?)`)
         .run(id, source.personId, key, goal, sourceMessageId, conversationId, routeJson, remindAt, input.timezone, now, now);
+      this.db.prepare('INSERT INTO work_reminder_rules(work_id, recurrence) VALUES(?, ?)').run(id, recurrence);
       this.db.prepare('INSERT INTO work_authorizations VALUES(?,?,?,?,?,NULL)')
         .run(id, source.personId, routeJson, source.actorId, now);
       this.event(id, 'created', now, null, sourceMessageId);
@@ -103,14 +193,17 @@ export class WorkLedgerStore {
     });
   }
 
-  listReminders(conversationId: string, sourceMessageId: string, page: {offset?:number;limit?:number} = {}): WorkItem[] {
+  listReminders(conversationId: string, sourceMessageId: string, page: ReminderListOptions = {}): WorkItem[] {
     const source = this.source(conversationId, sourceMessageId);
-    const offset=page.offset??0,limit=page.limit??100;
+    const offset=page.offset??0,limit=page.limit??100,scope=page.scope??'current';
     if(!Number.isSafeInteger(offset)||offset<0||offset>1_000_000||!Number.isSafeInteger(limit)||limit<1||limit>101)
       throw new MemoryError('提醒列表范围无效。');
+    if (scope !== 'current' && scope !== 'all') throw new MemoryError('提醒查询范围无效。');
     const route=source.route;
     const rows=route.roomType==='private'
-      ? this.db.prepare(`SELECT * FROM work_items WHERE owner_person_id=? AND kind='reminder' AND json_extract(source_route_json,'$.roomType')='private' ORDER BY created_at DESC,id LIMIT ? OFFSET ?`).all(source.personId,limit,offset)
+      ? (scope==='all'
+        ? this.db.prepare(`SELECT * FROM work_items WHERE owner_person_id=? AND kind='reminder' ORDER BY created_at DESC,id LIMIT ? OFFSET ?`).all(source.personId,limit,offset)
+        : this.db.prepare(`SELECT * FROM work_items WHERE owner_person_id=? AND kind='reminder' AND json_extract(source_route_json,'$.roomType')='private' ORDER BY created_at DESC,id LIMIT ? OFFSET ?`).all(source.personId,limit,offset))
       : this.db.prepare(`SELECT * FROM work_items WHERE owner_person_id=? AND kind='reminder'
           AND json_extract(source_route_json,'$.channel')=? AND json_extract(source_route_json,'$.accountId')=?
           AND json_extract(source_route_json,'$.roomType')=? AND json_extract(source_route_json,'$.roomId')=?
@@ -118,11 +211,87 @@ export class WorkLedgerStore {
     return rows.map(row => this.mapWork(row));
   }
 
+  listRecentSent(conversationId: string, sourceMessageId: string, options: { scope?: 'current' | 'all'; now?: string | number; limit?: number } = {}): ReminderHistoryItem[] {
+    const source = this.source(conversationId, sourceMessageId);
+    const scope = options.scope ?? 'current';
+    if (scope !== 'current' && scope !== 'all') throw new MemoryError('提醒查询范围无效。');
+    const limit = options.limit ?? 20;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 20) throw new MemoryError('已发送提醒记录读取数量无效。');
+    const at = this.toMs(options.now ?? Date.now());
+    const route = source.route;
+    const rows = route.roomType === 'private'
+      ? (scope === 'all'
+        ? this.db.prepare(`SELECT * FROM work_reminder_history WHERE owner_person_id=? AND expires_at>? ORDER BY sent_at DESC,notification_id LIMIT ?`).all(source.personId, at, limit)
+        : this.db.prepare(`SELECT * FROM work_reminder_history WHERE owner_person_id=? AND expires_at>? AND json_extract(source_route_json,'$.roomType')='private' ORDER BY sent_at DESC,notification_id LIMIT ?`).all(source.personId, at, limit))
+      : this.db.prepare(`SELECT * FROM work_reminder_history WHERE owner_person_id=? AND expires_at>?
+          AND json_extract(source_route_json,'$.channel')=? AND json_extract(source_route_json,'$.accountId')=?
+          AND json_extract(source_route_json,'$.roomType')=? AND json_extract(source_route_json,'$.roomId')=?
+          ORDER BY sent_at DESC,notification_id LIMIT ?`).all(source.personId, at, route.channel, route.accountId, route.roomType, route.roomId, limit);
+    return rows.map(r => ({
+      notificationId: String(r.notification_id),
+      workId: String(r.work_id),
+      goal: String(r.goal),
+      remindAt: iso(Number(r.remind_at)),
+      sentAt: iso(Number(r.sent_at)),
+      recurrence: (VALID_RECURRENCES.has(r.recurrence as ReminderRecurrence) ? r.recurrence : 'once') as ReminderRecurrence,
+      roomType: (JSON.parse(String(r.source_route_json)) as ChannelRoute).roomType,
+    }));
+  }
+
   getReminder(conversationId: string, sourceMessageId: string, workId: string): WorkItem {
     const source = this.source(conversationId, sourceMessageId);
     const row = this.db.prepare(`SELECT * FROM work_items WHERE id=? AND owner_person_id=? AND kind='reminder'`).get(workId, source.personId);
     if (!row || !this.visibleInSource(source.route, JSON.parse(String(row.source_route_json)) as ChannelRoute)) throw new MemoryError('提醒不存在。');
     return this.mapWork(row);
+  }
+
+  updateReminder(conversationId: string, sourceMessageId: string, workId: string, expectedVersion: number, patch: ReminderUpdatePatch): WorkItem {
+    return this.transaction(() => {
+      const source = this.source(conversationId, sourceMessageId);
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new MemoryError('提醒更新参数无效。');
+      const allowed = new Set(['remindAt', 'goal', 'recurrence']);
+      if (Object.keys(patch).some(k => !allowed.has(k))) throw new MemoryError('提醒更新参数包含未允许字段。');
+      if (patch.remindAt === undefined && patch.goal === undefined && patch.recurrence === undefined) {
+        throw new MemoryError('请至少提供一项需要更新的提醒内容。');
+      }
+      let nextRemindAt: number | undefined;
+      if (patch.remindAt !== undefined) {
+        if (typeof patch.remindAt !== 'string' || patch.remindAt.length > 64 || !this.isStrictIsoDate(patch.remindAt)) {
+          throw new MemoryError('提醒时间必须是有效且包含明确时区的 ISO 时间。');
+        }
+        nextRemindAt = Date.parse(patch.remindAt);
+        if (!Number.isSafeInteger(nextRemindAt) || !Number.isFinite(new Date(nextRemindAt).getTime()) || nextRemindAt < 0) {
+          throw new MemoryError('提醒时间无效。');
+        }
+        if (nextRemindAt <= Date.now()) throw new MemoryError('提醒时间必须晚于当前时间。');
+      }
+      let nextGoal: string | undefined;
+      if (patch.goal !== undefined) {
+        if (typeof patch.goal !== 'string' || !patch.goal.trim() || patch.goal.trim().length > MAX_GOAL) {
+          throw new MemoryError('提醒事项无效或超出长度限制。');
+        }
+        nextGoal = patch.goal.trim();
+      }
+      if (patch.recurrence !== undefined && !VALID_RECURRENCES.has(patch.recurrence)) {
+        throw new MemoryError('提醒周期无效。');
+      }
+      const row = this.db.prepare(`SELECT * FROM work_items WHERE id=? AND owner_person_id=? AND kind='reminder'`).get(workId, source.personId);
+      if (!row || !this.visibleInSource(source.route, JSON.parse(String(row.source_route_json)) as ChannelRoute)) throw new MemoryError('提醒不存在。');
+      if (!Number.isSafeInteger(expectedVersion) || Number(row.version) !== expectedVersion) throw new MemoryError('提醒版本已变化，请重新查询后重试。');
+      if (row.status !== 'scheduled') throw new MemoryError('只能修改尚未触发的待提醒任务。');
+      const now = Date.now();
+      const updatedGoal = nextGoal ?? String(row.goal);
+      const updatedRemindAt = nextRemindAt ?? Number(row.remind_at);
+      const changed = this.db.prepare(`UPDATE work_items SET goal=?,remind_at=?,version=version+1,updated_at=? WHERE id=? AND version=? AND status='scheduled'`)
+        .run(updatedGoal, updatedRemindAt, now, workId, expectedVersion).changes;
+      if (changed !== 1) throw new MemoryError('提醒状态或版本已变化，请重新查询后重试。');
+      if (patch.recurrence !== undefined) {
+        this.db.prepare('INSERT INTO work_reminder_rules(work_id, recurrence) VALUES(?, ?) ON CONFLICT(work_id) DO UPDATE SET recurrence=excluded.recurrence')
+          .run(workId, patch.recurrence);
+      }
+      this.event(workId, 'updated', now, null, sourceMessageId);
+      return this.getWork(workId);
+    });
   }
 
   cancelReminder(conversationId: string, sourceMessageId: string, workId: string, expectedVersion: number): WorkItem {
@@ -134,13 +303,16 @@ export class WorkLedgerStore {
       if (row.status === 'cancelled') return this.mapWork(row);
       if (row.status === 'completed') {
         const now=Date.now();
-        const notification=this.db.prepare('SELECT status FROM work_notifications WHERE work_id=?').get(workId);
+        const notification=this.db.prepare('SELECT id,status FROM work_notifications WHERE work_id=? ORDER BY event_seq DESC LIMIT 1').get(workId);
         if (notification && notification.status !== 'queued') {
           this.event(workId,'cancel_after_notification_dispatch',now,'通知已开始发送或已结束，保留实际投递状态',sourceMessageId);
           return this.getWork(workId);
         }
         this.db.prepare(`UPDATE work_items SET status='cancelled',version=version+1,updated_at=? WHERE id=? AND version=?`).run(now,workId,expectedVersion);
-        this.db.prepare(`UPDATE work_notifications SET status='rejected',updated_at=? WHERE work_id=? AND status='queued'`).run(now,workId);
+        if (notification) {
+          this.db.prepare('DELETE FROM work_notification_retries WHERE notification_id=?').run(String(notification.id));
+          this.db.prepare(`UPDATE work_notifications SET status='rejected',updated_at=? WHERE id=? AND status='queued'`).run(now,String(notification.id));
+        }
         this.event(workId,'cancelled',now,'本人取消尚未发送的提醒通知',sourceMessageId);
         return this.getWork(workId);
       }
@@ -219,9 +391,13 @@ export class WorkLedgerStore {
     });
   }
 
-  listPendingNotifications(limit = 20): WorkNotification[] {
+  listPendingNotifications(limit = 20, now: string | number = Date.now()): WorkNotification[] {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new MemoryError('待发送通知读取数量无效。');
-    return this.db.prepare(`SELECT id FROM work_notifications WHERE status='queued' ORDER BY created_at,id LIMIT ?`).all(limit)
+    const at = this.toMs(now);
+    return this.db.prepare(`SELECT n.id FROM work_notifications n
+      LEFT JOIN work_notification_retries r ON r.notification_id=n.id
+      WHERE n.status='queued' AND (r.next_retry_at IS NULL OR r.next_retry_at<=?)
+      ORDER BY n.created_at,n.id LIMIT ?`).all(at, limit)
       .map(row => this.getNotification(String(row.id)));
   }
 
@@ -236,16 +412,42 @@ export class WorkLedgerStore {
         const notification={...this.getNotification(id),status:'sent' as const};
         const work=this.db.prepare('SELECT * FROM work_items WHERE id=?').get(String(row.work_id));
         if (!work) throw new MemoryError('提醒不存在。');
-        this.db.prepare(`INSERT INTO work_delivery_receipts VALUES(?,?,?,?,?,?,'sent',?,?,?)`).run(
-          String(work.id),String(work.origin_message_id),String(work.idempotency_key),String(work.owner_person_id),
-          this.inputHash(String(work.owner_person_id),String(work.goal),Number(work.remind_at),String(work.timezone),String(work.source_route_json)),
-          id,externalMessageId!,at,at+REMINDER_RECEIPT_RETENTION_MS);
-        this.db.prepare('DELETE FROM work_notifications WHERE work_id=?').run(String(work.id));
-        this.db.prepare('DELETE FROM work_attempts WHERE work_id=?').run(String(work.id));
-        this.db.prepare('DELETE FROM work_events WHERE work_id=?').run(String(work.id));
-        this.db.prepare('DELETE FROM work_authorizations WHERE work_id=?').run(String(work.id));
-        this.db.prepare('DELETE FROM work_items WHERE id=?').run(String(work.id));
+        const recurrence = this.getRecurrence(String(work.id));
+        this.db.prepare(`INSERT INTO work_reminder_history(notification_id,work_id,owner_person_id,goal,remind_at,source_route_json,recurrence,sent_at,expires_at)
+          VALUES(?,?,?,?,?,?,?,?,?)`).run(
+          id, String(work.id), String(work.owner_person_id), String(work.goal),
+          Number(work.remind_at), String(work.source_route_json), recurrence, at, at + REMINDER_RECEIPT_RETENTION_MS);
+        if (recurrence === 'once') {
+          this.db.prepare(`INSERT INTO work_delivery_receipts VALUES(?,?,?,?,?,?,'sent',?,?,?)`).run(
+            String(work.id),String(work.origin_message_id),String(work.idempotency_key),String(work.owner_person_id),
+            this.inputHash(String(work.owner_person_id),String(work.goal),Number(work.remind_at),String(work.timezone),String(work.source_route_json),'once'),
+            id,externalMessageId!,at,at+REMINDER_RECEIPT_RETENTION_MS);
+          this.db.prepare('DELETE FROM work_notifications WHERE work_id=?').run(String(work.id));
+          this.db.prepare('DELETE FROM work_attempts WHERE work_id=?').run(String(work.id));
+          this.db.prepare('DELETE FROM work_events WHERE work_id=?').run(String(work.id));
+          this.db.prepare('DELETE FROM work_authorizations WHERE work_id=?').run(String(work.id));
+          this.db.prepare('DELETE FROM work_items WHERE id=?').run(String(work.id));
+        } else {
+          const nextDueMs = nextRecurrenceMs(Number(work.remind_at), at, recurrence);
+          this.db.prepare(`UPDATE work_notifications SET status='sent',updated_at=? WHERE id=? AND status='sending'`).run(at, id);
+          this.db.prepare('DELETE FROM work_notification_retries WHERE notification_id=?').run(id);
+          this.db.prepare(`UPDATE work_items SET status='scheduled',remind_at=?,version=version+1,updated_at=? WHERE id=?`).run(nextDueMs, at, String(work.id));
+          this.event(String(work.id), 'recurrence_scheduled', at, recurrence, null);
+        }
         return notification;
+      }
+      if (outcome==='rejected') {
+        const retry=this.db.prepare('SELECT retry_count FROM work_notification_retries WHERE notification_id=?').get(id);
+        const retryCount=retry ? Number(retry.retry_count) : 0;
+        if (retryCount < 2) {
+          const nextRetryAt = at + (retryCount === 0 ? 60_000 : 300_000);
+          this.db.prepare(`INSERT INTO work_notification_retries(notification_id,retry_count,next_retry_at) VALUES(?,?,?)
+            ON CONFLICT(notification_id) DO UPDATE SET retry_count=excluded.retry_count,next_retry_at=excluded.next_retry_at`)
+            .run(id, retryCount + 1, nextRetryAt);
+          this.db.prepare(`UPDATE work_notifications SET status='queued',updated_at=? WHERE id=? AND status='sending'`).run(at, id);
+          this.event(String(row.work_id), 'delivery_retry_scheduled', at, null, null);
+          return this.getNotification(id);
+        }
       }
       this.db.prepare('UPDATE work_notifications SET status=?,updated_at=? WHERE id=? AND status=\'sending\'').run(outcome,at,id);
       return this.getNotification(id);
@@ -254,10 +456,23 @@ export class WorkLedgerStore {
 
   purgeExpiredReceipts(now: string | number): number {
     const at = this.toMs(now);
-    if (!this.db.prepare('SELECT 1 FROM work_delivery_receipts WHERE expires_at<=? LIMIT 1').get(at)) return 0;
-    return this.transaction(() => Number(this.db.prepare(`DELETE FROM work_delivery_receipts WHERE work_id IN
-      (SELECT work_id FROM work_delivery_receipts WHERE expires_at<=? ORDER BY expires_at,work_id LIMIT ?)`)
-      .run(at,MAINTENANCE_BATCH).changes));
+    const hasReceipts = Boolean(this.db.prepare('SELECT 1 FROM work_delivery_receipts WHERE expires_at<=? LIMIT 1').get(at));
+    const hasHistory = Boolean(this.db.prepare('SELECT 1 FROM work_reminder_history WHERE expires_at<=? LIMIT 1').get(at));
+    if (!hasReceipts && !hasHistory) return 0;
+    return this.transaction(() => {
+      let deleted = 0;
+      if (hasReceipts) {
+        deleted += Number(this.db.prepare(`DELETE FROM work_delivery_receipts WHERE work_id IN
+          (SELECT work_id FROM work_delivery_receipts WHERE expires_at<=? ORDER BY expires_at,work_id LIMIT ?)`)
+          .run(at,MAINTENANCE_BATCH).changes);
+      }
+      if (hasHistory) {
+        deleted += Number(this.db.prepare(`DELETE FROM work_reminder_history WHERE notification_id IN
+          (SELECT notification_id FROM work_reminder_history WHERE expires_at<=? ORDER BY expires_at,notification_id LIMIT ?)`)
+          .run(at,MAINTENANCE_BATCH).changes);
+      }
+      return deleted;
+    });
   }
 
   recoverAfterRestart(now: string | number): void {
@@ -284,13 +499,20 @@ export class WorkLedgerStore {
 
   nextWakeDelayMs(now: string | number, checkQueued = true): number {
     const at = this.toMs(now);
-    if (checkQueued && this.db.prepare(`SELECT 1 FROM work_notifications WHERE status='queued' LIMIT 1`).get()) return 50;
+    if (checkQueued && this.db.prepare(`SELECT 1 FROM work_notifications n
+      LEFT JOIN work_notification_retries r ON r.notification_id=n.id
+      WHERE n.status='queued' AND (r.next_retry_at IS NULL OR r.next_retry_at<=?) LIMIT 1`).get(at)) return 50;
     let earliest: number | undefined;
     const consider = (candidate: unknown) => {
       if (candidate == null) return;
       const value = Number(candidate);
       if (Number.isFinite(value)) earliest = earliest === undefined ? value : Math.min(earliest, value);
     };
+    if (checkQueued) {
+      consider(this.db.prepare(`SELECT MIN(r.next_retry_at) AS at FROM work_notifications n
+        JOIN work_notification_retries r ON r.notification_id=n.id
+        WHERE n.status='queued' AND r.next_retry_at>?`).get(at)?.at);
+    }
     consider(this.db.prepare(`SELECT MIN(remind_at) AS at FROM work_items WHERE kind='reminder' AND status='scheduled'`).get()?.at);
     consider(this.db.prepare(`SELECT MIN(lease_until) AS at FROM work_notifications WHERE status='sending'`).get()?.at);
     consider(this.db.prepare(`SELECT MIN(lease_until) AS at FROM work_attempts WHERE status='running'`).get()?.at);
@@ -298,9 +520,15 @@ export class WorkLedgerStore {
   }
 
   private validateInput(input: ReminderInput): void {
-    if (!input || typeof input !== 'object' || Object.keys(input).sort().join(',') !== 'goal,key,remindAt,timezone') throw new MemoryError('提醒参数无效。');
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new MemoryError('提醒参数无效。');
+    const keys = Object.keys(input);
+    const allowed = new Set(['key', 'goal', 'remindAt', 'timezone', 'recurrence']);
+    if (keys.some(k => !allowed.has(k)) || !('key' in input && 'goal' in input && 'remindAt' in input && 'timezone' in input)) {
+      throw new MemoryError('提醒参数无效。');
+    }
     if (typeof input.key!=='string'||!input.key.trim()||input.key.length>128 || typeof input.goal!=='string'||!input.goal.trim()||input.goal.trim().length>MAX_GOAL
       || typeof input.remindAt!=='string'||input.remindAt.length>64||input.timezone!=='Asia/Shanghai') throw new MemoryError('提醒参数无效或超出长度限制。');
+    if (input.recurrence !== undefined && !VALID_RECURRENCES.has(input.recurrence)) throw new MemoryError('提醒周期无效。');
   }
   private source(conversationId: string, messageId: string): {personId:string;actorId:string;route:ChannelRoute} {
     const row=this.db.prepare(`SELECT m.actor_id,a.kind,ap.person_id,r.channel,r.account,r.external_chat_id,r.room_type
@@ -338,11 +566,17 @@ export class WorkLedgerStore {
       &&Number.isFinite(Date.parse(value));
   }
   private visibleInSource(queryRoute:ChannelRoute,workRoute:ChannelRoute):boolean {
-    return queryRoute.roomType==='private'&&workRoute.roomType==='private' || routeKey(queryRoute)===routeKey(workRoute);
+    return queryRoute.roomType==='private' || routeKey(queryRoute)===routeKey(workRoute);
+  }
+  private getRecurrence(workId: string): ReminderRecurrence {
+    const row = this.db.prepare('SELECT recurrence FROM work_reminder_rules WHERE work_id=?').get(workId);
+    return (row && VALID_RECURRENCES.has(row.recurrence as ReminderRecurrence) ? row.recurrence : 'once') as ReminderRecurrence;
   }
   private getWork(id:string):WorkItem { const row=this.db.prepare('SELECT * FROM work_items WHERE id=?').get(id); if(!row) throw new MemoryError('提醒不存在。'); return this.mapWork(row); }
-  private inputHash(owner:string,goal:string,remindAt:number,timezone:string,routeJson:string):string {
-    return createHash('sha256').update(JSON.stringify([owner,goal,remindAt,timezone,routeKey(JSON.parse(routeJson) as ChannelRoute)])).digest('hex');
+  private inputHash(owner:string,goal:string,remindAt:number,timezone:string,routeJson:string,recurrence:ReminderRecurrence='once'):string {
+    const parts = [owner,goal,remindAt,timezone,routeKey(JSON.parse(routeJson) as ChannelRoute)];
+    if (recurrence !== 'once') parts.push(recurrence);
+    return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
   }
   private getNotification(id:string):WorkNotification {
     const r=this.db.prepare(`SELECT n.*,w.remind_at,a.external_user_id AS sender_id FROM work_notifications n
@@ -352,8 +586,12 @@ export class WorkLedgerStore {
       senderId:String(r.sender_id),remindAt:iso(Number(r.remind_at)),status:r.status as WorkNotification['status']};
   }
   private mapWork(r:Record<string,unknown>):WorkItem {
-    const notification=this.db.prepare('SELECT status FROM work_notifications WHERE work_id=? ORDER BY event_seq DESC LIMIT 1').get(String(r.id));
-    return {id:String(r.id),ownerPersonId:String(r.owner_person_id),kind:'reminder',goal:String(r.goal),originMessageId:String(r.origin_message_id),sourceConversationId:String(r.source_conversation_id),sourceRoute:JSON.parse(String(r.source_route_json)) as ChannelRoute,status:r.status as WorkItem['status'],version:Number(r.version),remindAt:iso(Number(r.remind_at)),timezone:'Asia/Shanghai',createdAt:iso(Number(r.created_at)),updatedAt:iso(Number(r.updated_at)),
+    const id = String(r.id);
+    const status = r.status as WorkItem['status'];
+    const notification = (status === 'completed' || status === 'cancelled')
+      ? this.db.prepare('SELECT status FROM work_notifications WHERE work_id=? ORDER BY event_seq DESC LIMIT 1').get(id)
+      : undefined;
+    return {id,ownerPersonId:String(r.owner_person_id),kind:'reminder',goal:String(r.goal),originMessageId:String(r.origin_message_id),sourceConversationId:String(r.source_conversation_id),sourceRoute:JSON.parse(String(r.source_route_json)) as ChannelRoute,status,version:Number(r.version),remindAt:iso(Number(r.remind_at)),timezone:'Asia/Shanghai',recurrence:this.getRecurrence(id),createdAt:iso(Number(r.created_at)),updatedAt:iso(Number(r.updated_at)),
       ...(notification?{notificationStatus:notification.status as WorkNotification['status']}:{})};
   }
 }

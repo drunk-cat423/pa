@@ -38,6 +38,7 @@ export class ResearchService {
   private runtime: ConversationRuntime | undefined;
   private fatal?: unknown;
   private activeTask: string | undefined;
+  private cancellingTaskId: string | undefined;
   constructor(private readonly config: PaConfig, private readonly routes: readonly ChannelRoute[],
     private readonly send: (message: OutboundMessage, shouldSend?: () => boolean) => Promise<DeliveryResult>, private readonly onError: () => void,
     private readonly mayRun: () => boolean = () => true) {
@@ -90,6 +91,15 @@ export class ResearchService {
         const { id } = params as { id: string };
         const result = store.archive(conversationId, sourceMessageId, { ids: [id], reason: '用户通过聊天要求从研究清单移除任务。' });
         return { ...result, archived: true, materialsRetained: true, reportsRetained: true };
+      }
+      case 'cancel_research': {
+        const { id } = params as { id: string };
+        const result = store.cancel(conversationId, sourceMessageId, id);
+        if (result.cancelled && result.wasRunning && this.activeTask === id) {
+          this.cancellingTaskId = id;
+          void this.runtime?.abort().catch(() => {});
+        }
+        return result;
       }
       case 'continue_research': {
         const task = store.retry(conversationId, sourceMessageId, params as ContinueResearchInput);
@@ -169,6 +179,8 @@ export class ResearchService {
     let current = { modelCalls: 0, toolCalls: 0, searchCalls: 0 };
     let persistenceFailed = false;
     let activeCycle: number | undefined;
+    let cancelledByUser = false;
+    const isCancelled = () => this.cancellingTaskId === task.id || persist(() => store.isCancelled(task.id, task.attempt));
     const persist = <T>(operation: () => T): T => {
       try { return operation(); } catch (error) { persistenceFailed = !(error instanceof MemoryError); throw error; }
     };
@@ -192,6 +204,7 @@ export class ResearchService {
       while (current.modelCalls < budget.maxModelCalls) {
         if (this.fatal) throw this.fatal;
         if (this.closed) throw new RequestError('研究服务正在关闭。', 'cancelled');
+        if (isCancelled()) throw new RequestError('用户已取消研究任务。', 'cancelled');
         const workflow = persist(() => store.workflow.load(task.id));
         const lightweight = workflow.plan?.version === 2;
         if (workflow.plan && workflow.sections.every(section => section.status === 'approved')) break;
@@ -311,7 +324,9 @@ export class ResearchService {
             } });
           if (this.fatal) throw this.fatal;
           if (this.closed) throw new RequestError('研究服务正在关闭。', 'cancelled');
+          if (isCancelled()) throw new RequestError('用户已取消研究任务。', 'cancelled');
           const output = await this.runtime.prompt(JSON.stringify(input), { runId: randomUUID(), taskId: task.id, conversationId: task.conversationId });
+          if (isCancelled()) throw new RequestError('用户已取消研究任务。', 'cancelled');
           persist(() => store.checkpoint(task.id, task.attempt, { ...current, evidence: { tool: phase === 'collect' ? 'collection_note' : 'report_draft',
             input: { attempt: task.attempt, cycle, phase, sectionId: section?.id, stopReason,
               truncated: stopReason === 'length', storedExcerpt: Buffer.byteLength(output) > 90_000 }, result: boundedText(output, 90_000) } }));
@@ -351,6 +366,7 @@ export class ResearchService {
       }
       if (this.fatal) throw this.fatal;
       if (this.closed) throw new RequestError('研究服务正在关闭。', 'cancelled');
+      if (isCancelled()) throw new RequestError('用户已取消研究任务。', 'cancelled');
       const workflow = persist(() => store.workflow.load(task.id));
       const lightweight = workflow.plan?.version === 2;
       const allEvidence = store.get(task.id)!.evidence;
@@ -375,17 +391,23 @@ export class ResearchService {
         : { status: 'blocked' as const, reason };
       persist(() => store.finish(task.id, task.attempt, report));
     } catch (error) {
+      const userCancelled = this.cancellingTaskId === task.id || store.isCancelled(task.id, task.attempt);
       if (persistenceFailed || this.fatal) throw error;
       if (activeCycle !== undefined) persist(() => store.workflow.failCycle(task.id, task.attempt, activeCycle!,
-        error instanceof MemoryError ? error.message : '调用未确认成功；不自动重复，需检查原始诊断。', !(error instanceof MemoryError)));
+        userCancelled ? '用户已取消研究任务。'
+          : error instanceof MemoryError ? error.message : '调用未确认成功；不自动重复，需检查原始诊断。', !(userCancelled || error instanceof MemoryError)));
+      if (userCancelled) cancelledByUser = true;
       // Unknown provider outcomes and invalid contracts stop this attempt, not a paid retry.
-      store.finish(task.id, task.attempt, { status: this.closed ? 'interrupted' : 'failed',
-        reason: this.closed ? '服务停止，执行已中断；不会自动重复模型调用。'
+      store.finish(task.id, task.attempt, { status: this.closed || userCancelled ? 'interrupted' : 'failed',
+        reason: userCancelled ? '用户已取消研究任务。'
+          : this.closed ? '服务停止，执行已中断；不会自动重复模型调用。'
           : error instanceof MemoryError ? error.message : '研究调用未成功完成；已有资料和调用记录已保留，需明确要求继续。' });
     } finally {
       fetchReader?.dispose();
+      if (this.cancellingTaskId === task.id) this.cancellingTaskId = undefined;
+      if (this.activeTask === task.id) this.activeTask = undefined;
     }
-    if (!this.closed && options.notify) this.wakeNotifications();
+    if (!this.closed && !cancelledByUser && options.notify) this.wakeNotifications();
   }
 
   private async notify(task: ResearchTaskMetadata): Promise<void> {
@@ -419,8 +441,14 @@ export class ResearchService {
       try { return !this.closed && !this.fatal && !this.store!.research.notificationObsolete(task.id,task.attempt); }
       catch (error) { stateFailed = true; stateError = error; throw error; }
     };
+    let file: { name: string; data: Buffer } | undefined;
+    if (process.env.PA_RESEARCH_AUTO_ATTACH_DM === 'true' && task.route.roomType === 'private'
+      && task.status === 'completed' && task.reportVersion !== undefined) {
+      const attachment = this.store!.research.reportTextAttachment(task.id, task.reportVersion);
+      if (attachment.data.length > 0 && attachment.data.length <= 512 * 1024) file = attachment;
+    }
     let result: DeliveryResult;
-    try { result = await this.send({ route: receipt.route, deliveryMode: 'active', text, plainText: true },shouldSend); }
+    try { result = await this.send({ route: receipt.route, deliveryMode: 'active', text, plainText: true, ...(file ? { file } : {}) },shouldSend); }
     catch { if (stateFailed) throw stateError; result = { status: 'uncertain' }; }
     this.store!.research.finishDelivery(receipt.deliveryId, result.status,
       result.status === 'sent' ? result.externalMessageId : undefined, result.status === 'sent' ? result.referenceIndex : undefined);
