@@ -17,6 +17,7 @@ import { DocumentAssets, DocumentAssetError, type PreparedDocument, type SavedDo
 import { ResearchService } from './research-service.js';
 import {ReminderService} from './reminder-service.js';
 import {TrendingService} from './trending-service.js';
+import { BriefingService } from './briefing-service.js';
 import { codexOwnerKey, codexPrivateOwner, findTaskPrivateOwner, readLegacyCodexHistory } from './codex-service.js';
 import { hasQQCoordinatorCutover, QQTaskRouter } from './task-coordinator/qq-router.js';
 import type { TaskTextGenerator } from './task-coordinator/execution-host.js';
@@ -37,6 +38,7 @@ export type HarnessResult = 'ignored' | 'observed' | 'duplicate' | 'budget_exhau
 const RESULT_COMMAND = /^\/result(?:\s+([0-9a-f-]+))?\s*$/i;
 const DOC_COMMAND = /^\/doc(?:\s+(.*))?$/i;
 const MAX_DOCUMENT_EXCERPT_CHARS = 8000;
+const BRIEFING_COMMAND = /^\/(?:briefing|晨报)\s*$/i;
 
 // Policy and budget live here, independent of the transport's platform protocol.
 export class ChannelHarness {
@@ -67,6 +69,7 @@ export class ChannelHarness {
   private readonly research?: ResearchService;
   private readonly reminders: ReminderService;
   private readonly trending?: TrendingService;
+  private readonly briefing: BriefingService;
   private readonly coordinator?: QQTaskRouter;
 
   constructor(private readonly config: PaConfig, private readonly routes: ChannelRoute[],
@@ -110,6 +113,23 @@ export class ChannelHarness {
         return this.started&&this.runAllowed()&&!this.closed&&!this.fatal&&room?.persistenceStatus().status==='ready';
       }),(route,operation)=>this.output(route,operation),message=>this.transport.send(message),
       error=>{this.fatal=error;this.onTaskError?.();}, {}, () => this.started && this.runAllowed());
+    this.briefing = new BriefingService(
+      config,
+      routes,
+      () => this.routes.filter(route => {
+        const key = channelConversationKey(route), room = this.conversations.get(key);
+        return this.started && this.runAllowed() && !this.closed && !this.fatal && room?.persistenceStatus().status === 'ready';
+      }),
+      (route, operation) => this.output(route, operation),
+      message => this.transport.send(message),
+      error => { this.fatal = error; this.onTaskError?.(); },
+      {
+        onDelivered: (route, summaryText, externalMessageId, referenceIndex) => {
+          this.conversations.get(channelConversationKey(route))?.recordSystemNotice(summaryText, externalMessageId, referenceIndex);
+        },
+      },
+      () => this.started && this.runAllowed(),
+    );
     if (config.research?.enabled) this.research = new ResearchService(config, routes,
       (message, shouldSend) => this.output(message.route, () => this.closed || (shouldSend && !shouldSend())
         ? Promise.resolve({ status: 'rejected' as const }) : this.transport.send(message)),
@@ -123,6 +143,7 @@ export class ChannelHarness {
     ...(this.research ? { research: this.research.info() } : {}),
     reminders:this.reminders.info(),
     ...(this.trending?{trending:this.trending.info()}:{}),
+    briefing: this.briefing.info(),
     ...(this.coordinator ? { taskCoordinator: this.coordinator.info() } : {}),
     memory: [...this.conversations].map(([key, conversation]) => ({ conversation: key, ...conversation.memoryStatus() })) }; }
 
@@ -147,6 +168,7 @@ export class ChannelHarness {
       this.research?.prepare();
       this.reminders.prepare();
       this.trending?.prepare();
+      this.briefing.prepare();
     }
   }
 
@@ -160,6 +182,7 @@ export class ChannelHarness {
       if (!this.closed) this.research?.start();
       if (!this.closed) this.reminders.start();
       if (!this.closed) this.trending?.start();
+      if (!this.closed && this.config.briefing?.enabled) this.briefing.start();
     }
   }
 
@@ -394,7 +417,7 @@ export class ChannelHarness {
     }
     if (this.closed) return 'ignored';
     const memoryRequest = parseMemoryRequest(message.text);
-    const admission = conversation.admit(message, memoryRequest || RESULT_COMMAND.test(message.text) || DOC_COMMAND.test(message.text) ? 'memory' : 'chat');
+    const admission = conversation.admit(message, memoryRequest || RESULT_COMMAND.test(message.text) || DOC_COMMAND.test(message.text) || BRIEFING_COMMAND.test(message.text) ? 'memory' : 'chat');
     if (!admission) return 'duplicate';
     const {task} = admission;
     if (!task) return 'observed';
@@ -410,6 +433,7 @@ export class ChannelHarness {
     return Boolean(parseMemoryRequest(input.text)
       || RESULT_COMMAND.test(input.text)
       || (input.route.roomType === 'private' && DOC_COMMAND.test(input.text))
+      || BRIEFING_COMMAND.test(input.text)
       || this.coordinator?.isCommand(input));
   }
 
@@ -544,6 +568,26 @@ export class ChannelHarness {
       conversation.finishTask(taskId, 'completed', control.deliveryId);
       release();
       return this.deliver(conversation, message, control, 0, taskId);
+    }
+    if (BRIEFING_COMMAND.test(message.text)) {
+      if (message.route.roomType !== 'private') {
+        const control = conversation.control(message.text, { ...sender, modelInputText: message.text },
+          () => '晨报汇总仅支持在 QQ 私聊查看。');
+        conversation.finishTask(taskId, 'completed', control.deliveryId);
+        release();
+        return this.deliver(conversation, message, control, 0, taskId);
+      }
+      const generated = await this.briefing.generateNow(message.route);
+      const control = conversation.control(message.text, { ...sender, modelInputText: message.text },
+        () => generated.displayText);
+      conversation.finishTask(taskId, 'completed', control.deliveryId);
+      release();
+      const delivered = await this.deliver(conversation, message, control, 0, taskId);
+      if (delivered === 'sent') {
+        try { conversation.recordSystemNotice(generated.contextSummary); } catch {}
+        try { this.briefing.recordManual(message.route, generated, 'sent'); } catch {}
+      }
+      return delivered;
     }
     if (memoryRequest) {
       const operation = (source: MemorySource) => {
@@ -703,6 +747,7 @@ export class ChannelHarness {
     const researchClosing = this.research?.abort();
     const reminderClosing=this.reminders.close();
     const trendingClosing=this.trending?.close();
+    const briefingClosing = this.briefing.close();
     for (const [id,waiting] of this.waiters) if(this.busyRooms.get(waiting.key)!==id && this.busyControls.get(waiting.key)!==id) {
       waiting.resolve('ignored'); this.waiters.delete(id);
     }
@@ -717,6 +762,7 @@ export class ChannelHarness {
     await this.research?.close();
     await reminderClosing;
     await trendingClosing;
+    await briefingClosing;
     await Promise.allSettled(this.outputs.values());
     // An open operation already in progress may have completed after the first close pass.
     await Promise.all([...this.conversations.values()].map(conversation => conversation.close()));

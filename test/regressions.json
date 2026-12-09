@@ -662,6 +662,12 @@
       "name": "ChannelHarness end-to-end DM document inbox, /doc commands, group rejection, and error handling",
       "basis": "critical",
       "reason": "文档收件箱与 /doc 指令仅限 QQ 私聊，群聊必须拒绝，重放消息不得重复下载或将带鉴权 URL 落入任务表。"
+    },
+    {
+      "file": "test/briefing-service.test.mjs",
+      "name": "BriefingService 定时投递、2小时补发窗口、空闲零写事务与重启 uncertain 不重发",
+      "basis": "critical",
+      "reason": "统一晨报定时推送必须在2小时补发窗口内幂等投递、空闲轮询零写事务、重启不重发 uncertain，并将摘要注入后续对话上下文。"
     }
   ]
 }
