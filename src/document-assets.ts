@@ -4,10 +4,11 @@ import {
   linkSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, extname, join, parse, resolve, sep } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { inflateSync } from 'node:zlib';
 import type { PaConfig } from './config.js';
 import { memoryWords } from './memory-text.js';
+import { inImmediateTransaction, openWalDatabase } from './sqlite-utils.js';
 
 export const DOCUMENT_MAX_BYTES = 2 * 1024 * 1024;
 export const DOCUMENT_MAX_CHARS = 200_000;
@@ -699,11 +700,8 @@ export class DocumentAssets {
     this.initializeDir();
     return this.persist(() => {
       inspectPath(this.dbPath);
-      const db = new DatabaseSync(this.dbPath);
+      const db = openWalDatabase(this.dbPath, { mkdir: false });
       try {
-        db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL;');
-        const mode = db.prepare('PRAGMA journal_mode = WAL').get()?.journal_mode;
-        if (mode !== 'wal') fail('persistence');
         db.exec(`
           CREATE TABLE IF NOT EXISTS documents(
             doc_id TEXT PRIMARY KEY,
@@ -787,8 +785,7 @@ export class DocumentAssets {
     this.persist(() => {
       const txtPath = join(this.root, `${prepared.sha256}.txt`);
       immutableWrite(txtPath, Buffer.from(prepared.text, 'utf8'));
-      db.exec('BEGIN IMMEDIATE');
-      try {
+      inImmediateTransaction(db, () => {
         db.prepare(`
           INSERT INTO documents(doc_id, conversation_key, sender_id, file_name, ext, bytes, sha256, total_chars, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -797,11 +794,7 @@ export class DocumentAssets {
           INSERT INTO documents_fts(doc_id, conversation_key, file_name, tokens)
           VALUES (?, ?, ?, ?)
         `).run(docId, conversationKey, prepared.fileName, tokens);
-        db.exec('COMMIT');
-      } catch (error) {
-        try { db.exec('ROLLBACK'); } catch {}
-        throw error;
-      }
+      });
     });
 
     return {

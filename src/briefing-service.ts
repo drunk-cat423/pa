@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import type { PaConfig } from './config.js';
 import type { ChannelRoute, DeliveryResult, OutboundMessage } from './channel-types.js';
 import { DiagnosticPersistenceError } from './diagnostics.js';
@@ -12,6 +11,7 @@ import {
   type BriefingStatus,
 } from './briefing-store.js';
 import { beijingDate, routeKey, safeMentionText } from './channel-utils.js';
+import { tableColumns, tableExists, withReadOnlyDatabase } from './sqlite-utils.js';
 
 const DAY = 86_400_000;
 const OFFSET = 8 * 60 * 60_000;
@@ -52,26 +52,11 @@ function parseTimestampMs(value: unknown): number | undefined {
 }
 
 function withReadOnlyDb<T>(filePath: string, fallback: T, reader: (db: DatabaseSync) => T): T {
-  if (!existsSync(filePath)) return fallback;
-  let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(filePath, { readOnly: true });
-    return reader(db);
+    return withReadOnlyDatabase(filePath, reader) ?? fallback;
   } catch {
     return fallback;
-  } finally {
-    try { db?.close(); } catch {}
   }
-}
-
-function tableExists(db: DatabaseSync, name: string): boolean {
-  const row = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
-  return Boolean(row);
-}
-
-function tableColumns(db: DatabaseSync, name: string): Set<string> {
-  const rows = db.prepare(`PRAGMA table_info(${name})`).all() as Array<{ name: unknown }>;
-  return new Set(rows.map(row => String(row.name)));
 }
 
 export interface BriefingContent {

@@ -3,8 +3,8 @@ import { lstatSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { ChannelRoute, InboundMessage } from './channel-types.js';
+import { routeKey } from './channel-utils.js';
 
-const routeKey = (r: ChannelRoute) => JSON.stringify([r.channel, r.accountId, r.roomType, r.roomId]);
 export function readPublicationGate(path?: string): 'hold' | 'activate' | 'opening' | undefined {
   if (!path) return;
   try {

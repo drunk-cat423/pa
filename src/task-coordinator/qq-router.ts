@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { PaConfig } from '../config.js';
 import type { ChannelRoute, DeliveryResult, InboundMessage, OutboundMessage } from '../channel-types.js';
+import { routeKey, safeMentionText } from '../channel-utils.js';
 import type { TaskToolContext, TaskToolName } from '../codex-tools.js';
 import { codexOwnerKey } from '../codex-service.js';
 import type { HarnessPolicy } from '../harness-policy.js';
@@ -81,8 +82,6 @@ function businessError(error: unknown): MemoryError {
   return new MemoryError(explanations[error.code]);
 }
 
-function safeText(text: string): string { return text.replace(/<(?=\/?(?:qqbot-|@))/gi, '〈'); }
-
 function extractQuoteText(quote?: InboundMessage['quote']): string {
   if (!quote) return '';
   const parts: string[] = [];
@@ -157,7 +156,7 @@ export class QQTaskRouter {
   ) {
     this.owner = codexOwnerKey(binding);
     this.route = { ...binding.route };
-    this.roomKey = JSON.stringify([this.route.channel, this.route.accountId, this.route.roomType, this.route.roomId]);
+    this.roomKey = routeKey(this.route);
     this.senderId = binding.senderId;
     this.databasePath = join(config.dataDir, databaseName);
     this.configured = config.taskCoordinator?.enabled === true;
@@ -167,7 +166,7 @@ export class QQTaskRouter {
   info() { return { enabled: this.configured, failed: this.failed, executionFaults: this.executionFaults }; }
 
   matches(route: ChannelRoute): boolean {
-    return JSON.stringify([route.channel, route.accountId, route.roomType, route.roomId]) === this.roomKey;
+    return routeKey(route) === this.roomKey;
   }
 
   isCommand(message: InboundMessage): boolean {
@@ -452,7 +451,7 @@ export class QQTaskRouter {
         : []),
       ...(!this.configured && status.phase !== 'closed' ? ['后台执行当前已暂停。'] : []),
       ...(status.cancelRequestedAt !== undefined && status.phase !== 'closed' ? ['已请求取消，等待确认。'] : []),
-      ...(status.conclusion ? [[...safeText(status.conclusion.summary)].slice(0, 650).join('')] : []),
+      ...(status.conclusion ? [[...safeMentionText(status.conclusion.summary)].slice(0, 650).join('')] : []),
       ...(report ? ['自动通知' + label(report.status) + '。'
         + (report.status === 'rejected' || report.status === 'unknown' ? '可发 /task 重领 ' + this.displayId(status.taskId) + ' 重新发送。' : '')] : []),
       ...(files ? ['文件：' + files] : []),
@@ -475,7 +474,7 @@ export class QQTaskRouter {
     const items = this.store.listTasks(this.owner, limit);
     if (!items.length) return '当前还没有后台任务。';
     return items.map(item => {
-      const normalized = safeText(item.goal).replace(/\s+/g, ' ').trim();
+      const normalized = safeMentionText(item.goal).replace(/\s+/g, ' ').trim();
       const chars = [...normalized];
       const preview = chars.length > 40 ? chars.slice(0, 40).join('') + '…' : normalized;
       return `任务 ${this.displayId(item.taskId)}（第 ${item.headRevision} 版）· ${label(item.conclusionStatus ?? item.phase)} · ${preview}`;
@@ -512,7 +511,7 @@ export class QQTaskRouter {
       || part.route.roomKey !== this.roomKey || part.route.recipientKey !== this.senderId) return { status: 'rejected' as const };
     const body = part.body;
     const text = body.kind === 'text'
-      ? safeText(part.partNumber !== 1 ? body.text : body.text.replace(/^任务 ([0-9a-f-]{36})(（第 \d+ 版） · )([a-z_]+)(?=\n)/,
+      ? safeMentionText(part.partNumber !== 1 ? body.text : body.text.replace(/^任务 ([0-9a-f-]{36})(（第 \d+ 版） · )([a-z_]+)(?=\n)/,
         (_, id: string, version: string, status: string) => '任务 ' + this.displayId(id) + version + label(status)))
       : '';
     if (body.kind === 'artifact' && (body.artifact.format !== TASK_TEXT_RESULT_FORMAT || body.artifact.byteCount > 1024 * 1024
