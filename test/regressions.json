@@ -692,6 +692,24 @@
       "name": "CLI 参数解析支持 --help、--search 与子命令，且迁移重导出与 SCHEMA_VERSION 保持兼容",
       "basis": "critical",
       "reason": "保证拆分存储迁移与统一 CLI 后 SCHEMA_VERSION=33、自动记忆迁移重导出及 --search/--help 解析完全向后兼容。"
+    },
+    {
+      "file": "test/console-server.test.mjs",
+      "name": "只读控制台拒绝非回环地址监听并拦截非 GET/HEAD 请求",
+      "basis": "critical",
+      "reason": "只读 Web 控制台必须硬性限制仅本机回环地址监听且拒绝除 GET/HEAD 外的所有写请求，防止局域网暴露与未授权修改。"
+    },
+    {
+      "file": "test/console-server.test.mjs",
+      "name": "空目录或缺失目录返回 200 空数据且不在 dataDir 内创建任何文件，兼容旧版部分表结构",
+      "basis": "critical",
+      "reason": "控制台访问空目录、缺失目录或旧版数据库时不得写入或创建数据文件，保证严格只读边界。"
+    },
+    {
+      "file": "test/console-server.test.mjs",
+      "name": "多库联调验证所有 7 个只读 API、HTML 安全头与 XSS 转义、研究 ID 校验及 64 KiB 截断",
+      "basis": "critical",
+      "reason": "防止研究接口路径穿越或符号链接逃逸、防止数据库正文脚本注入前端 DOM、保证多库只读查询零写入且不泄露凭据。"
     }
   ]
 }

@@ -17,6 +17,7 @@
     "memory:jobs": "node --env-file-if-exists=.env dist/memory-jobs-cli.js",
     "memory:backfill": "node --env-file-if-exists=.env dist/memory-backfill-cli.js",
     "logs": "node --env-file-if-exists=.env dist/logs-cli.js",
+    "console": "node --env-file-if-exists=.env dist/console-cli.js",
     "verify:all": "npm run check && node scripts/repo-check.mjs all"
   },
   "dependencies": {
