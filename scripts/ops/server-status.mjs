@@ -1,6 +1,6 @@
 #!/opt/node-v24.15.0/bin/node
 // Read-only, dependency-free production status collection. Safe to pipe to remote Node.
-import { readFileSync, realpathSync, statfsSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statfsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
@@ -198,6 +198,146 @@ function serviceStatus(unit, findings, system) {
   return result;
 }
 
+const DOCUMENTS_QUOTA_BYTES = 536870912;
+
+function codexReadServiceStatus(findings, system) {
+  const raw = system.command('systemctl', [
+    'show',
+    'pa-codex-read.service',
+    '--property=LoadState,UnitFileState,ActiveState,SubState,MainPID,NRestarts',
+  ]);
+  if (raw === null) return { installed: false };
+  const props = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const at = line.indexOf('=');
+    if (at < 0) continue;
+    props[line.slice(0, at)] = line.slice(at + 1);
+  }
+  if (props.LoadState !== 'loaded') return { installed: false };
+  const result = {
+    installed: true,
+    LoadState: props.LoadState,
+    UnitFileState: props.UnitFileState ?? null,
+    ActiveState: props.ActiveState ?? null,
+    SubState: props.SubState ?? null,
+    MainPID: safeInt(props.MainPID),
+    NRestarts: safeInt(props.NRestarts),
+  };
+  if (props.LoadState === 'loaded' && props.UnitFileState === 'enabled' && props.ActiveState !== 'active') {
+    findings.push(finding('codex_read_inactive', 'attention', 'The enabled pa-codex-read.service is not active.', {
+      unit: 'pa-codex-read.service',
+      activeState: props.ActiveState ?? null,
+    }));
+  }
+  return result;
+}
+
+function briefingSummary(dataDir, statusFileBriefing, findings, now) {
+  const dbPath = join(dataDir, 'briefing.sqlite');
+  const dbExists = existsSync(dbPath);
+  if (!statusFileBriefing && !dbExists) return { status: 'not_configured' };
+  const result = {
+    status: 'ok',
+    ...(statusFileBriefing ? { runtime: statusFileBriefing } : {}),
+    latestDate: typeof statusFileBriefing?.latestDate === 'string' ? statusFileBriefing.latestDate : null,
+    latestStatus: typeof statusFileBriefing?.latestStatus === 'string' ? statusFileBriefing.latestStatus : null,
+    uncertain: 0,
+    rejected: 0,
+  };
+  if (!dbExists) return result;
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec('PRAGMA busy_timeout=3000');
+    db.exec('BEGIN');
+    const available = tableSet(db);
+    if (!available.has('briefing_editions')) {
+      db.exec('COMMIT');
+      return { ...result, status: 'unsupported' };
+    }
+    const cols = columns(db, 'briefing_editions');
+    if (!['date', 'status'].every(c => cols.has(c))) {
+      db.exec('COMMIT');
+      return { ...result, status: 'unsupported' };
+    }
+    const orderParts = [];
+    if (cols.has('manual')) orderParts.push('manual ASC');
+    orderParts.push('date DESC');
+    if (cols.has('updated_at')) orderParts.push('updated_at DESC');
+    else orderParts.push('rowid DESC');
+    const latest = db.prepare(`SELECT date, status FROM briefing_editions ORDER BY ${orderParts.join(', ')} LIMIT 1`).get();
+    if (latest) {
+      result.latestDate = latest.date == null ? null : String(latest.date);
+      result.latestStatus = latest.status == null ? null : String(latest.status);
+    }
+    if (cols.has('updated_at')) {
+      const cutoff = now - 24 * 3600000;
+      const rows = db.prepare("SELECT status, COUNT(*) AS n FROM briefing_editions WHERE status IN ('uncertain','rejected') AND updated_at >= ? GROUP BY status").all(cutoff);
+      for (const row of rows) {
+        if (row.status === 'uncertain') result.uncertain = Number(row.n);
+        if (row.status === 'rejected') result.rejected = Number(row.n);
+      }
+    }
+    db.exec('COMMIT');
+    if (result.uncertain > 0) {
+      findings.push(finding('briefing_delivery_uncertain', 'attention', 'Recent morning briefing delivery had an uncertain outcome.', { count: result.uncertain }));
+    }
+    if (result.rejected > 0) {
+      findings.push(finding('briefing_delivery_rejected', 'attention', 'Recent morning briefing delivery was rejected.', { count: result.rejected }));
+    }
+    return result;
+  } catch {
+    try { db?.exec('ROLLBACK'); } catch {}
+    return { ...result, status: 'unreadable' };
+  } finally {
+    try { db?.close(); } catch {}
+  }
+}
+
+function documentsSummary(dataDir, findings, quotaBytes = DOCUMENTS_QUOTA_BYTES) {
+  const docsDir = join(dataDir, 'documents');
+  let dirStat;
+  try { dirStat = lstatSync(docsDir); } catch { return { present: false, count: 0, totalBytes: 0, quotaBytes }; }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    return { present: false, count: 0, totalBytes: 0, quotaBytes };
+  }
+  let totalBytes = 0, fileCount = 0, entries = [];
+  try { entries = readdirSync(docsDir); } catch { entries = []; }
+  for (const name of entries) {
+    try {
+      const st = lstatSync(join(docsDir, name));
+      if (st.isFile() && !st.isSymbolicLink()) {
+        fileCount++;
+        totalBytes += st.size;
+      }
+    } catch {}
+  }
+  let count = 0;
+  const dbPath = join(docsDir, 'documents.sqlite');
+  let dbStat = null;
+  try { dbStat = lstatSync(dbPath); } catch {}
+  if (dbStat && dbStat.isFile() && !dbStat.isSymbolicLink()) {
+    let db;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      db.exec('PRAGMA busy_timeout=3000');
+      db.exec('BEGIN');
+      if (tableSet(db).has('documents')) {
+        count = Number(db.prepare('SELECT COUNT(*) AS n FROM documents').get().n);
+      }
+      db.exec('COMMIT');
+    } catch {
+      try { db?.exec('ROLLBACK'); } catch {}
+    } finally {
+      try { db?.close(); } catch {}
+    }
+  }
+  if (totalBytes >= quotaBytes) {
+    findings.push(finding('documents_quota_high', 'attention', 'Document storage usage has reached or exceeded the 512 MiB quota.', { totalBytes, quotaBytes }));
+  }
+  return { present: true, count, fileCount, totalBytes, quotaBytes };
+}
+
 function timerStatus(timer, service, findings, system) {
   const serviceRaw=system.command('systemctl',['show',service,'-p','Result','-p','ExecMainStatus','-p','ActiveState']);
   const timerRaw=system.command('systemctl',['show',timer,'-p','NextElapseUSecRealtime','-p','LastTriggerUSec','-p','ActiveState','-p','UnitFileState']);
@@ -251,6 +391,12 @@ function statusProjection(path, findings, expectedPid) {
     if(raw.research&&typeof raw.research==='object'&&typeof raw.research.failed==='boolean'){
       out.research={failed:raw.research.failed};if(raw.research.failed){findings.push(finding('research_worker_failed','attention','Research worker reports a failure.'));findings.push(finding('worker_failed','critical','The service status reports a worker failure.'));}
     } else findings.push(finding('status_research_unknown','attention','Research worker health is not present in the status file.'));
+    if (raw.briefing && typeof raw.briefing === 'object' && !Array.isArray(raw.briefing)) {
+      const projected = {};
+      for (const key of ['enabled','started','running','failed']) if (typeof raw.briefing[key] === 'boolean') projected[key] = raw.briefing[key];
+      for (const key of ['time','latestDate','latestStatus','nextDueAt']) if (typeof raw.briefing[key] === 'string') projected[key] = raw.briefing[key];
+      out.briefing = projected;
+    }
     if(Array.isArray(raw.persistence)) {
       out.persistence={status:raw.persistence.length&&raw.persistence.every(x=>x?.status==='ready')?'ready':'attention'};
       if(out.persistence.status!=='ready')findings.push(finding('session_persistence_attention','attention','SQLite session persistence is not ready.'));
@@ -463,13 +609,14 @@ function journalSummary(hours,findings,system,now) {
   }
 }
 
-export function collectStatus({dataDir='/var/lib/pa',current='/opt/pa/current',hours=24,expectedRelease=null,now=Date.now(),
+export function collectStatus({dataDir='/var/lib/pa',current='/opt/pa/current',hours=24,expectedRelease=null,now=Date.now(),documentsQuotaBytes=DOCUMENTS_QUOTA_BYTES,
   system={command,readText,statfs:statfsSync,journal:args=>execFileSync('journalctl',args,{encoding:'utf8',timeout:15000,maxBuffer:1024*1024,stdio:['ignore','pipe','ignore']})}}={}) {
   if(!Number.isInteger(hours)||hours<1||hours>168)throw new Error('invalid_hours');
   if(expectedRelease!==null&&!/^[a-fA-F0-9]{40}$/.test(expectedRelease))throw new Error('invalid_expected_release');
   dataDir=resolve(dataDir);current=resolve(current);
     const findings=[];const report={version:VERSION,collectedAt:new Date(now).toISOString(),windowHours:hours,ok:true,complete:true,status:'ok',findings:[],services:{},host:{},release:{},statusFile:{},database:{},diagnostics:{status:'unsupported'},journal:{status:'unsupported'},retention:{}};
   report.services.pa=serviceStatus('pa.service',findings,system);report.services.mihomo=serviceStatus('mihomo-pa.service',findings,system);
+  report.services.codexRead=codexReadServiceStatus(findings,system);
   for(const unit of ['pa','mihomo']){
     const service=report.services[unit],currentBytes=service.MemoryCurrent,high=service.MemoryHigh,max=service.MemoryMax;
     if(currentBytes===null||high===null&&max===null)findings.push(finding('service_memory_unknown','attention','A service memory usage limit is unknown.',{unit}));
@@ -510,6 +657,8 @@ export function collectStatus({dataDir='/var/lib/pa',current='/opt/pa/current',h
   report.retention['pa-retention.timer']=timerStatus('pa-retention.timer','pa-retention.service',findings,system);
   report.retention['pa-research-retention.timer']=timerStatus('pa-research-retention.timer','pa-research-retention.service',findings,system);
   report.diagnostics=diagnosticsSummary(join(dataDir,'diagnostics','index.sqlite'),hours,findings,now);
+  report.briefing=briefingSummary(dataDir,report.statusFile.briefing,findings,now);
+  report.documents=documentsSummary(dataDir,findings,documentsQuotaBytes);
   report.journal=journalSummary(hours,findings,system,now);
   report.findings=findings;report.ok=findings.length===0;
   report.complete=!findings.some(x=>['database_read_failed','schema_table_missing','schema_table_unsupported','schema_version_unexpected','diagnostics_unsupported','diagnostics_summary_truncated','diagnostics_malformed_rows','diagnostics_unclassified','memory_pipeline_unsupported','memory_job_lease_unknown','service_memory_unknown',
