@@ -46,3 +46,11 @@ export interface ResearchDelivery {
   route: ChannelRoute;
   reportId: string; version: number; file?: { name: string; data: Buffer }; text?: string;
 }
+export interface ResearchCancelResult {
+  id: string;
+  status: ResearchStatus;
+  cancelled: boolean;
+  cancelling?: boolean;
+  wasRunning?: boolean;
+  reason?: string;
+}

@@ -96,7 +96,7 @@ test('搜索及后续网页核验不附网址，单独读取网页仍保留来�
   assert.equal(pageRequests.length, 1);
   assert.equal(pageRequests[0].url, 'https://example.com/search-source');
   assert.equal(requests[0].tool_choice, 'auto');
-  const expectedTools = ['prepare_turn', 'read_history', 'web_search', 'web_fetch', 'create_reminder', 'list_reminders', 'get_reminder', 'cancel_reminder'].sort();
+  const expectedTools = ['prepare_turn', 'read_history', 'web_search', 'web_fetch', 'create_reminder', 'list_reminders', 'get_reminder', 'update_reminder', 'cancel_reminder'].sort();
   assert.deepEqual(planningRequests[0].tools.map(tool => tool.function.name).sort(), expectedTools);
   assert.deepEqual(requests[0].tools.map(tool => tool.function.name).sort(), expectedTools);
   assert.ok(nativeSearch[0].messages[0].content[0].text.endsWith('Perform a web search for the query: 与 example.com search-source 有关的资料'));

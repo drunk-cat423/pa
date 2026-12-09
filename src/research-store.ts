@@ -7,7 +7,7 @@ import { memoryWords } from './memory-text.js';
 import { MemoryError } from './memory-types.js';
 import { researchTargetContext, validateResearchTarget, type ResearchTargetContext } from './research-target.js';
 import { ResearchWorkflowStore } from './research-workflow-store.js';
-import type { ResearchBudget, ResearchDelivery, ResearchDeliveryStatus, ResearchEvidence, ResearchFinishInput,
+import type { ResearchBudget, ResearchCancelResult, ResearchDelivery, ResearchDeliveryStatus, ResearchEvidence, ResearchFinishInput,
   ResearchList, ResearchListParams, ResearchProgress, ResearchReadParams, ResearchReadResult, ResearchReport,
   ResearchStatus, ResearchTask, ResearchTaskMetadata, CreateResearchInput, ContinueResearchInput } from './research-types.js';
 export type * from './research-types.js';
@@ -86,6 +86,21 @@ export class ResearchStore {
   constructor(private readonly db: DatabaseSync, private readonly transaction: <T>(operation: () => T) => T, dataDir: string) {
     this.root = join(resolve(dataDir), 'research');
     this.workflow = new ResearchWorkflowStore(db,transaction,dataDir);
+    this.ensureExtensionTables();
+  }
+
+  private ensureExtensionTables(): void {
+    const baseReady = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_tasks'").get();
+    if (!baseReady) return;
+    const exists = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_task_cancellations'").get();
+    if (exists) return;
+    this.db.exec(`CREATE TABLE IF NOT EXISTS research_task_cancellations (
+      task_id TEXT PRIMARY KEY REFERENCES research_tasks(id),
+      attempt INTEGER NOT NULL,
+      source_message_id TEXT NOT NULL,
+      operator_person_id TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );`);
   }
 
   private hasRetentionRunsTable(): boolean {
@@ -242,6 +257,35 @@ export class ResearchStore {
     return Boolean(this.db.prepare('SELECT 1 FROM research_task_archives WHERE task_id=?').get(id));
   }
 
+  isCancelled(id: string, attempt: number): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM research_task_cancellations WHERE task_id=? AND attempt=?').get(id, attempt));
+  }
+
+  cancel(conversationId: string, sourceMessageId: string, id: string): ResearchCancelResult {
+    return this.transaction(() => {
+      const task = this.authorized(conversationId, sourceMessageId, id);
+      if (task.status === 'queued') {
+        const operator = this.identity(conversationId, sourceMessageId);
+        const at = timestamp(), reason = '用户已取消研究任务。';
+        this.db.prepare("UPDATE research_tasks SET status='interrupted',reason=?,updated_at=? WHERE id=? AND status='queued'").run(reason, at, id);
+        this.db.prepare("UPDATE research_attempts SET status='interrupted',reason=?,updated_at=? WHERE task_id=? AND attempt=? AND status='queued'").run(reason, at, id, task.attempt);
+        this.db.prepare(`INSERT INTO research_task_cancellations(task_id,attempt,source_message_id,operator_person_id,created_at) VALUES(?,?,?,?,?)
+          ON CONFLICT(task_id) DO UPDATE SET attempt=excluded.attempt,source_message_id=excluded.source_message_id,operator_person_id=excluded.operator_person_id,created_at=excluded.created_at`)
+          .run(id, task.attempt, sourceMessageId, operator.personId, at);
+        return { id, status: 'interrupted', cancelled: true, wasRunning: false };
+      }
+      if (task.status === 'running') {
+        const operator = this.identity(conversationId, sourceMessageId);
+        const at = timestamp();
+        this.db.prepare(`INSERT INTO research_task_cancellations(task_id,attempt,source_message_id,operator_person_id,created_at) VALUES(?,?,?,?,?)
+          ON CONFLICT(task_id) DO UPDATE SET attempt=excluded.attempt,source_message_id=excluded.source_message_id,operator_person_id=excluded.operator_person_id,created_at=excluded.created_at`)
+          .run(id, task.attempt, sourceMessageId, operator.personId, at);
+        return { id, status: 'running', cancelling: true, cancelled: true, wasRunning: true };
+      }
+      return { id, status: task.status, cancelled: false, reason: '任务已结束，无需取消。' };
+    });
+  }
+
   queued(conversationIds?: readonly string[]): ResearchTask[] {
     const ids = this.db.prepare(`SELECT id,conversation_id FROM research_tasks t WHERE status='queued'
       AND NOT EXISTS (SELECT 1 FROM research_task_archives ar WHERE ar.task_id=t.id) ORDER BY created_at,id`).all()
@@ -251,7 +295,9 @@ export class ResearchStore {
 
   pendingNotifications(conversationIds?: readonly string[]): ResearchTask[] {
     const rows = this.db.prepare(`SELECT t.id,t.conversation_id FROM research_tasks t
-      WHERE t.status NOT IN ('queued','running') AND NOT EXISTS (SELECT 1 FROM research_task_archives ar WHERE ar.task_id=t.id) AND NOT EXISTS (
+      WHERE t.status NOT IN ('queued','running') AND NOT EXISTS (SELECT 1 FROM research_task_archives ar WHERE ar.task_id=t.id)
+      AND NOT EXISTS (SELECT 1 FROM research_task_cancellations c WHERE c.task_id=t.id AND c.attempt=t.attempt)
+      AND NOT EXISTS (
         SELECT 1 FROM research_deliveries d WHERE d.task_id=t.id AND d.attempt=t.attempt AND d.kind='notice')
       ORDER BY t.updated_at,t.id`).all();
     return rows.filter(row => (!conversationIds || conversationIds.includes(String(row.conversation_id))) && !this.contentExpired(String(row.id)))
@@ -283,6 +329,7 @@ export class ResearchStore {
     const row = this.db.prepare(`SELECT t.id FROM research_tasks t JOIN conversations c ON c.id=t.conversation_id
       JOIN rooms r ON r.id=c.room_id WHERE t.status NOT IN ('queued','running') AND (${filter.sql})
       AND NOT EXISTS (SELECT 1 FROM research_task_archives ar WHERE ar.task_id=t.id)
+      AND NOT EXISTS (SELECT 1 FROM research_task_cancellations c WHERE c.task_id=t.id AND c.attempt=t.attempt)
       AND NOT EXISTS (SELECT 1 FROM research_deliveries d WHERE d.task_id=t.id AND d.attempt=t.attempt AND d.kind='notice')
       ${retention} ORDER BY t.updated_at,t.id LIMIT 1`).get(...filter.bindings);
     return row ? this.metadata(String(row.id)) : undefined;
@@ -292,7 +339,7 @@ export class ResearchStore {
     validId(id);
     const task = this.db.prepare('SELECT status,attempt FROM research_tasks WHERE id=?').get(id);
     return !task || Number(task.attempt) !== attempt || task.status === 'queued' || task.status === 'running'
-      || this.archived(id) || this.contentExpired(id);
+      || this.archived(id) || this.isCancelled(id, attempt) || this.contentExpired(id);
   }
 
   claim(id: string, budget: ResearchBudget, expectedAttempt?: number): ResearchTask | undefined {
@@ -305,7 +352,7 @@ export class ResearchStore {
     integer(budget.maxModelCalls,'研究模型次数',1,100); integer(budget.maxToolCalls,'研究工具次数',1,200); integer(budget.maxSearchCalls,'研究搜索次数',0,100);
     return this.transaction(() => {
       const task = this.metadata(id);
-      if (!task || task.status !== 'queued' || this.archived(id)
+      if (!task || task.status !== 'queued' || this.archived(id) || this.isCancelled(id, task.attempt)
         || (expectedAttempt !== undefined && task.attempt !== expectedAttempt)) return undefined;
       const at = timestamp();
       this.db.prepare("UPDATE research_attempts SET status='running',budget_json=?,updated_at=? WHERE task_id=? AND attempt=? AND status='queued'")
@@ -477,6 +524,15 @@ export class ResearchStore {
 
   report(id: string, version: number): ResearchReport {
     return this.transaction(() => this.reportSnapshot(id,version));
+  }
+
+  reportTextAttachment(id: string, version: number): { name: string; data: Buffer } {
+    return this.transaction(() => {
+      const report = this.reportSnapshot(id, version);
+      const data = this.readFile(id, version, 'txt');
+      if (digest(data) !== digest(report.markdown)) throw new Error('报告导出文件校验失败。');
+      return { name: `${id}-v${version}.txt`, data };
+    });
   }
 
   private contentExpired(id: string, path?: string): boolean {
