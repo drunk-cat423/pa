@@ -1,10 +1,9 @@
-import {mkdirSync} from 'node:fs';
-import {dirname} from 'node:path';
-import {DatabaseSync} from 'node:sqlite';
+import type {DatabaseSync} from 'node:sqlite';
 import type {ChannelRoute} from './channel-types.js';
 import type {TrendingSnapshot,TrendingDigest,TrendingGenerationProgress} from './trending-content.js';
 import {trendingDueAt,TRENDING_CATCHUP_MS} from './trending-schedule.js';
 import {beijingDate,routeKey} from './channel-utils.js';
+import {inImmediateTransaction,openWalDatabase} from './sqlite-utils.js';
 
 export type TrendingCode = 'collect_failed'|'collect_exhausted'|'generation_unknown'|'digest_invalid'|'delivery_uncertain'|'delivery_rejected'|'route_unavailable'|'expired'|'persistence_failed'|'internal_error';
 export interface TrendingEdition {
@@ -32,10 +31,7 @@ export class TrendingStore {
   constructor(path:string){
     let db:DatabaseSync|undefined;
     try {
-      mkdirSync(dirname(path),{recursive:true});db=new DatabaseSync(path);
-      db.exec(`PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;`);
-      const mode=db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode;
-      if(mode!=='wal')throw new Error('无法启用 SQLite WAL 日志模式。');
+      db=openWalDatabase(path);
       db.exec(`
         CREATE TABLE IF NOT EXISTS editions(id TEXT PRIMARY KEY,date TEXT NOT NULL,manual INTEGER NOT NULL,body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS parts(edition_id TEXT NOT NULL REFERENCES editions(id),route_key TEXT NOT NULL,
@@ -51,7 +47,7 @@ export class TrendingStore {
     }catch(error){db?.close();throw new TrendingPersistenceError(error);}
   }
   private safe<T>(operation:()=>T):T {try{return operation();}catch(error){throw new TrendingPersistenceError(error);}}
-  private transaction<T>(operation:()=>T):T {return this.safe(()=>{this.db.exec('BEGIN IMMEDIATE');try{const result=operation();this.db.exec('COMMIT');return result;}catch(error){this.db.exec('ROLLBACK');throw error;}});}
+  private transaction<T>(operation:()=>T):T {return this.safe(()=>inImmediateTransaction(this.db,operation));}
   get(id:string):TrendingEdition|undefined {return this.safe(()=>{const row=this.db.prepare('SELECT body FROM editions WHERE id=?').get(id);return row?JSON.parse(String(row.body)) as TrendingEdition:undefined;});}
   latest():TrendingEdition|undefined {return this.safe(()=>{const row=this.db.prepare('SELECT body FROM editions WHERE manual=0 ORDER BY date DESC LIMIT 1').get();return row?JSON.parse(String(row.body)) as TrendingEdition:undefined;});}
   create(edition:TrendingEdition):TrendingEdition {return this.transaction(()=>{this.db.prepare('INSERT OR IGNORE INTO editions VALUES(?,?,?,?)').run(edition.id,edition.date,Number(edition.manual),JSON.stringify(edition));return this.get(edition.id)!;});}

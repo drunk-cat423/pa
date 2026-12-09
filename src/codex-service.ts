@@ -3,6 +3,7 @@ import { get } from 'node:http';
 import type { ChannelRoute } from './channel-types.js';
 import type { HarnessPolicy } from './harness-policy.js';
 import { MemoryError } from './memory-types.js';
+import { routeKey, safeMentionText } from './channel-utils.js';
 
 interface CodexTask {
   id: string; revision: number; status: string; summary?: string; diff?: string;
@@ -11,7 +12,6 @@ type Binding = HarnessPolicy['ownerBindings'][number];
 class CodexResponseError extends MemoryError {
   constructor(message: string, readonly statusCode: number) { super(message); }
 }
-const routeKey = (route: ChannelRoute) => JSON.stringify([route.channel, route.accountId, route.roomType, route.roomId]);
 export const codexOwnerKey = (binding: Binding) => createHash('sha256').update(JSON.stringify([
   binding.route.channel, binding.route.accountId, binding.route.roomType, binding.route.roomId, binding.senderId,
 ])).digest('hex');
@@ -36,8 +36,7 @@ function validTask(value: unknown): CodexTask {
   }
   return t;
 }
-const safeText = (text: string) => text.replace(/<(?=\/?(?:qqbot-|@))/gi, '〈');
-const textLimit = (text: string, limit: number) => [...safeText(text)].slice(0, limit).join('');
+const textLimit = (text: string, limit: number) => [...safeMentionText(text)].slice(0, limit).join('');
 function resultText(task: CodexTask): string {
   // Older workers included fenced command output and patches in their final answer.
   const prose = (task.summary ?? '').replace(/^`{3,}[^\n]*\n[\s\S]*?(?:^`{3,}[^\n]*(?:\n|$)|(?![\s\S]))/gm, '')

@@ -722,6 +722,18 @@
       "name": "PA_PREPARE_MODEL routes prepare_turn to fast-prep, keeps answer on main model, enforces guards, and isolates token calibration",
       "basis": "critical",
       "reason": "PA_PREPARE_MODEL 快速准备阶段必须仅切 Call 1 线缆模型，主回答仍用 PA_MODEL 并执行安全护栏，且准备模型用量绝不能污染主模型 token 校准（含重启恢复）。"
+    },
+    {
+      "file": "test/sqlite-utils.test.mjs",
+      "name": "withReadOnlyDatabase 与 openReadOnlyDatabase 拒绝缺失文件、目录与符号链接且零创建并在异常时关闭句柄",
+      "basis": "critical",
+      "reason": "统一 SQLite 只读访问层必须拒绝符号链接与缺失路径且不创建空库，并在异常路径保证关闭句柄防止文件锁泄漏。"
+    },
+    {
+      "file": "test/sqlite-utils.test.mjs",
+      "name": "inImmediateTransaction 提交与异常回滚保持原子性，tableExists/tableColumns 安全校验表结构",
+      "basis": "critical",
+      "reason": "统一立即事务与表结构检查必须保证失败安全回滚并拒绝非法表名，防止辅助存储事务残留或异常崩溃。"
     }
   ]
 }

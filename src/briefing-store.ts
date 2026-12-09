@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { routeKey } from './channel-utils.js';
+import { inImmediateTransaction, openWalDatabase } from './sqlite-utils.js';
 
 export type BriefingStatus = 'pending' | 'sending' | 'sent' | 'uncertain' | 'rejected' | 'expired';
 
@@ -51,11 +50,7 @@ export class BriefingStore {
   constructor(path: string) {
     let db: DatabaseSync | undefined;
     try {
-      mkdirSync(dirname(path), { recursive: true });
-      db = new DatabaseSync(path);
-      db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;');
-      const mode = db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode;
-      if (mode !== 'wal') throw new Error('无法启用 SQLite WAL 日志模式。');
+      db = openWalDatabase(path);
       db.exec(`
         CREATE TABLE IF NOT EXISTS briefing_editions (
           id TEXT PRIMARY KEY,
@@ -90,19 +85,7 @@ export class BriefingStore {
   }
 
   private transaction<T>(operation: () => T): T {
-    return this.safe(() => {
-      this.db.exec('BEGIN IMMEDIATE');
-      try {
-        const result = operation();
-        this.db.exec('COMMIT');
-        return result;
-      } catch (error) {
-        if (this.db.isTransaction) {
-          try { this.db.exec('ROLLBACK'); } catch {}
-        }
-        throw error;
-      }
-    });
+    return this.safe(() => inImmediateTransaction(this.db, operation));
   }
 
   /** Fast no-op when no row was left mid-send; interrupted sends become uncertain and never retry. */

@@ -2,8 +2,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, parse, resolve, sep } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { normalizedInputTokens, validContextCalibration, type ContextCalibration } from './context-tokens.js';
+import {
+  inImmediateTransaction,
+  openReadOnlyDatabase,
+  openWalDatabase,
+  tableExists,
+  withReadOnlyDatabase,
+} from './sqlite-utils.js';
 
 export interface DiagnosticContext {
   traceId: string;
@@ -373,12 +380,13 @@ export class DiagnosticLog {
       } finally { existing.inUse = false; }
     }
     registerExitCleanup();
-    const database = new DatabaseSync(this.databasePath, { readOnly: !write });
+    const database = write
+      ? openWalDatabase(this.databasePath, { synchronous: 'NORMAL', busyTimeoutMs: 5000, foreignKeys: false, mkdir: false })
+      : openReadOnlyDatabase(this.databasePath, { busyTimeoutMs: 5000 });
+    if (!database) fail('诊断索引不是独立常规文件。');
     try {
       if (write) {
-        database.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
-        database.exec('BEGIN IMMEDIATE');
-        try {
+        return inImmediateTransaction(database, () => {
           const version = Number(database.prepare('PRAGMA user_version').get()?.user_version);
           const empty = version === 0 && Number(database.prepare("SELECT count(*) AS count FROM sqlite_master").get()?.count) === 0;
           if (version === 0 && (created || stat.size === 0 || empty)) {
@@ -401,7 +409,6 @@ export class DiagnosticLog {
               AND json_extract(record_json, '$.kind') = 'chat'
               AND json_extract(record_json, '$.usageSource') = 'sdk-normalized'`);
           const result = action(database);
-          database.exec('COMMIT');
           const entry: CachedDatabase = {
             db: database, readOnly: false, initialized: true,
             dev: stat.dev, ino: stat.ino, birthtimeMs: stat.birthtimeMs,
@@ -410,12 +417,8 @@ export class DiagnosticLog {
           openDatabases.set(dbKey, entry);
           this.trackEntry(dbKey, entry);
           return result;
-        } catch (error) {
-          try { database.exec('ROLLBACK'); } catch { /* preserve the original classified error */ }
-          throw error;
-        }
+        });
       } else {
-        database.exec('PRAGMA busy_timeout = 5000;');
         const version = Number(database.prepare('PRAGMA user_version').get()?.user_version);
         if (version !== VERSION) fail('诊断索引版本未知，已拒绝读取或迁移。');
         const result = action(database);
@@ -456,10 +459,8 @@ export class DiagnosticLog {
         if (!state.isFile() || state.nlink !== 1) fail('业务数据库附属路径无效，已拒绝读取诊断清理审计。');
       }
     }
-    const database = new DatabaseSync(databasePath, { readOnly: true });
-    try {
-      const hasTable = database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_retention_runs'").get();
-      if (!hasTable) return false;
+    return withReadOnlyDatabase(databasePath, database => {
+      if (!tableExists(database, 'research_retention_runs')) return false;
       const rows = database.prepare("SELECT plan_json FROM research_retention_runs WHERE status IN ('pending','done')").all();
       const expectedPath = `diagnostics/calls/${callId}/${name}.json`;
       for (const row of rows) {
@@ -475,7 +476,7 @@ export class DiagnosticLog {
         }
       }
       return false;
-    } finally { database.close(); }
+    }) ?? false;
   }
 
   private persistCall(database: DatabaseSync, record: DiagnosticCallRecord): void {
