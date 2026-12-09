@@ -1,4 +1,5 @@
 import { posix, resolve } from 'node:path';
+import { isCodexReadRefSpec } from './codex-read-project.js';
 import { bailianSearchEndpoint, type WebSearchConfig } from './web-search.js';
 import type { WebFetchConfig } from './web-fetch.js';
 import { parseWebFetchProxyUrl } from './web-fetch-proxy.js';
@@ -81,8 +82,8 @@ function readCodexRead(env: NodeJS.ProcessEnv): PaConfig['codexRead'] {
   }
   for (const [name, commit] of Object.entries(parsed)) {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name) || name === 'prototype' || Object.hasOwn(Object.prototype, name)
-      || typeof commit !== 'string' || !/^[0-9a-f]{40}$/.test(commit)) {
-      throw new Error('登记项目需要简短标识和完整的 40 位小写 Git 提交号。');
+      || typeof commit !== 'string' || !isCodexReadRefSpec(commit)) {
+      throw new Error('登记项目需要简短标识和完整的 40 位小写 Git 提交号、"*" 或 "branch:<分支名>"。');
     }
   }
   return { socketPath, projects: Object.freeze(parsed as Record<string, string>) };

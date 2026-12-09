@@ -6,11 +6,25 @@
 
 ## 两边如何登记项目
 
-1. 在项目准备机上选定经过审阅的提交，记录完整的 40 位 Git 提交号，明确允许交给 Codex 的普通 UTF-8 文本文件。只登记允许发送给模型供应商的内容。工作目录里未提交的修改不参与分析。
-2. 在只读服务主机上准备本地 Git 仓库。执行账号对仓库只读。项目名使用 1–64 位英文字母、数字、短横线和下划线。服务端项目登记文件是 JSON 数组，每项指定 `name`、本地绝对路径 `repository`、完整提交号 `commit`、文件列表 `files`。示例中的项目名为 `daily`，文件列表可为 `["src/report.ts","README.md"]`。维护者管理此文件，QQ 用户不能提供目录、Git 地址或文件清单。
+服务支持两种登记方式：**固定提交快照（`snapshot`）** 和 **受控分支只读工作树（`worktree`）**。两者都只读取 Git 提交对象中的受控文本文件；工作目录里未提交或未跟踪的修改永远不参与分析。
+
+### 方式一：固定提交快照（兼容旧配置）
+
+1. 在项目准备机上选定经过审阅的提交，记录完整的 40 位 Git 提交号，明确允许交给 Codex 的普通 UTF-8 文本文件。只登记允许发送给模型供应商的内容。
+2. 在只读服务主机上准备本地 Git 仓库。执行账号对仓库只读。项目名使用 1–64 位英文字母、数字、短横线和下划线。服务端项目登记文件是 JSON 数组，每项指定 `name`、本地绝对路径 `repository`、完整提交号 `commit`、文件列表 `files`（默认 `mode: "snapshot"`）。示例中的项目名为 `daily`，文件列表可为 `["src/report.ts","README.md"]`。维护者管理此文件，QQ 用户不能提供目录、Git 地址或文件清单。
 3. PA 端只配置项目名和对应提交号。例如 `PA_CODEX_READ_PROJECTS={"daily":"<完整提交号>"}`。保持 `PA_TASK_COORDINATOR_ENABLED=true`，并将 `PA_CODEX_READ_SOCKET` 指向新服务 socket。两边登记必须一致。切换登记版本前先处理在途任务并保留原提交，避免已接任务在派发时失去输入。
 
-服务按提交号读取 Git 中明确登记的文件。每个项目可以登记 1–32 个文件，每个文件最多 64 KiB，文件正文合计最多 192 KiB。需要分析的内容不在登记范围时，应由维护者先核对并更新清单。
+快照模式下，服务按提交号读取 Git 中明确登记的 1–32 个文件，单个文件最多 64 KiB，文件正文合计最多 192 KiB。
+
+### 方式二：动态分支与隔离只读工作树（`worktree`）
+
+当项目需要跟随主分支（如 `main`）最新已提交状态、又不想每次手动更新 40 位提交号时，可在服务端登记 `branch`：
+
+- 服务端字段：`name`、`repository`、`branch`（安全分支名，禁止 `..`、`//`、`@{`、`.lock` 或 `/` 结尾），可选 `mode`（默认为 `"worktree"`；若显式设为 `"snapshot"` 则仍须提供 `files`）、可选 `files`、可选路径前缀白名单 `allowedPaths`、数量上限 `maxFiles`（`1..512`，默认 `256`）和总字节上限 `maxTotalBytes`（`1024..8388608`，默认 `4 MiB`）。`commit` 与 `branch` 二选一，不能同时配置。
+- PA 端 `PA_CODEX_READ_PROJECTS` 支持三种引用格式：40 位小写提交号、`"branch:<分支名>"` 或 `"*"`（由服务端解析到该项目的受控分支尖端）。例如 `PA_CODEX_READ_PROJECTS={"daily":"branch:main"}` 或 `{"daily":"*"}`。
+- 接单冻结：服务端在 `POST /attempts` 收到请求时立即通过 `git rev-parse --verify refs/heads/<branch>^{commit}` 解析并冻结当前提交 `resolvedCommit` 存入 `attempts.resolved_commit`，并在 `202`/`GET /attempts/:key` 返回；后续分支推进不影响该笔已接任务的重放与核对，协调器会在任务摘要和 `result.md` 中写明实际冻结的提交号。
+- 隔离物化与敏感文件过滤：执行时使用 `git ls-tree -r -z` 枚举已提交的普通文件（`100644`/`100755`），自动跳过符号链接（`120000`）、子模块（`160000`）、二进制/含 NUL/非 UTF-8 文件、单文件超过 256 KiB 的文件，以及 `.env*`、`*secret*`、`*credential*`、`id_rsa*`、`id_ed25519*`、`auth.json`、`*.pem`、`*.key`、`*.p12`、`*.pfx`、`*.jks`、`*.sqlite*`、`*.db` 等敏感文件。仅将干净的文本文件写入不含 `.git` 的临时只读目录（POSIX 下文件 `0400`、目录 `0500`），通过 `--cd` 交给 Codex 只读沙盒读取，结束后恢复写权限并彻底清理。
+- 服务端提供 `GET /projects` 返回 `{ projects: [{ name, mode, commit?, branch? }] }`，绝不暴露宿主机 `repository` 路径。
 
 ## 独立进程
 

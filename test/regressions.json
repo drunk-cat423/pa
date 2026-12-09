@@ -668,6 +668,18 @@
       "name": "BriefingService 定时投递、2小时补发窗口、空闲零写事务与重启 uncertain 不重发",
       "basis": "critical",
       "reason": "统一晨报定时推送必须在2小时补发窗口内幂等投递、空闲轮询零写事务、重启不重发 uncertain，并将摘要注入后续对话上下文。"
+    },
+    {
+      "file": "test/codex-read-worktree.test.mjs",
+      "name": "service resolves branch refs, freezes commit across branch updates, excludes sensitive/symlink/binary files, and cleans readonly worktree",
+      "basis": "critical",
+      "reason": "动态分支模式必须在接单时冻结提交号并在隔离无 .git 只读目录中过滤敏感文件、符号链接、子模块及二进制文件，防止信息泄露和重放漂移。"
+    },
+    {
+      "file": "test/codex-read-worktree.test.mjs",
+      "name": "end-to-end adapter and QQ ChannelHarness dispatch dynamic branch:main and wildcard * with frozen resolvedCommit",
+      "basis": "critical",
+      "reason": "PA 端配置 branch:<分支名> 和 * 必须通过适配器与 QQ 路由完整透传并在摘要和产物中记录冻结提交号。"
     }
   ]
 }
