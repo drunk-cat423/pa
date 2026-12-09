@@ -734,6 +734,24 @@
       "name": "inImmediateTransaction 提交与异常回滚保持原子性，tableExists/tableColumns 安全校验表结构",
       "basis": "critical",
       "reason": "统一立即事务与表结构检查必须保证失败安全回滚并拒绝非法表名，防止辅助存储事务残留或异常崩溃。"
+    },
+    {
+      "file": "test/ops-deploy-and-storage.test.mjs",
+      "name": "server-status 向后兼容缺失 Batch 3 组件并准确检测晨报、文档配额与 codexRead 状态",
+      "basis": "critical",
+      "reason": "保障服务器只读巡检对未启用 Batch 3 模块向后兼容零误报，并在晨报投递异常、文档达配额或已启用 codexRead 停止时准确告警。"
+    },
+    {
+      "file": "test/ops-deploy-and-storage.test.mjs",
+      "name": "pa-storage 识别并安全清理过期孤立文档资产，保留数据库引用及宽限期内文件且拒绝符号链接",
+      "basis": "critical",
+      "reason": "清理过期孤立文档文件时不得误删 documents.sqlite 引用文件、宽限期内文件或数据库本体，并必须拒绝符号链接逃逸。"
+    },
+    {
+      "file": "test/ops-deploy-and-storage.test.mjs",
+      "name": "deploy-release 解析参数、校验和、脚本生成与 --dry-run 不泄露主机目标",
+      "basis": "critical",
+      "reason": "确保幂等发布脚本严格校验 SHA、校验和与远端发布门禁并在标准输出/错误日志中绝不泄露 SSH 目标或私有环境内容。"
     }
   ]
 }

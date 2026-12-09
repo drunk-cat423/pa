@@ -14,6 +14,9 @@ export const PRODUCTION_PATHS = Object.freeze({
 const SNAP_FILES = ['data.tar.gz', 'source.tar.gz', 'pa.env', 'pa.service'];
 const SHA = /^[0-9a-f]{40}$/;
 const BAK = /^pa\.sqlite\.v\d+\.[0-9a-f-]+\.bak$/;
+const DOC_ASSET_FILE = /^([0-9a-f]{64})\.(bin|txt)$/;
+const DEFAULT_DOCUMENTS_MAX_BYTES = 512 * 1024 * 1024;
+const DEFAULT_ORPHAN_GRACE_MS = 3_600_000;
 
 const fail = (message) => { throw new Error(message); };
 const exec = (bin, args) => {
@@ -170,7 +173,84 @@ async function releasePlan(paths, probe) {
   return { remove: releases.filter((r) => !keep.has(r.path)).map((r) => r.path), keep: [...keep], releases };
 }
 
-export async function planStorage({ paths = PRODUCTION_PATHS, probe = systemProbe } = {}) {
+export async function documentsPlan(paths = PRODUCTION_PATHS, options = {}) {
+  const quotaBytes = options.documentsMaxBytes ?? DEFAULT_DOCUMENTS_MAX_BYTES;
+  const orphanGraceMs = options.orphanGraceMs ?? DEFAULT_ORPHAN_GRACE_MS;
+  const now = options.now ?? Date.now();
+  if (!Number.isSafeInteger(quotaBytes) || quotaBytes < 0) fail('invalid documentsMaxBytes');
+  if (!Number.isSafeInteger(orphanGraceMs) || orphanGraceMs < 0) fail('invalid orphanGraceMs');
+
+  const docsDir = path.join(paths.data, 'documents');
+  const dirStat = await fs.lstat(docsDir).catch((error) => {
+    if (error.code === 'ENOENT') return null;
+    fail(`cannot inspect documents directory: ${docsDir}`);
+  });
+  if (!dirStat) {
+    return { present: false, totalBytes: 0, quotaBytes, overQuota: false, orphaned: [], delete: [], keep: [] };
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) fail(`documents must be a real directory: ${docsDir}`);
+
+  const dbPath = path.join(docsDir, 'documents.sqlite');
+  const dbStat = await fs.lstat(dbPath).catch((error) => {
+    if (error.code === 'ENOENT') return null;
+    fail(`cannot inspect documents database: ${dbPath}`);
+  });
+  const referenced = new Set();
+  if (dbStat) {
+    if (dbStat.isSymbolicLink() || !dbStat.isFile()) fail(`documents.sqlite must be a regular file: ${dbPath}`);
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout = 3000');
+      const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents'").get();
+      if (!hasTable) fail(`documents table missing in ${dbPath}`);
+      for (const row of db.prepare('SELECT DISTINCT sha256 FROM documents').all()) {
+        if (typeof row.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(row.sha256)) {
+          referenced.add(row.sha256.toLowerCase());
+        }
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  const entries = (await fs.readdir(docsDir)).sort();
+  let totalBytes = 0;
+  const orphaned = [];
+  const del = [];
+  const keep = [];
+  const cutoff = now - orphanGraceMs;
+  for (const name of entries) {
+    const filePath = path.join(docsDir, name);
+    const st = await fs.lstat(filePath).catch((error) => {
+      if (error.code === 'ENOENT') return null;
+      fail(`cannot inspect document file: ${filePath}`);
+    });
+    if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+    totalBytes += st.size;
+    const match = DOC_ASSET_FILE.exec(name);
+    if (!match) continue;
+    const sha = match[1];
+    if (!referenced.has(sha) && st.mtimeMs <= cutoff) {
+      orphaned.push(filePath);
+      del.push(filePath);
+    } else {
+      keep.push(filePath);
+    }
+  }
+
+  return {
+    present: true,
+    totalBytes,
+    quotaBytes,
+    overQuota: totalBytes >= quotaBytes,
+    orphaned,
+    delete: del,
+    keep,
+  };
+}
+
+export async function planStorage({ paths = PRODUCTION_PATHS, probe = systemProbe, now = Date.now(), documentsMaxBytes, orphanGraceMs } = {}) {
   await requireRealRoot(paths.snapshots);
   await requireRealRoot(paths.data);
   const { complete, ignored } = await listSnapshots(paths);
@@ -185,7 +265,14 @@ export async function planStorage({ paths = PRODUCTION_PATHS, probe = systemProb
     if (st.isFile() && !st.isSymbolicLink()) bakFiles.push({ path: p, mtime: st.mtimeMs });
   }
   bakFiles.sort((a, b) => b.mtime - a.mtime || a.path.localeCompare(b.path));
-  return { action: 'plan', snapshots: { keep: [...keepSnapshots], remove: removeSnapshots, ignored }, releases: { keep: rp.keep, remove: rp.remove }, migrationBackups: { keep: bakFiles.slice(0, 1).map((f) => f.path), remove: bakFiles.slice(1).map((f) => f.path) } };
+  const documents = await documentsPlan(paths, { now, documentsMaxBytes, orphanGraceMs });
+  return {
+    action: 'plan',
+    snapshots: { keep: [...keepSnapshots], remove: removeSnapshots, ignored },
+    releases: { keep: rp.keep, remove: rp.remove },
+    migrationBackups: { keep: bakFiles.slice(0, 1).map((f) => f.path), remove: bakFiles.slice(1).map((f) => f.path) },
+    documents,
+  };
 }
 
 async function verifyRootedTarget(root, target, original) {
@@ -196,16 +283,19 @@ async function verifyRootedTarget(root, target, original) {
   if (path.dirname(realTarget) !== realRoot) fail(`target outside real root: ${target}`);
 }
 
-export async function pruneStorage({ paths = PRODUCTION_PATHS, probe = systemProbe, apply = false } = {}) {
-  const plan = await planStorage({ paths, probe });
+export async function pruneStorage({ paths = PRODUCTION_PATHS, probe = systemProbe, apply = false, now = Date.now(), documentsMaxBytes, orphanGraceMs } = {}) {
+  const planNow = now;
+  const plan = await planStorage({ paths, probe, now: planNow, documentsMaxBytes, orphanGraceMs });
   if (!apply) return plan;
   if (plan.snapshots.keep.length === 0) fail('no verified completed snapshot is available');
   const currentBefore = await fs.realpath(paths.current);
   const saved = new Map();
+  const docsRoot = path.join(paths.data, 'documents');
   const targets = [
     ...plan.snapshots.remove.map((p) => [paths.snapshots, p, 'dir']),
     ...plan.releases.remove.map((p) => [paths.releases, p, 'dir']),
     ...plan.migrationBackups.remove.map((p) => [paths.data, p, 'file']),
+    ...plan.documents.delete.map((p) => [docsRoot, p, 'file']),
   ];
   for (const [root, target, kind] of targets) {
     if (!directChild(root, target)) fail(`target outside root: ${target}`);
@@ -219,21 +309,30 @@ export async function pruneStorage({ paths = PRODUCTION_PATHS, probe = systemPro
   const health = await probe.health();
   if (health.activeState !== 'active' || health.subState !== 'running' || !Number.isInteger(health.mainPid) || health.mainPid < 1 || !await probe.pidRunning(health.mainPid)) fail('PA service is not active/running with a valid MainPID');
   if (path.resolve(await probe.cwd(health.mainPid)) !== path.resolve(currentBefore)) fail('PA MainPID cwd is not current');
-  const refreshed = await planStorage({ paths, probe });
+  const refreshed = await planStorage({ paths, probe, now: planNow, documentsMaxBytes, orphanGraceMs });
   if (JSON.stringify(refreshed) !== JSON.stringify(plan)) fail('storage state changed after planning');
   for (const [root, target] of targets) {
     const original = saved.get(target);
     if (original.kind === 'dir') await verifyRootedTarget(root, target, original);
     else {
-      const now = await fs.lstat(target);
-      if (!now.isFile() || now.isSymbolicLink() || now.dev !== original.dev || now.ino !== original.ino || path.dirname(await fs.realpath(target)) !== await fs.realpath(root)) fail(`target changed: ${target}`);
+      const st = await fs.lstat(target);
+      if (!st.isFile() || st.isSymbolicLink() || st.dev !== original.dev || st.ino !== original.ino || path.dirname(await fs.realpath(target)) !== await fs.realpath(root)) fail(`target changed: ${target}`);
     }
   }
   for (const [root, target] of targets) {
     if (saved.get(target).kind === 'dir') await fs.rm(target, { recursive: true, force: false });
     else await fs.unlink(target);
   }
-  return { action: 'prune', deleted: targets.map(([, p]) => p), counts: { snapshots: plan.snapshots.remove.length, releases: plan.releases.remove.length, migrationBackups: plan.migrationBackups.remove.length } };
+  return {
+    action: 'prune',
+    deleted: targets.map(([, p]) => p),
+    counts: {
+      snapshots: plan.snapshots.remove.length,
+      releases: plan.releases.remove.length,
+      migrationBackups: plan.migrationBackups.remove.length,
+      documents: plan.documents.delete.length,
+    },
+  };
 }
 
 const systemProbe = {
