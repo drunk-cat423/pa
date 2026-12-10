@@ -6,7 +6,7 @@
 
 本轮恢复边界与已确认问题见 [健壮性审查](robustness-review.md)。工具拒绝允许在原预算内修正，不能与持久化损坏、权限绕过或未知收费调用混为一类。
 
-搜索短锁、研究计算/通知分离、增量SQL、图片与估算复用及初始化核验的边界见[效率修复](efficiency.md)。它们不改变两阶段和完整历史，也不代表已验证线上模型节费。
+搜索短锁、研究计算/通知分离、增量SQL、图片与估算复用及初始化核验的边界见[效率修复](efficiency.md)。它们保持完整业务历史与单阶段按需工具循环，也不代表已验证线上模型节费。
 
 AI设定与个人偏好的纳入范围、模式与性格的关系及隔离回放边界见[画像归属与交流表达](profile-behavior.md)。
 
@@ -17,9 +17,15 @@ AI设定与个人偏好的纳入范围、模式与性格的关系及隔离回放
 | src/config.ts | 聊天与后台调用预算，不读取其他应用凭据 |
 | src/runtime.ts | 受限 Pi 会话、独立 ModelRuntime 工厂、最终输入容量估算、公开 API 重建投影 |
 | src/context-tokens.ts | 成功SDK输入用量校准、字段与正文细分指纹、旧样本核验升级、缓存统计校验及新增内容保守估算 |
-| src/store.ts | schema v33、原文/run/投递、独立失败回执、长回答文档与页面引用、显式记忆、迁移备份、去重和上下文水位 |
-| src/context-people.ts / src/answer-grounding.ts | 稳定人物展示标签、真人经历来源与有界归属核验，标签不用于鉴权 |
-| src/session-integrity.ts / src/session-integrity-store.ts | 已退出产品启动与调度的旧 Pi 离线审计工具，保留历史表和文件 |
+| src/sqlite-utils.ts / src/migrations/store-migrations.ts | 统一 WAL/只读/事务/BUSY 重试封装与 Schema v34 迁移表定义 |
+| src/store.ts | schema v34、原文/run/投递、独立失败回执、旧长回答回退读取、显式记忆、迁移备份、去重和上下文水位 |
+| src/context-people.ts | 稳定人物展示标签（`speakerLabel` / `replyToLabel` / `personLabel`），标签不用于鉴权 |
+| src/session-integrity.ts / src/session-integrity-store.ts | schema v34 已卸载热路径触发器的旧 Pi 离线审计模块，保留历史表只读兼容 |
+| src/briefing-service.ts / src/briefing-store.ts | 每日晨报（默认 09:00）只读聚合三端数据与手动 `/briefing` 入口 |
+| src/document-assets.ts | 私聊文档附件提取（.txt/.md/.pdf）与 `/doc` 分页检索 |
+| src/trending-*.ts | GitHub Trending 日报采集、AI 总结、08:50 定时推群与纯文本降级 |
+| src/web-search.ts / src/web-fetch*.ts | 按需联网搜索与宽容公网网页抓取（安全重定向/解码/隐藏节点防注入/代理 IPv4 回退） |
+| src/console-server.ts / src/console-data*.ts | 本机回环只读 Web 控制台（按内存/运维拆分子模块，原生 `json_extract` 统计指标） |
 | src/reminder-tools.ts / src/reminder-service.ts / src/work-ledger-store.ts | 本人一次性提醒工具、持久到期台账、原会话主动通知、取消与未知投递隔离 |
 | src/research-tools.ts / src/research-service.ts | 模型研究工具、独立后台Pi循环、次数预算、受阻/恢复和正式报告投递 |
 | src/research-store.ts / src/research-types.ts | 研究台账、北京时间统计、报告FTS、不可变版本文件、批次证据与投递幂等 |
@@ -46,7 +52,7 @@ AI设定与个人偏好的纳入范围、模式与性格的关系及隔离回放
 
 Pi 的默认自动压缩仍关闭。应用把版本化摘要和消息投影通过公开 API 接入 Pi，原文保持独立。SQLite 是业务状态的唯一真相，Pi 使用内存会话，不再要求旧 JSONL 与业务数据双重核对。聊天重启不自动重发未知结果；后台整理依据持久批次和检查点重试。
 
-QQ 回答使用原生 Markdown；长回答按 UTF-8 字节限制自动切段并连续发送。同房间投递串行，逐段确认；不确定或拒绝回执会停止余下部分，重启不自动重发。`/result` 显式领取完整结果，不调用模型。确认的分段保留消息 ID 与引用索引，引用按准确的房间和来源映射解析。旧分页文档与页面回执仍可读取，但当前 harness 不生成分页数据，也不响应 `/page`。
+QQ 回答使用原生 Markdown；长回答按 UTF-8 字节限制自动切段并连续发送，Markdown 被拒时先清洗为纯文本并递增序号降级发送（不重试 `uncertain`）。同房间投递串行，逐段确认，超被动 5 槽/300s 窗口时保护月度主动额度并导流 `/result [任务号] [批次]` 领取完整正文。支持 `/help`、`/research`（`/研究`）、`/result`、`/doc`、`/briefing` 与 `/memory` 等快捷指令，只读快指令不阻塞于运行中 LLM。旧分页文档与 `answer_documents` 存量记录仍可读取，当前新投递不再写入第三份冗余拷贝。
 
 ## 检查
 
@@ -63,9 +69,9 @@ node scripts/repo-check.mjs all
 
 ## 当前完成与后续边界
 
-当前包含统一对话准备、两条记忆流水线、单人物增量提案与独立组件恢复，以及 SQLite 驱动的渠道调度，参考 [记忆](memory.md)、[存储](storage.md)、[循环协议](design/companion-tool-loop.md) 与 [启动和调度](startup-and-scheduling.md)。迁移保持原文、旧版本、冻结任务和审计；旧冻结协议与新任务分开处理。生产积压属于运行状态，应按诊断和任务库核对，不将某次维护的批次数写成当前系统事实。
+当前包含单阶段按需工具循环、两条记忆流水线、单人物增量提案与独立组件恢复，以及 SQLite 驱动的渠道调度，参考 [记忆](memory.md)、[存储](storage.md)、[循环协议](design/companion-tool-loop.md) 与 [启动和调度](startup-and-scheduling.md)。迁移保持原文、旧版本、冻结任务和审计；旧冻结协议与新任务分开处理。生产积压属于运行状态，应按诊断和任务库核对，不将某次维护的批次数写成当前系统事实。
 
-src/turn-plan.ts集中管理intent/mode/updates协议及三种回答提示；channel harness传可信policy启用prepare_turn，画像作为软参考不反复复述。一般渠道对话含准备和回答两次模型请求，网络/历史续轮计入相同上限。真实模型的意图、自然表达与语义检索质量尚需按授权联调，当前不宣称已经改善线上聊天质量。
+`src/turn-plan.ts` 集中管理可选 `save_memory` 更新项校验及三种回答提示；channel harness 传入可信 policy 启用按需 `save_memory` 与工具集，画像作为软参考不反复复述。普通渠道聊天/问答 **1 次模型调用直出**，仅需保存记忆/规则或联网/历史查询时才调用对应工具并计入同一轮调用上限（提醒/研究/任务工具成功后不再强制早退，允许继续处理同一消息中的后续诉求）。真实模型的意图、自然表达与语义检索质量尚需按授权联调，当前不宣称已经改善线上聊天质量。
 
 后台每次启动的调用上限由操作者明确设置。轻量自我画像已接入：所有成员的明确建议先保存并注入，再随记忆批次归档；没有独立关系模式、好感度或人格审批流程。Telegram、长回答合并转发和主动插话未在本次实现中。独立群情报摘要、人物 FTS/向量和删除功能已按用户决定排除；群聊/私聊的会话压缩摘要用于承接连续对话。
 

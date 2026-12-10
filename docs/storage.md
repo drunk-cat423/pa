@@ -2,6 +2,12 @@
 
 SQLite pa.sqlite 保存权威原文、消息来源、运行和投递状态，以及记忆派生数据。Pi 使用内存会话，新执行不写 session.jsonl、不登记 entry ID；原始模型响应、工具过程和完整最终答复证据保存在 diagnostics，按run和输入关联用于诊断与有限恢复。聊天原文不被压缩摘要覆盖。旧JSONL、旧关联列、旧纠正表和审计仍保留，但不参与新聊天/新压缩的准入；以下schema段落用于解释历史数据结构，不表示恢复旧运行行为。
 
+## schema v34：卸载 SessionIntegrity 触发器与停写 answer_documents 冗余
+
+- **卸载死触发器**：`v34` 迁移与新库初始化不再在 `messages` 和 `agent_runs` 上安装 6 个 `session_integrity_*` 触发器，仅安全执行 `DROP TRIGGER IF EXISTS`；历史账本表（`session_integrity`、`session_integrity_sweeps`、`session_integrity_canonical_messages`）及已有数据继续只读保留。
+- **停写第三份正文冗余拷贝**：`prepareMarkdownDelivery` 不再向 `answer_documents` 写入 `summary='', pages_json='[]'` 冗余行；`/result` 优先兼容读取历史 `answer_documents.rendered_body`，未命中时无缝按 `delivery_parts` → `messages.text` 读取。
+- **诊断索引止膨**：`diagnostics/index.sqlite` 对同一校准作用域只保留最新 **8 条**合格校准样本的完整 `footprint.blocks`（旧样本自动裁空，保留 `usage` 与字节指标，含 `json_valid` 与非阻塞防护），并做有界滚动清理（30 天 / 5,000 行）。
+
 ## schema v30：独立资料组件与真实@修复
 
 `auto_memory_component_results`以job_id/component保存done或failed、错误、时间和实际消息成员。人物/self组件不携带消息覆盖，Topic组件键由实际成员哈希生成，必须属于本任务固定顺序且不与恢复链已成功成员重叠。数据写入与done回执同事务，部分成功可检索，但根任务只有全部组件完成才结束；连续资料覆盖不把画像失败伪装为完整成功。恢复仍保留原任务，依据同一根任务链的成功组件跳过重复工作。

@@ -4,13 +4,13 @@
 
 ## 必须保持的契约
 
-前台渠道最终发出的请求在准备、回答与关闭工具（`prepare` / `answer` / `toolsClosed`）之间保持完全一致的固定 `system`（含统一的 `pa_phase` 协议与三种模式固定定义）与 `tools` 目录；静态中文背景规则（记忆/自身设定/人物标签/引用/对话说明）前置到固定 `system`，本轮阶段、模式、链接、研究对象和纠错等动态控制信息放在历史与本轮输入之后的 `[PA本轮控制｜应用生成]` 块。当前问题、动态画像、身份和时间仍按原有规则位于历史之后；历史只增量追加，压缩成功后才更换摘要与检查点。
+前台渠道采用单阶段 ReAct 工具循环（首轮即开放 `tool_choice: 'auto'`，收尾阶段在 `toolsClosed` 时切为 `'none'`），在整个工具续轮期间保持完全一致的固定 `system`（含统一的 `pa_phase` 协议与行为指引）与 `tools` 目录（包含按需记忆保存 `save_memory` 与搜索/抓取/历史/读图/研究/提醒等工具）；静态中文背景规则前置到固定 `system`，动态控制状态放在历史与本轮输入之后的 `[PA本轮控制｜应用生成]` 块。当前问题、动态画像、身份和时间仍按原有规则位于历史之后；历史只增量追加，压缩成功后才更换摘要与检查点。
 
-同一次prompt中，应用控制块保留首次插入的位置；正常同阶段与跨阶段续轮（包括 `prepare` -> `answer` -> `toolsClosed`）完整保留上一请求的 `system + tools + messages` 前缀，再追加assistant工具调用、工具结果及必要的新控制状态。未变化的控制状态不重复添加，变化时只追加新块，由最新控制块生效，不能删除或移动旧块。容量估算使用相同投影但不提交控制记录；每次prompt及上下文重置独立清空。控制记录仅是运行内请求视图，不作为真人消息写进业务聊天、记忆或Pi会话文件。
+同一次 prompt 中，应用控制块保留首次插入的位置；正常同阶段续轮完整保留上一请求的 `system + tools + messages` 前缀，再追加 assistant 工具调用、工具结果及必要的新控制状态。未变化的控制状态不重复添加，变化时只追加新块，由最新控制块生效，不能删除或移动旧块。容量估算使用相同投影但不提交控制记录；每次 prompt 及上下文重置独立清空。控制记录仅是运行内请求视图，不作为真人消息写进业务聊天、记忆或 Pi 会话文件。
 
-Pi 会把 system sections 合并到开头，不能仅凭内部 transcript 中的位置判定前缀稳定。提示、工具投影、上下文或 Pi 版本变化时必须检查本地 HTTP 服务实际收到的 SDK 请求：同轮内 `prepare`、`answer` 与 `toolsClosed` 的 `systemHash` 和 `toolsHash` 必须完全一致，长历史仍位于动态控制块之前。阶段与工具约束改为由 `tool_choice`（`prepare` 强制 `prepare_turn`、`answer` 为 `auto`、`toolsClosed` / `saveClaimCorrection` 为 `none`）和程序 `beforeToolCall` 守卫执行；现况检索（`freshness=current_external`）和显式链接核验（`verifyLink` 且 `intent!==research`）在 `prepare_turn` 内直接执行并随回执返回，不再为强制调用 `web_search` / `web_fetch` 额外发起一次主模型往返。
+Pi 会把 system sections 合并到开头，不能仅凭内部 transcript 中的位置判定前缀稳定。提示、工具投影、上下文或 Pi 版本变化时必须检查本地 HTTP 服务实际收到的 SDK 请求：同轮内正常续轮与 `toolsClosed` 的 `systemHash` 和 `toolsHash` 必须完全一致，长历史仍位于动态控制块之前。原先独立的 `prepare_turn` 强两段式、`attribution_review` 跨人二审与 `saveClaimCorrection` 重答已移除，普通聊天 1 次模型请求直接回复。
 
-CLI、后台研究和专用归属核验（2条消息、`tools=[]`、`tool_choice='none'`）保留各自独立协议，不宣称这些请求与前台共享同一前缀。固定协议或工具契约升级会产生新前缀，首次命中下降本身不证明代码故障。
+CLI 与后台研究保留各自独立协议，不宣称这些请求与前台共享同一前缀。固定协议或工具契约升级会产生新前缀，首次命中下降本身不证明代码故障。
 
 ## 修改时运行
 
