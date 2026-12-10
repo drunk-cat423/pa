@@ -8,7 +8,7 @@ import { MemoryError } from './memory-types.js';
 import { normalizeWebFetchUrl } from './web-fetch.js';
 import { WebFetchReader } from './web-fetch-reader.js';
 import type { ResearchToolContext, ResearchToolName, ResearchRuntimeEvent } from './research-tools.js';
-import type { ContinueResearchInput, CreateResearchInput, ResearchListParams, ResearchReadParams, ResearchTask, ResearchTaskMetadata } from './research-types.js';
+import type { ContinueResearchInput, CreateResearchInput, ResearchCancelResult, ResearchListParams, ResearchReadParams, ResearchTask, ResearchTaskMetadata } from './research-types.js';
 import { toPlainText } from './plain-text.js';
 import { projectResearchMaterials, withMaterialOmissionGap } from './research-materials.js';
 import { ResearchMaterialReader } from './research-material-reader.js';
@@ -24,6 +24,24 @@ const shortPlain = (value: string, limit: number) => {
   const points = [...toPlainText(value).replace(/\s+/gu,' ').trim()];
   return points.length <= limit ? points.join('') : points.slice(0,limit-1).join('') + '…';
 };
+const shortResearchId = (id: string) => id.slice(0, 7);
+const RESEARCH_STATUS_LABELS = {
+  queued: '排队中',
+  running: '执行中',
+  completed: '已完成',
+  partial: '阶段性报告',
+  blocked: '暂时受阻',
+  failed: '执行失败',
+  interrupted: '已中断',
+} as const;
+const RESEARCH_COMMAND_PATTERN = /^\/(?:research|研究)(?:\s+([\s\S]*))?$/iu;
+const RESEARCH_COMMAND_USAGE = [
+  '研究快捷指令用法（支持 #序号 或 >=6位短前缀，也可用 /研究）：',
+  '- /research 或 /research list：查看研究清单',
+  '- /research <编号|短号> [draft]：查看摘要、状态或草稿',
+  '- /research file <编号|短号> [txt|md]：领取并发送报告文件',
+  '- /research cancel <编号|短号>：取消排队或运行中的研究',
+].join('\n');
 
 /** One worker per harness. Research state and paid-call markers outlive the Pi loop. */
 export class ResearchService {
@@ -74,6 +92,141 @@ export class ResearchService {
     return { ...(this.store ? { target: this.store.research.targetContext(conversationId, sourceMessageId) } : {}),
       execute: (name, params) => this.execute(conversationId, sourceMessageId, name, params, send) };
   }
+  async handleCommand(
+    conversationId: string,
+    sourceMessageId: string,
+    text: string,
+    send?: ResearchSender,
+  ): Promise<{ text: string; file?: { name: string; data: Buffer } } | undefined> {
+    const match = RESEARCH_COMMAND_PATTERN.exec(text.normalize('NFKC').trim());
+    if (!match) return undefined;
+    if (this.closed || this.fatal || !this.store) return { text: '研究服务尚未就绪或已停止。' };
+    const store = this.store.research;
+    const args = (match[1] ?? '').trim();
+    try {
+      if (/^(?:help|帮助|\?)$/iu.test(args)) {
+        return { text: RESEARCH_COMMAND_USAGE };
+      }
+      const listMatch = /^(?:list|列表)(?:\s+([\s\S]*))?$/iu.exec(args);
+      if (!args || listMatch) {
+        const listArg = (listMatch?.[1] ?? '').trim();
+        let params: ResearchListParams = { limit: 10 };
+        if (listArg) {
+          if (/^[1-9]\d{0,4}$/.test(listArg)) params = { limit: 10, offset: (Number(listArg) - 1) * 10 };
+          else params = { query: listArg, limit: 10 };
+        }
+        const list = store.list(conversationId, sourceMessageId, params);
+        if (!list.items.length) {
+          return {
+            text: params.query
+              ? `未找到与“${params.query}”匹配的研究任务。可发送 /research list 查看全部研究清单。`
+              : params.offset
+                ? `该页没有更多研究任务（共 ${list.total} 条）。可发送 /research list 查看最新清单。`
+                : '当前还没有属于你的研究任务。需要深度调研时可在对话中让我建立后台研究任务。',
+          };
+        }
+        const offset = list.offset;
+        const lines = list.items.map((item, index) => {
+          const noticeTag = item.noticeStatus === 'uncertain'
+            ? ' [通知未确认]'
+            : item.noticeStatus === 'rejected'
+              ? ' [通知失败]'
+              : '';
+          const versionTag = item.reportVersion ? ` (v${item.reportVersion})` : '';
+          return `#${offset + index + 1} [${shortResearchId(item.id)}] ${RESEARCH_STATUS_LABELS[item.status]} · ${shortPlain(item.title, 40)}${versionTag}${noticeTag}`;
+        });
+        const header = params.query
+          ? `匹配“${params.query}”的研究任务（共 ${list.total} 条）：`
+          : list.total > list.items.length
+            ? `你的研究任务（第 ${offset + 1}-${offset + list.items.length} 条，共 ${list.total} 条）：`
+            : `你的研究任务（共 ${list.total} 条）：`;
+        return {
+          text: `${header}\n${lines.join('\n')}\n\n用法：/research <#短号|短前缀> 查看摘要，/research file <#短号|短前缀> [txt|md] 领取文件，/research cancel <#短号|短前缀> 取消。`,
+        };
+      }
+      const cancelMatch = /^(?:cancel|取消)(?:\s+([\s\S]*))?$/iu.exec(args);
+      if (cancelMatch) {
+        const rest = (cancelMatch[1] ?? '').trim();
+        if (!rest) return { text: '请指定要取消的研究编号，例如：/research cancel #1\n可先发送 /research list 查看编号。' };
+        const tokens = rest.split(/\s+/u);
+        if (tokens.length > 1) return { text: '用法：/research cancel <#短号|短前缀>' };
+        const result = await this.execute(conversationId, sourceMessageId, 'cancel_research', { id: tokens[0]! }) as ResearchCancelResult;
+        const tag = shortResearchId(result.id);
+        if (result.cancelled && result.wasRunning) return { text: `已请求取消研究 ${tag}，正在中止当前执行。` };
+        if (result.cancelled) return { text: `已取消排队中的研究 ${tag}。` };
+        return { text: `研究 ${tag} 当前状态为「${RESEARCH_STATUS_LABELS[result.status]}」，${result.reason ?? '无需取消。'}` };
+      }
+      const fileMatch = /^(?:file|文件|下载|导出)(?:\s+([\s\S]*))?$/iu.exec(args);
+      if (fileMatch) {
+        const rest = (fileMatch[1] ?? '').trim();
+        if (!rest) return { text: '请指定要领取报告的研究编号，例如：/research file #1 [txt|md]\n可先发送 /research list 查看编号。' };
+        const tokens = rest.split(/\s+/u);
+        if (tokens.length > 2) return { text: '用法：/research file <#短号|短前缀> [txt|md]' };
+        const formatRaw = tokens[1]?.toLowerCase();
+        if (formatRaw !== undefined && formatRaw !== 'txt' && formatRaw !== 'md') {
+          return { text: '报告文件格式仅支持 txt 或 md，例如：/research file #1 txt' };
+        }
+        const format = (formatRaw ?? 'txt') as 'txt' | 'md';
+        const result = await this.execute(conversationId, sourceMessageId, 'send_research_report', { id: tokens[0]!, format }, send) as {
+          id: string; version: number; status: string; repeated?: boolean;
+        };
+        const title = shortPlain(store.metadata(result.id)?.title ?? result.id, 40);
+        const tag = shortResearchId(result.id);
+        if (result.repeated) {
+          if (result.status === 'sent') return { text: `该条消息已发送过研究《${title}》（${tag}，v${result.version}）的报告文件。` };
+          if (result.status === 'uncertain') return { text: `研究《${title}》（${tag}，v${result.version}）的文件投递结果尚待确认，暂不重复发送。` };
+          return { text: `该条消息已尝试过发送研究《${title}》（${tag}，v${result.version}，状态：${result.status}）。` };
+        }
+        if (result.status === 'sent') return { text: `已发送研究报告《${title}》（${tag}，v${result.version}，${format} 文件）。` };
+        if (result.status === 'rejected') {
+          return { text: `研究报告《${title}》（${tag}，v${result.version}）文件发送被平台拒绝。可稍后再试或发送 /research ${tag} 查看摘要。` };
+        }
+        return { text: `研究报告《${title}》（${tag}，v${result.version}）文件投递结果未确认，请先确认是否收到，暂不自动重复发送。` };
+      }
+      const tokens = args.split(/\s+/u);
+      const isDraft = tokens.length === 2 && /^(?:draft|草稿)$/iu.test(tokens[1]!);
+      if (tokens.length > 2 || (tokens.length === 2 && !isDraft)) {
+        return { text: RESEARCH_COMMAND_USAGE };
+      }
+      const read = store.read(conversationId, sourceMessageId, { id: tokens[0]!, ...(isDraft ? { draft: true } : {}), offset: 0, limit: 1200 });
+      const task = store.metadata(read.id)!;
+      const delivery = store.deliveryStatus(read.id);
+      const tag = shortResearchId(task.id);
+      const lines = [
+        `研究 ${tag}（${task.id}）`,
+        `标题：${task.title}`,
+        `状态：${RESEARCH_STATUS_LABELS[task.status]}（第 ${task.attempt} 轮${task.reportVersion ? `，报告 v${task.reportVersion}` : ''}）`,
+      ];
+      if (task.reason) lines.push(`说明：${task.reason}`);
+      if (delivery.notice === 'uncertain') {
+        lines.push(`通知状态：送达未确认（完整结果已保留在本地，可用 /research file ${tag} 领取报告文件）。`);
+      } else if (delivery.notice === 'rejected') {
+        lines.push(`通知状态：自动通知发送失败（可用 /research file ${tag} 手动领取报告文件）。`);
+      }
+      if (delivery.file === 'uncertain') {
+        lines.push(`最近文件投递：送达未确认（请先确认是否收到，需要时可新发 /research file ${tag}）。`);
+      } else if (delivery.file === 'rejected') {
+        lines.push(`最近文件投递：发送失败（可发 /research file ${tag} 重新领取）。`);
+      }
+      if (read.abstract) lines.push(`摘要：${read.abstract}`);
+      else if (read.text) lines.push(`${isDraft ? '草稿' : '内容'}：${read.text}${read.totalChars > 1200 ? `…（共 ${read.totalChars} 字）` : ''}`);
+      if (task.reportVersion) lines.push(`\n可发 /research file ${tag} [txt|md] 领取完整报告文件。`);
+      else if (task.status === 'queued' || task.status === 'running') lines.push(`\n可发 /research cancel ${tag} 取消此任务。`);
+      return { text: lines.join('\n') };
+    } catch (error) {
+      if (error instanceof MemoryError) {
+        if (/没有属于你的该研究任务/.test(error.message)) {
+          return { text: `${error.message}可发送 /research list 查看你的研究清单。` };
+        }
+        if (/研究编号无效/.test(error.message)) {
+          return { text: `${error.message}可发送 /research list 查看研究编号，或使用 #1 等短号。` };
+        }
+        return { text: error.message };
+      }
+      throw error;
+    }
+  }
+
   private async execute(conversationId: string, sourceMessageId: string, name: ResearchToolName, params: unknown,
     send?: ResearchSender): Promise<unknown> {
     if (this.closed || this.fatal || !this.store) throw new MemoryError('研究服务尚未就绪或已停止。');
@@ -94,8 +247,8 @@ export class ResearchService {
       case 'cancel_research': {
         const { id } = params as { id: string };
         const result = store.cancel(conversationId, sourceMessageId, id);
-        if (result.cancelled && result.wasRunning && this.activeTask === id) {
-          this.cancellingTaskId = id;
+        if (result.cancelled && result.wasRunning && this.activeTask === result.id) {
+          this.cancellingTaskId = result.id;
           void this.runtime?.abort().catch(() => {});
         }
         return result;

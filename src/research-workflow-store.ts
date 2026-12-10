@@ -1,9 +1,8 @@
-import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { MemoryError } from './memory-types.js';
-import { assembleResearchReport } from './research-workflow.js';
 import type { ResearchCollectionInput, ResearchCycleInput, ResearchPlan, ResearchReviewInput, ResearchSection, ResearchSectionInput, ResearchWorkflow } from './research-workflow-types.js';
 
 export function migrateResearchWorkflow(db: DatabaseSync): void {
@@ -212,13 +211,6 @@ export class ResearchWorkflowStore {
         throw new MemoryError('研究章节或任务正文已达容量上限。');
       const task = this.db.prepare("SELECT title FROM research_tasks WHERE id=? AND attempt=? AND status='running'").get(id,attempt);
       if (!task) throw new MemoryError('研究任务状态或执行批次已改变，拒绝迟到写入。');
-      // Validate the exact report renderer before creating a version file. Its
-      // longest status label and a full 2,000-character reason reserve space for
-      // later reviews and partial publication without changing chapter content.
-      assembleResearchReport({title:String(task.title)}, {...workflow,sections:workflow.sections.map(section => ({
-        ...section,...(section.id === input.sectionId ? {markdown,summary,sources,gaps} : {}),status:'draft',
-      }))},'partial','🙂'.repeat(2000));
-      this.artifactPath(id,input.sectionId,1);
       const directory = dirname(this.artifactPath(id,input.sectionId,1));
       const orphanVersions = existsSync(directory) ? readdirSync(directory).flatMap(name => /^(\d+)\.md$/.test(name) ? [Number(name.slice(0,-3))] : []) : [];
       const next = Math.max(Number(this.db.prepare('SELECT coalesce(max(version),0) AS version FROM research_workflow_versions WHERE task_id=? AND section_id=?').get(id,input.sectionId)?.version),...orphanVersions)+1;
@@ -312,14 +304,14 @@ export class ResearchWorkflowStore {
   private saveFile(id: string, section: string, value: number, data: Buffer): void {
     const path = this.artifactPath(id,section,value);
     mkdirSync(dirname(path),{recursive:true,mode:0o700});
-    const handle = openSync(path,'wx',0o600);
-    try { writeFileSync(handle,data); fsyncSync(handle); } finally { closeSync(handle); }
-    if (hash(this.readFile(id,section,value)) !== hash(data)) throw new Error('研究章节写入后校验失败。');
-    if (process.platform !== 'win32') {
-      for (const directory of [dirname(path),dirname(dirname(path)),join(this.root,id),this.root,dirname(this.root)]) {
-        const directoryHandle = openSync(directory,'r');
-        try { fsyncSync(directoryHandle); } finally { closeSync(directoryHandle); }
-      }
+    if (existsSync(path)) throw new Error('研究章节文件已存在，拒绝覆盖。');
+    const temp = `${path}.tmp-${process.pid}-${randomUUID()}`;
+    try {
+      writeFileSync(temp,data,{mode:0o600});
+      renameSync(temp,path);
+    } catch (error) {
+      try { unlinkSync(temp); } catch {}
+      throw error;
     }
   }
 

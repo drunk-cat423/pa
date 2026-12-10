@@ -18,7 +18,6 @@ import { inImmediateTransaction, isTransientSqliteBusy } from './schema.js';
 import { TaskCoordinatorError, TaskCoordinatorStore, type TaskReceipt } from './store.js';
 
 type Binding = HarnessPolicy['ownerBindings'][number];
-type LegacyStatus = (id?: string) => Promise<string>;
 type QueueOutput = (operation: () => Promise<boolean>) => Promise<boolean>;
 
 const databaseName = 'task-coordinator.sqlite';
@@ -27,7 +26,6 @@ const maxTransientTickFailures = 5;
 const taskCommand = /^\/task(?:\s+([\s\S]*))?$/u;
 const taskIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const sourceKeyPattern = /^qq-task:[a-f0-9]{64}$/;
-const legacyPublishCommand = /^(?:可以[，,\s]*)?(?:把这版上线|把任务\s+[A-Za-z0-9_-]{1,100}\s*第\s*[1-9]\d{0,5}\s*版上线)[。！!]?$/u;
 const explicitDispatch = /后台|异步|委派|派给|交给|开(?:个|一项|\s*个)?任务|建(?:个|一项|\s*个)?任务/u;
 const continueGate = /续办|继续|再做|再写|再改|修改|润色|补充|追加|调整|改一下|改改|重写|优化|完善|更新|加(?:上|入|个|点|些|一段|几句|内容|结论|标题|说明)/u;
 const reclaimGate = /重领|领取|发我|发给我|发一下|发过来|再发|补发|重发|重新发|没收到|未收到/u;
@@ -52,7 +50,6 @@ const usage = [
   '/task 续办 <任务号> [版本] <新要求>',
   '/task 取消 <任务号> [版本]',
   '/task 重领 <任务号> [版本]',
-  '/task 历史 [旧任务号]',
 ].join('\n');
 
 function requiredVersion(value: unknown): number {
@@ -151,7 +148,7 @@ export class QQTaskRouter {
     private readonly serializeOutput: QueueOutput,
     private readonly deliveryAvailable: () => boolean,
     private readonly generate?: TaskTextGenerator,
-    private readonly history?: LegacyStatus,
+    _history?: (id?: string) => Promise<string>,
     private readonly onFailure?: () => void,
   ) {
     this.owner = codexOwnerKey(binding);
@@ -170,9 +167,7 @@ export class QQTaskRouter {
   }
 
   isCommand(message: InboundMessage): boolean {
-    const text = message.text.trim();
-    return Boolean(taskCommand.exec(text))
-      || (legacyPublishCommand.test(text) && this.canUse(message.route, message.senderId));
+    return Boolean(taskCommand.exec(message.text.trim()));
   }
 
   setQuote(sourceId: string, quote?: InboundMessage['quote']): void {
@@ -529,8 +524,6 @@ export class QQTaskRouter {
 
   async command(message: InboundMessage, sourceId: string): Promise<string | undefined> {
     const text = message.text.trim();
-    if (legacyPublishCommand.test(text)
-        && this.canUse(message.route, message.senderId)) return '旧 Codex 任务的 QQ 发布入口已停用。';
     const command = taskCommand.exec(text);
     if (!command) return undefined;
     if (!this.canUse(message.route, message.senderId)) return '此入口仅对已配置的本人 QQ 私聊开放。';
@@ -542,15 +535,11 @@ export class QQTaskRouter {
         if (version || (id && !/^[1-9]\d*$/.test(id))) return usage;
         return this.list(id ? Math.min(20, requiredVersion(id)) : 10);
       }
-      if (action === '历史') {
-        if (version) throw new MemoryError('请输入 /task 历史 [旧任务号]。');
-        return this.history ? await this.history(id) : '暂未配置旧任务查询。原有任务记录继续保留。';
-      }
       if (action === '查询') {
         if (goal) return usage;
         return this.status(this.requiredId(id), version === undefined ? undefined : requiredVersion(version));
       }
-      if (!this.configured) return '后台任务当前只开放查询。用 /task 查询 查看任务，用 /task 列表 查看任务列表，用 /task 历史 查看已配置的旧任务。';
+      if (!this.configured) return '后台任务当前只开放查询。用 /task 查询 查看任务，用 /task 列表 查看任务列表。';
       if (message.images?.length || message.imageSources?.length) return '后台任务只接收文字要求，请把所需信息写在消息里。';
       if (action === '分析') {
         const [, project, question] = /^(\S+)\s+([\s\S]+)$/u.exec(args) ?? [];

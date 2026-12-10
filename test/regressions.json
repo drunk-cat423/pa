@@ -91,12 +91,6 @@
       "reason": "避免原始命令或补丁被披露至 QQ，且不将历史状态当成继续执行的依据。"
     },
     {
-      "file": "test/codex-worker.test.mjs",
-      "name": "Retired Codex worker rejects submissions and serves unchanged owner history across restart",
-      "basis": "critical",
-      "reason": "退役后不能重跑旧任务、修改历史或删除未发布成果。"
-    },
-    {
       "file": "test/context-people.test.mjs",
       "name": "speaker swap incident keeps source speaker, original AI reply target, quote identities, and history labels",
       "basis": "incident",
@@ -641,6 +635,18 @@
       "name": "ResearchService.cancel_research 中止正在运行的任务而不关闭服务且不发通知",
       "basis": "critical",
       "reason": "取消运行中的研究任务必须仅中止当前任务并跳过通知，不得误关闭整个后台研究服务。"
+    },
+    {
+      "file": "test/research-commands.test.mjs",
+      "name": "ResearchStore 支持 #短号、>=6位短前缀与全量ID，歧义提示且跨人隔离",
+      "basis": "user_issue",
+      "reason": "QQ 用户无法手输 33 位 R<32-hex> 研究编号，需支持 #序号与 >=6 位短前缀且保证歧义提示与跨人隔离。"
+    },
+    {
+      "file": "test/research-commands.test.mjs",
+      "name": "ResearchService.handleCommand 零LLM快捷指令支持清单、摘要、取消、领文件与异常通知恢复可见",
+      "basis": "user_issue",
+      "reason": "提供零 LLM 的 /research 与 /研究 快捷指令入口并暴露 uncertain/rejected 通知状态，避免只能猜 ID 或静默卡死。"
     },
     {
       "file": "test/document-inbox.test.mjs",
