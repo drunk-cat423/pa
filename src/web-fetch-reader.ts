@@ -49,7 +49,7 @@ export class WebFetchReader {
     const maxBytes = Math.min(this.budget.maxResultBytes, this.budget.maxTotalBytes - this.usedBytes);
     const serialize = (end: number, canContinue = true, start = offset) => prefix + JSON.stringify({ ...metadata,
       cached, offset: start, endOffset: end, totalChars: text.length,
-      truncated: start > 0 || end < text.length, hasMore: end < text.length,
+      truncated: Boolean(metadata.truncated) || start > 0 || end < text.length, hasMore: end < text.length,
       nextCursor: end < text.length && canContinue ? nextCursor : null,
       readBudgetExhausted: end < text.length && !canContinue, text: text.slice(start, end) });
     if (Buffer.byteLength(serialize(offset), 'utf8') > maxBytes)

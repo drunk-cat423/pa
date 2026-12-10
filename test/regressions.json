@@ -743,6 +743,30 @@
       "name": "deploy-release 解析参数、校验和、脚本生成与 --dry-run 不泄露主机目标",
       "basis": "critical",
       "reason": "确保幂等发布脚本严格校验 SHA、校验和与远端发布门禁并在标准输出/错误日志中绝不泄露 SSH 目标或私有环境内容。"
+    },
+    {
+      "file": "test/web-fetch-tolerant.test.mjs",
+      "name": "安全支持 301/302/307/308 重定向并拦截跳转至内网/回环/元数据/非HTTP目标及超限循环",
+      "basis": "critical",
+      "reason": "支持合法公网重定向的同时必须对每一跳 Location 重跑协议与公网 IP/DNS SSRF 校验并限制最大跳数和循环，防止私网渗透与元数据泄露。"
+    },
+    {
+      "file": "test/web-fetch-tolerant.test.mjs",
+      "name": "宽容解析含 textarea/div自闭合/重复属性/70+层嵌套/交错标签/GBK/gzip/br/deflate 页面并剥离隐藏注入且截断超长正文",
+      "basis": "critical",
+      "reason": "替换零容错 XML 状态机后必须兼容真实网页语法与编码/压缩格式并防 zip bomb，同时严守隐藏节点剥离边界以防隐蔽 Prompt 注入。"
+    },
+    {
+      "file": "test/web-fetch-tolerant.test.mjs",
+      "name": "代理与 publicDns 模式下 A 成功而 AAAA 失败或超时时回退 IPv4，多地址传输失败也回退 IPv4",
+      "basis": "incident",
+      "reason": "线上代理与公网 DNS 模式下 IPv6 不可达或 AAAA 查询超时会导致整站抓取失败，必须在 A 记录可用时安全回退 IPv4。"
+    },
+    {
+      "file": "test/search-concurrency.test.mjs",
+      "name": "无上限搜索并发仍受4并发槽排队和取消控制，且跳过账本目录与锁写入",
+      "basis": "critical",
+      "reason": "线上默认无限额搜索跳过冗余文件锁与预算账本后仍须维持4并发槽限流与取消语义，避免并发失控或产生冗余锁争用。"
     }
   ]
 }
