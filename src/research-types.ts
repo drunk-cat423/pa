@@ -24,7 +24,7 @@ export type ResearchTaskMetadata = Omit<ResearchTask, 'evidence' | 'followups'>;
 export interface ResearchListParams { date?: string; query?: string; limit?: number; offset?: number }
 export interface ResearchList {
   total: number; offset: number; nextOffset?: number;
-  items: { id: string; title: string; status: ResearchStatus; createdAt: string; reportVersion?: number; abstract?: string; reason?: string }[];
+  items: { id: string; title: string; status: ResearchStatus; createdAt: string; reportVersion?: number; abstract?: string; reason?: string; noticeStatus?: ResearchDeliveryStatus }[];
 }
 export interface ResearchReadParams { id: string; version?: number; offset?: number; limit?: number; draft?: boolean }
 export interface ResearchReport {
@@ -34,7 +34,7 @@ export interface ResearchReport {
 export interface ResearchReadResult {
   draft?: boolean;
   id: string; version?: number; title: string; status: ResearchStatus; abstract?: string; createdAt: string;
-  text: string; offset: number; totalChars: number; nextOffset?: number; reason?: string;
+  text: string; offset: number; totalChars: number; nextOffset?: number; reason?: string; noticeStatus?: ResearchDeliveryStatus;
 }
 export interface ResearchFinishInput {
   status: Exclude<ResearchStatus, 'queued' | 'running'>;

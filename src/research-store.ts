@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ChannelRoute } from './channel-types.js';
@@ -118,10 +118,43 @@ export class ResearchStore {
     return { actorId: String(row.actor_id), personId: String(row.person_id ?? `actor:${row.actor_id}`) };
   }
 
+  private resolveAuthorizedId(personId: string, rawId: string): string {
+    if (typeof rawId !== 'string') throw new MemoryError('研究编号无效。');
+    const ref = rawId.trim();
+    if (!ref) throw new MemoryError('研究编号无效。');
+    if (/^R[0-9a-f]{32}$/i.test(ref)) return `R${ref.slice(1).toLowerCase()}`;
+    const ordinalMatch = /^#?([1-9]\d{0,4})$/.exec(ref);
+    if (ordinalMatch) {
+      const offset = Number(ordinalMatch[1]) - 1;
+      const row = this.db.prepare(`SELECT t.id FROM research_tasks t
+        LEFT JOIN actor_person_bindings owner ON owner.actor_id=t.actor_id
+        WHERE coalesce(owner.person_id,'actor:' || t.actor_id)=?
+          AND NOT EXISTS (SELECT 1 FROM research_task_archives ar WHERE ar.task_id=t.id)
+        ORDER BY t.created_at DESC,t.id DESC LIMIT 1 OFFSET ?`).get(personId, offset);
+      if (!row) throw new MemoryError('没有属于你的该研究任务。');
+      return String(row.id);
+    }
+    const prefixMatch = /^r?([0-9a-f]{6,32})$/i.exec(ref);
+    if (prefixMatch) {
+      const prefix = `R${prefixMatch[1]!.toLowerCase()}`;
+      const rows = this.db.prepare(`SELECT t.id FROM research_tasks t
+        LEFT JOIN actor_person_bindings owner ON owner.actor_id=t.actor_id
+        WHERE coalesce(owner.person_id,'actor:' || t.actor_id)=? AND substr(t.id,1,?)=?
+        ORDER BY t.created_at DESC,t.id DESC LIMIT 5`).all(personId, prefix.length, prefix);
+      if (!rows.length) throw new MemoryError('没有属于你的该研究任务。');
+      if (rows.length > 1) {
+        const candidates = rows.slice(0, 3).map(row => String(row.id).slice(0, 7)).join('、');
+        throw new MemoryError(`研究短编号“${ref}”存在歧义（匹配：${candidates}），请提供更长前缀或完整编号。`);
+      }
+      return String(rows[0]!.id);
+    }
+    throw new MemoryError('研究编号无效。');
+  }
+
   private authorized(conversationId: string, sourceMessageId: string, id: string): ResearchTask {
-    validId(id);
     const person = this.identity(conversationId,sourceMessageId);
-    const task = this.get(id);
+    const resolvedId = this.resolveAuthorizedId(person.personId, id);
+    const task = this.get(resolvedId);
     if (!task || this.identity(task.conversationId,task.sourceMessageId).personId !== person.personId) throw new MemoryError('没有属于你的该研究任务。');
     return task;
   }
@@ -184,12 +217,14 @@ export class ResearchStore {
     }
     const total = Number(this.db.prepare(`SELECT count(*) AS count FROM ${from} WHERE ${where}`).get(...bindings)?.count ?? 0);
     const rows = this.db.prepare(`SELECT t.id,t.title,t.status,t.created_at,t.latest_version,t.reason,
-      (SELECT abstract FROM research_reports r WHERE r.task_id=t.id AND r.version=t.latest_version) AS abstract
+      (SELECT abstract FROM research_reports r WHERE r.task_id=t.id AND r.version=t.latest_version) AS abstract,
+      (SELECT d.status FROM research_deliveries d WHERE d.task_id=t.id AND d.attempt=t.attempt AND d.kind='notice' ORDER BY d.updated_at DESC LIMIT 1) AS notice_status
       FROM ${from} WHERE ${where} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...bindings,limit,offset);
     return { total, offset, ...(offset+rows.length < total ? { nextOffset: offset+rows.length } : {}), items: rows.map(row => ({
       id:String(row.id),title:String(row.title),status:row.status as ResearchStatus,createdAt:String(row.created_at),
       ...(row.latest_version == null ? {} : {reportVersion:Number(row.latest_version)}),
       ...(row.abstract == null ? {} : {abstract:String(row.abstract)}), ...(row.reason == null ? {} : {reason:String(row.reason)}),
+      ...(row.notice_status === 'uncertain' || row.notice_status === 'rejected' ? {noticeStatus:row.notice_status as ResearchDeliveryStatus} : {}),
     })) };
   }
 
@@ -234,22 +269,24 @@ export class ResearchStore {
   /** Shared archival entry; records and artifacts remain readable by their owner. */
   archive(conversationId: string, sourceMessageId: string, input: { ids:string[]; reason:string }): { archivedIds:string[] } {
     if (!Array.isArray(input.ids) || input.ids.length === 0) throw new MemoryError('请明确指定要归档的研究编号。');
-    const ids = [...new Set(input.ids)], reason = text(input.reason,'研究归档原因',2000);
+    const reason = text(input.reason,'研究归档原因',2000);
     return this.transaction(() => {
       const operator = this.identity(conversationId,sourceMessageId);
-      for (const id of ids) {
-        const task = this.authorized(conversationId,sourceMessageId,id);
+      const resolvedIds: string[] = [];
+      for (const rawId of input.ids) {
+        const task = this.authorized(conversationId,sourceMessageId,rawId);
         if (task.status === 'running') throw new MemoryError('正在运行的研究不能归档。');
+        if (!resolvedIds.includes(task.id)) resolvedIds.push(task.id);
       }
       const at = timestamp();
-      for (const id of ids) {
+      for (const id of resolvedIds) {
         const row = this.db.prepare('SELECT * FROM research_tasks WHERE id=?').get(id)!;
         this.db.prepare(`INSERT INTO research_task_archives(task_id,conversation_id,source_message_id,
           operator_actor_id,operator_person_id,reason,created_at,snapshot_hash) VALUES(?,?,?,?,?,?,?,?)
           ON CONFLICT(task_id) DO NOTHING`)
           .run(id,conversationId,sourceMessageId,operator.actorId,operator.personId,reason,at,digest(JSON.stringify(row)));
       }
-      return { archivedIds:ids };
+      return { archivedIds:resolvedIds };
     });
   }
 
@@ -267,22 +304,22 @@ export class ResearchStore {
       if (task.status === 'queued') {
         const operator = this.identity(conversationId, sourceMessageId);
         const at = timestamp(), reason = '用户已取消研究任务。';
-        this.db.prepare("UPDATE research_tasks SET status='interrupted',reason=?,updated_at=? WHERE id=? AND status='queued'").run(reason, at, id);
-        this.db.prepare("UPDATE research_attempts SET status='interrupted',reason=?,updated_at=? WHERE task_id=? AND attempt=? AND status='queued'").run(reason, at, id, task.attempt);
+        this.db.prepare("UPDATE research_tasks SET status='interrupted',reason=?,updated_at=? WHERE id=? AND status='queued'").run(reason, at, task.id);
+        this.db.prepare("UPDATE research_attempts SET status='interrupted',reason=?,updated_at=? WHERE task_id=? AND attempt=? AND status='queued'").run(reason, at, task.id, task.attempt);
         this.db.prepare(`INSERT INTO research_task_cancellations(task_id,attempt,source_message_id,operator_person_id,created_at) VALUES(?,?,?,?,?)
           ON CONFLICT(task_id) DO UPDATE SET attempt=excluded.attempt,source_message_id=excluded.source_message_id,operator_person_id=excluded.operator_person_id,created_at=excluded.created_at`)
-          .run(id, task.attempt, sourceMessageId, operator.personId, at);
-        return { id, status: 'interrupted', cancelled: true, wasRunning: false };
+          .run(task.id, task.attempt, sourceMessageId, operator.personId, at);
+        return { id: task.id, status: 'interrupted', cancelled: true, wasRunning: false };
       }
       if (task.status === 'running') {
         const operator = this.identity(conversationId, sourceMessageId);
         const at = timestamp();
         this.db.prepare(`INSERT INTO research_task_cancellations(task_id,attempt,source_message_id,operator_person_id,created_at) VALUES(?,?,?,?,?)
           ON CONFLICT(task_id) DO UPDATE SET attempt=excluded.attempt,source_message_id=excluded.source_message_id,operator_person_id=excluded.operator_person_id,created_at=excluded.created_at`)
-          .run(id, task.attempt, sourceMessageId, operator.personId, at);
-        return { id, status: 'running', cancelling: true, cancelled: true, wasRunning: true };
+          .run(task.id, task.attempt, sourceMessageId, operator.personId, at);
+        return { id: task.id, status: 'running', cancelling: true, cancelled: true, wasRunning: true };
       }
-      return { id, status: task.status, cancelled: false, reason: '任务已结束，无需取消。' };
+      return { id: task.id, status: task.status, cancelled: false, reason: '任务已结束，无需取消。' };
     });
   }
 
@@ -468,7 +505,23 @@ export class ResearchStore {
     });
   }
 
-  recover(conversationIds?: readonly string[]): void {
+  deliveryStatus(id: string): { notice?: ResearchDeliveryStatus; file?: ResearchDeliveryStatus } {
+    validId(id);
+    const task = this.db.prepare('SELECT attempt,latest_version FROM research_tasks WHERE id=?').get(id);
+    if (!task) return {};
+    const noticeRow = this.db.prepare(`SELECT status FROM research_deliveries
+      WHERE task_id=? AND attempt=? AND kind='notice' ORDER BY updated_at DESC LIMIT 1`).get(id, Number(task.attempt));
+    const fileRow = task.latest_version == null ? undefined : this.db.prepare(`SELECT status FROM research_deliveries
+      WHERE task_id=? AND version=? AND kind='file' ORDER BY updated_at DESC LIMIT 1`).get(id, Number(task.latest_version));
+    return {
+      ...(noticeRow ? { notice: String(noticeRow.status) as ResearchDeliveryStatus } : {}),
+      ...(fileRow ? { file: String(fileRow.status) as ResearchDeliveryStatus } : {}),
+    };
+  }
+
+  recover(conversationIds?: readonly string[]): { interruptedTasks: number; uncertainDeliveries: number } {
+    let interruptedTasks = 0;
+    let uncertainDeliveries = 0;
     this.transaction(() => {
       const tasks = this.db.prepare("SELECT id,conversation_id,attempt FROM research_tasks WHERE status='running'").all();
       const at = timestamp(), reason = '服务中断；已保存资料与调用计数，需明确要求继续，不自动重发未知模型请求。';
@@ -477,18 +530,28 @@ export class ResearchStore {
         this.workflow.interrupt(String(row.id),Number(row.attempt),reason);
         this.db.prepare("UPDATE research_tasks SET status='interrupted',reason=?,updated_at=? WHERE id=?").run(reason,at,String(row.id));
         this.db.prepare("UPDATE research_attempts SET status='interrupted',reason=?,updated_at=? WHERE task_id=? AND attempt=?").run(reason,at,String(row.id),Number(row.attempt));
+        interruptedTasks++;
       }
       if (conversationIds) {
-        for (const id of conversationIds) this.db.prepare("UPDATE research_deliveries SET status='uncertain',updated_at=? WHERE status='sending' AND task_id IN(SELECT id FROM research_tasks WHERE conversation_id=?)").run(at,id);
-      } else this.db.prepare("UPDATE research_deliveries SET status='uncertain',updated_at=? WHERE status='sending'").run(at);
+        for (const id of conversationIds) {
+          const changed = this.db.prepare("UPDATE research_deliveries SET status='uncertain',updated_at=? WHERE status='sending' AND task_id IN(SELECT id FROM research_tasks WHERE conversation_id=?)").run(at,id);
+          uncertainDeliveries += Number(changed.changes);
+        }
+      } else {
+        const changed = this.db.prepare("UPDATE research_deliveries SET status='uncertain',updated_at=? WHERE status='sending'").run(at);
+        uncertainDeliveries += Number(changed.changes);
+      }
     });
     for (const row of this.db.prepare('SELECT id,conversation_id FROM research_tasks WHERE latest_version>1').all()) {
       if (!conversationIds || conversationIds.includes(String(row.conversation_id))) this.purgeSupersededReports(String(row.id));
     }
+    return { interruptedTasks, uncertainDeliveries };
   }
 
   read(conversationId: string, sourceMessageId: string, params: ResearchReadParams): ResearchReadResult {
     const task = this.authorized(conversationId,sourceMessageId,params.id);
+    const noticeStatus = this.deliveryStatus(task.id).notice;
+    const noticeField = noticeStatus === 'uncertain' || noticeStatus === 'rejected' ? { noticeStatus } : {};
     const offset = integer(params.offset ?? 0,'报告读取位置',0,200_000), limit = integer(params.limit ?? 4000,'报告读取长度',1,6000);
     if (params.draft !== undefined && typeof params.draft !== 'boolean') throw new MemoryError('草稿读取参数无效。');
     if (params.draft) {
@@ -499,27 +562,27 @@ export class ResearchStore {
         const points = [...text], end = Math.min(points.length, offset + limit);
         return { id:task.id,title:task.title,status:task.status,createdAt:task.createdAt,draft:true,
           text:points.slice(offset,end).join(''),offset,totalChars:points.length,
-          ...(end < points.length ? {nextOffset:end} : {}),...(task.reason ? {reason:task.reason} : {}) };
+          ...(end < points.length ? {nextOffset:end} : {}),...(task.reason ? {reason:task.reason} : {}),...noticeField };
       }
       const sectionDraft = workflow.sections.some(section => section.markdown.trim()) ? workflow.sections.map(section =>
         `## ${section.title}\n\n状态：${section.status}；章节版本：${section.version}\n\n${section.markdown || '尚未写作。'}`
       ).join('\n\n') : undefined;
       const draft = sectionDraft ?? task.evidence.findLast(item => item.tool === 'report_draft' && typeof item.result === 'string')?.result as string | undefined;
       if (!draft?.trim()) return { id:task.id,title:task.title,status:task.status,createdAt:task.createdAt,draft:true,
-        text:'没有已保存的研究草稿；草稿不是正式报告。',offset:0,totalChars:0,...(task.reason ? { reason:task.reason } : {}) };
+        text:'没有已保存的研究草稿；草稿不是正式报告。',offset:0,totalChars:0,...(task.reason ? { reason:task.reason } : {}),...noticeField };
       const points = [...draft], end = Math.min(points.length,offset+limit);
       const label = draft.endsWith('[此材料片段已截断]') ? '未归档草稿，不是正式报告；原始草稿已截断' : '未归档草稿，不是正式报告';
       return { id:task.id,title:task.title,status:task.status,createdAt:task.createdAt,draft:true,
         text:`【${label}】\n${points.slice(offset,end).join('')}`,offset,totalChars:points.length,
-        ...(end < points.length ? { nextOffset:end } : {}),...(task.reason ? { reason:task.reason } : {}) };
+        ...(end < points.length ? { nextOffset:end } : {}),...(task.reason ? { reason:task.reason } : {}),...noticeField };
     }
     const version = params.version ?? task.reportVersion;
-    if (version === undefined) return { id:task.id,title:task.title,status:task.status,createdAt:task.createdAt,text:'报告尚未生成。',offset:0,totalChars:0,...(task.reason ? {reason:task.reason} : {}) };
+    if (version === undefined) return { id:task.id,title:task.title,status:task.status,createdAt:task.createdAt,text:'报告尚未生成。',offset:0,totalChars:0,...(task.reason ? {reason:task.reason} : {}),...noticeField };
     const report = this.report(task.id,version);
     const points = [...report.markdown], end = Math.min(points.length,offset+limit);
     return { id:task.id,version,title:task.title,status:task.status,abstract:report.abstract,createdAt:report.createdAt,
       text:points.slice(offset,end).join(''),offset,totalChars:points.length,
-      ...(end < points.length ? {nextOffset:end} : {}),...(task.reason ? {reason:task.reason} : {}) };
+      ...(end < points.length ? {nextOffset:end} : {}),...(task.reason ? {reason:task.reason} : {}),...noticeField };
   }
 
   report(id: string, version: number): ResearchReport {
@@ -659,7 +722,6 @@ export class ResearchStore {
       for (const file of files) {
         if (digest(readFileSync(file.path)) !== file.hash) throw new Error('旧报告在清理前变化，保留待检查。');
         unlinkSync(file.path);
-        if (process.platform !== 'win32') { const fd = openSync(dirname(file.path),'r'); try { fsyncSync(fd); } finally { closeSync(fd); } }
       }
     });
   }
@@ -698,14 +760,13 @@ export class ResearchStore {
       if (digest(this.readFile(id,version,format)) !== digest(data)) throw new Error('报告版本文件已存在且内容不同，拒绝覆盖。');
       return;
     }
-    const handle = openSync(filename,'wx',0o600);
-    try { writeFileSync(handle,data); fsyncSync(handle); } finally { closeSync(handle); }
-    // Directory syncing is supported on POSIX; Windows refuses directory handles.
-    if (process.platform !== 'win32') {
-      for (const path of [dirname(filename),this.root,dirname(this.root)]) {
-        const directory = openSync(path,'r');
-        try { fsyncSync(directory); } finally { closeSync(directory); }
-      }
+    const temp = `${filename}.tmp-${process.pid}-${randomUUID()}`;
+    try {
+      writeFileSync(temp,data,{mode:0o600});
+      renameSync(temp,filename);
+    } catch (error) {
+      try { unlinkSync(temp); } catch {}
+      throw error;
     }
   }
 
