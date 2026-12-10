@@ -590,22 +590,33 @@ export async function searchDeepSeek(config: PaConfig, query: string, signal?: A
   const requestedDateRange = checkedDateRange(dateRange);
   if (signal?.aborted) throw new WebSearchError('网页搜索已取消。');
 
+  const trackBudget = search.maxRequests > 0 || search.maxUses > 0;
   const releaseSlot = await acquireSearchSlot(signal);
   try {
-    const { directory, attemptId } = await withSearchLedger(config, search.budgetId, async (directory, ledger) => {
+    let directory: string | undefined;
+    let attemptId: string;
+    if (trackBudget) {
+      const reserved = await withSearchLedger(config, search.budgetId, async (dir, ledger) => {
+        if (signal?.aborted) throw new WebSearchError('网页搜索已取消。');
+        const id = await ledger.reserve(({ reservedCount, maxServerSearches }) => {
+          if (search.maxUses > 0 && maxServerSearches !== null && maxServerSearches > search.maxUses) {
+            throw new WebSearchError('服务端上次报告的搜索次数超过请求上限，此预算已暂停。');
+          }
+          if (search.maxRequests > 0 && reservedCount >= search.maxRequests) {
+            throw new WebSearchError('网页搜索请求预算已用尽。');
+          }
+        }, query);
+        return { directory: dir, attemptId: id };
+      }, signal);
+      directory = reserved.directory;
+      attemptId = reserved.attemptId;
+    } else {
       if (signal?.aborted) throw new WebSearchError('网页搜索已取消。');
-      const attemptId = await ledger.reserve(({ reservedCount, maxServerSearches }) => {
-        if (search.maxUses > 0 && maxServerSearches !== null && maxServerSearches > search.maxUses) {
-          throw new WebSearchError('服务端上次报告的搜索次数超过请求上限，此预算已暂停。');
-        }
-        if (search.maxRequests > 0 && reservedCount >= search.maxRequests) {
-          throw new WebSearchError('网页搜索请求预算已用尽。');
-        }
-      }, query);
-      return { directory, attemptId };
-    }, signal);
-    const append = (event: Exclude<LedgerEvent, { type: 'reserved' }>) => withSearchLedger(config, search.budgetId,
-      async (_directory, ledger) => ledger.recordOutcome(event));
+      attemptId = randomUUID();
+    }
+    const append = (event: Exclude<LedgerEvent, { type: 'reserved' }>) => trackBudget
+      ? withSearchLedger(config, search.budgetId, async (_directory, ledger) => ledger.recordOutcome(event))
+      : Promise.resolve();
     const clock = requestTimeData();
     const body = {
       model: search.model, max_tokens: search.maxTokens,
@@ -621,7 +632,7 @@ export async function searchDeepSeek(config: PaConfig, query: string, signal?: A
       tools: [{ type: 'web_search_20250305', name: 'web_search',
         ...(search.maxUses > 0 ? { max_uses: search.maxUses } : {}) }],
     };
-    await saveEvidence(directory, attemptId, 'request', { endpoint, body }, config.apiKey);
+    if (trackBudget) await saveEvidence(directory!, attemptId, 'request', { endpoint, body }, config.apiKey);
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const onAbort = () => controller.abort();
@@ -672,7 +683,7 @@ export async function searchDeepSeek(config: PaConfig, query: string, signal?: A
       phase = 'response';
       const rawResponse = await readBoundedBody(response);
       diagnostics.saveResponse(callId, rawResponse);
-      await saveEvidence(directory, attemptId, 'response', rawResponse, config.apiKey);
+      if (trackBudget) await saveEvidence(directory!, attemptId, 'response', rawResponse, config.apiKey);
       const safeResponse: unknown = JSON.parse(JSON.stringify(rawResponse).split(config.apiKey).join('[redacted]'));
       phase = 'parse';
       const parsed = parseSearchResponse(safeResponse, search.maxResults);
