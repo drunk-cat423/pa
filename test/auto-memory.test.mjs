@@ -117,7 +117,7 @@ test('最终上下文达到85%才整理；摘要与检查点后消息跨新轮�
     started.resolve(input);
     await wait(signal, gate.promise);
     return extracted(input);
-  }, { contextWindow: 39000 });
+  }, { contextWindow: 32500 });
   const h = f.harness();
   for (const i of [1, 2]) {
     assert.equal(await h.handle(f.message(`capacity-history-${i}`, `${i}:` + '史'.repeat(1666), { route: f.privateRoute })), 'sent');
@@ -127,7 +127,7 @@ test('最终上下文达到85%才整理；摘要与检查点后消息跨新轮�
   // Multibyte text stays within the channel's character limit and fills the context with history.
   const before = f.requests.length;
   let finished = false;
-  const pending = h.handle(f.message('capacity-crossing', '测'.repeat(3200), { route: f.privateRoute }))
+  const pending = h.handle(f.message('capacity-crossing', '测'.repeat(3900), { route: f.privateRoute }))
     .finally(() => { finished = true; });
   try {
     const input = await Promise.race([started.promise, pending.then(() => undefined)]);
@@ -141,7 +141,7 @@ test('最终上下文达到85%才整理；摘要与检查点后消息跨新轮�
     } finally { db.close(); }
   } finally { gate.resolve(); }
   assert.equal(await pending, 'sent');
-  assert.equal(f.requests.slice(before).filter(request => request.messages.at(-2)?.role === 'tool').length, 1);
+  assert.equal(f.requests.slice(before).filter(request => request.messages.at(-2)?.role === 'tool').length, 0);
   await h.waitForMemory(); assert.equal(f.inputs[0].contextProtocol, 1);
   assert.equal(await h.handle(f.message('capacity-follow-up', 'CAPACITY_FOLLOW_UP', { route: f.privateRoute })), 'sent');
   let context = conversationContext(f.requests.at(-1));

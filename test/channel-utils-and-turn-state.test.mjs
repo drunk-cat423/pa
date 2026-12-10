@@ -36,72 +36,45 @@ test('channel-utils 统一路由序列化、安全艾特转义、UTF-8 截断与
   assert.equal(beijingDate(Date.parse('2026-01-01T16:00:00.000Z')), '2026-01-02');
 });
 
-test('TurnState 正确封装状态重置、归属核验门禁、工具关闭条件与未确认保存承诺检测', () => {
+test('TurnState 正确封装状态重置与工具关闭条件', () => {
   const state = new TurnState();
   state.providerCalls = 2;
   state.toolCalls = 3;
   state.searchCalls = 1;
-  state.researchSaved = true;
-  state.researchIntent = true;
   state.researchAcknowledgements.push('ack');
   state.reminderAcknowledgements.push('rem');
-  state.skippedAfterReminder.add('r1');
-  state.unresolvedResearchOperations.add('op1');
-  state.skippedAfterResearch.add('s1');
+  state.taskAcknowledgement = 'task-ack';
   state.enteredTools.add('t1');
   state.recoverableTools.add('t2');
-  state.prepared = true;
-  state.saveClaimCorrection = true;
-  state.attributionReviewActive = true;
+  state.progressAttempted = true;
+  state.collectionBudgetEnded = true;
+  state.collectionToolFailed = true;
+  state.preparationReceipt = { prepared: true, mode: 'standard', saved: [] };
   state.fatal = new Error('persistent failure');
 
   state.resetForPrompt();
   assert.equal(state.providerCalls, 0);
   assert.equal(state.toolCalls, 0);
   assert.equal(state.searchCalls, 0);
-  assert.equal(state.researchSaved, false);
-  assert.equal(state.researchIntent, false);
   assert.deepEqual(state.researchAcknowledgements, []);
   assert.deepEqual(state.reminderAcknowledgements, []);
-  assert.equal(state.skippedAfterReminder.size, 0);
-  assert.equal(state.unresolvedResearchOperations.size, 0);
-  assert.equal(state.skippedAfterResearch.size, 0);
+  assert.equal(state.taskAcknowledgement, undefined);
   assert.equal(state.enteredTools.size, 0);
   assert.equal(state.recoverableTools.size, 0);
-  assert.equal(state.prepared, false);
-  assert.equal(state.saveClaimCorrection, false);
-  assert.equal(state.attributionReviewActive, false);
+  assert.equal(state.progressAttempted, false);
+  assert.equal(state.collectionBudgetEnded, false);
+  assert.equal(state.collectionToolFailed, false);
+  assert.equal(state.preparationReceipt, undefined);
   assert.ok(state.fatal instanceof Error, 'resetForPrompt must preserve fatal persistence error');
 
   const loop = { maxModelCalls: 6, maxToolCalls: 8 };
-  assert.equal(state.needsAttributionReview(), false);
-  state.answerGrounding = {
-    freshness: 'none',
-    crossPersonExperience: true,
-    references: [],
-  };
-  assert.equal(state.needsAttributionReview(), true);
-  assert.equal(state.toolsClosed(5, loop, false, false), true, 'reserves final call for attribution review');
-  assert.equal(state.toolsClosed(4, loop, false, false), false);
-  state.researchIntent = true;
-  assert.equal(state.needsAttributionReview(), false);
   assert.equal(state.toolsClosed(5, loop, false, false), false);
-
-  state.saveClaimCorrection = true;
-  assert.equal(state.toolsClosed(1, loop, false, false), true);
-  state.saveClaimCorrection = false;
-  assert.equal(state.toolsClosed(1, loop, true, false), true);
+  assert.equal(state.toolsClosed(6, loop, false, false), true, 'closes tools on final model call');
+  assert.equal(state.toolsClosed(6, loop, false, true), false, 'collection keeps tools on final model call');
+  assert.equal(state.toolsClosed(1, loop, true, false), true, 'single-call research closes tools');
   state.toolCalls = 8;
   assert.equal(state.toolsClosed(1, loop, false, false), true);
   state.toolCalls = 0;
-
-  assert.equal(state.hasUnconfirmedSaveClaim('我已经帮你记住了。'), true);
-  assert.equal(state.hasUnconfirmedSaveClaim('我已帮你设置提醒，明天上午9点通知你。'), true);
-  state.preparationReceipt = { saved: [{ id: 'm1', kind: 'fact', content: 'ok' }], error: undefined };
-  assert.equal(state.hasUnconfirmedSaveClaim('我已经帮你记住了。'), false);
-  assert.equal(state.hasUnconfirmedSaveClaim('我已帮你设置提醒，明天上午9点通知你。'), true);
-  state.reminderAcknowledgements.push('已设置提醒');
-  assert.equal(state.hasUnconfirmedSaveClaim('我已帮你设置提醒，明天上午9点通知你。'), false);
 });
 
 test('CLI 参数解析支持 --help、--search 与子命令，且迁移重导出与 SCHEMA_VERSION 保持兼容', () => {

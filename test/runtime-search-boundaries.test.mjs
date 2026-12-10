@@ -17,11 +17,10 @@ async function harness(t, { repeatedToolCall = false, truncatedSummary = false, 
     const body = JSON.parse(Buffer.concat(chunks).toString());
     requests.push(body);
     const searchEnabled = body.tools?.some(tool => tool.function?.name === 'web_search');
-    const preparing = body.tool_choice?.function?.name === 'prepare_turn';
-    const emitToolCall = preparing || repeatedToolCall || (searchEnabled && !body.messages.some(message => message.role === 'assistant' && message.tool_calls?.some(call => call.function?.name === 'web_search')));
+    const emitToolCall = repeatedToolCall || (searchEnabled && !body.messages.some(message => message.role === 'assistant' && message.tool_calls?.some(call => call.function?.name === 'web_search')));
     const delta = emitToolCall
       ? { role: 'assistant', tool_calls: [{ index: 0, id: `call_search_${++callId}`, type: 'function',
-        function: preparing ? { name: 'prepare_turn', arguments: JSON.stringify({ intent: 'research', mode: 'professional', updates: [] }) } : { name: 'web_search', arguments: JSON.stringify({ query: 'SQLite' }) } }] }
+        function: { name: 'web_search', arguments: JSON.stringify({ query: 'SQLite' }) } }] }
       : { role: 'assistant', content: '本轮回答完成。' };
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     for (const choices of [[{ index: 0, delta, finish_reason: null }],
@@ -76,9 +75,9 @@ test('搜索结果使最终请求超过窗口时发送前硬检查仍拦截', as
   const probe = await openConversation(calibration.config, 'calibration', { enableSearch: true });
   await probe.prompt('搜索', { runId: 'probe', companionTools });
   const sizes = calibration.requests.map(body => estimateContext(body, calibration.config.contextWindow, calibration.config.maxOutputTokens).inputTokens);
-  assert.equal(sizes.length, 3);
-  const largestBeforeResults = Math.max(sizes[0], sizes[1]);
-  const growth = sizes[2] - largestBeforeResults;
+  assert.equal(sizes.length, 2);
+  const largestBeforeResults = sizes[0];
+  const growth = sizes[1] - largestBeforeResults;
   assert.ok(growth > 0, JSON.stringify(sizes));
   await probe.close();
   const fixture = await harness(t, { contextWindow: 65536, includeSummary: true });
@@ -87,7 +86,7 @@ test('搜索结果使最终请求超过窗口时发送前硬检查仍拦截', as
     const reserve = fixture.config.maxOutputTokens + Math.max(128, Math.ceil(fixture.config.contextWindow * 0.01));
     const memoryContext = 'x'.repeat(fixture.config.contextWindow - reserve - largestBeforeResults - Math.ceil(growth / 2));
     await assert.rejects(runtime.prompt('搜索', { runId: 'context', memoryContext, companionTools }));
-    assert.equal(fixture.requests.length, 2);
+    assert.equal(fixture.requests.length, 1);
     assert.ok(fixture.requests.every(body => estimateContext(body, fixture.config.contextWindow, fixture.config.maxOutputTokens).fits));
     assert.equal(fixture.nativeCalls.length, 1);
   } finally { await runtime.close(); }

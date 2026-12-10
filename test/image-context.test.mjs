@@ -14,7 +14,6 @@ import { preflightImageMetadata, BAILIAN_MAX_REQUEST_BYTES } from '../dist/image
 import { ImageAssets } from '../dist/image-assets.js';
 import { validateExtract } from '../dist/auto-memory.js';
 import { messageText } from './fixtures/conversation-context.mjs';
-import { preparationDelta } from './fixtures/turn-preparation.mjs';
 
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII=','base64');
 const imageId=createHash('sha256').update(png).digest('hex');
@@ -36,12 +35,12 @@ test('read_image rejects cumulative inline-image overflow before loading the nex
     try {
       let raw='';for await(const part of req)raw+=part;const body=JSON.parse(raw);requests.push(body);
       const n=requests.length;
-      const delta=n===1?preparationDelta('prepare-budget'):n===2?{role:'assistant',tool_calls:[{index:0,id:'read-overflow',type:'function',
+      const delta=n===1?{role:'assistant',tool_calls:[{index:0,id:'read-overflow',type:'function',
         function:{name:'read_image',arguments:JSON.stringify({imageId:images[4].imageId})}}]}:{role:'assistant',content:'本轮图片容量已满，先处理已经看到的图片。'};
-      if(n===3)assert.match(JSON.stringify(body.messages),/本轮图片的单图、数量或总容量/);
+      if(n===2)assert.match(JSON.stringify(body.messages),/本轮图片的单图、数量或总容量/);
       res.writeHead(200,{'content-type':'text/event-stream'});
       res.write(`data: ${JSON.stringify({id:'budget',model:body.model,choices:[{index:0,delta,finish_reason:null}]})}\n\n`);
-      res.end(`data: ${JSON.stringify({id:'budget',model:body.model,choices:[{index:0,delta:{},finish_reason:n===1||n===2?'tool_calls':'stop'}]})}\n\ndata: [DONE]\n\n`);
+      res.end(`data: ${JSON.stringify({id:'budget',model:body.model,choices:[{index:0,delta:{},finish_reason:n===1?'tool_calls':'stop'}]})}\n\ndata: [DONE]\n\n`);
     }catch(error){errors.push(error);res.writeHead(500);res.end('fixture error');}
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -58,7 +57,7 @@ test('read_image rejects cumulative inline-image overflow before loading the nex
     await h.start();
     assert.equal(await h.handle({route,eventId:'current-images',senderId:'owner',text:'看看图片',mentioned:true,sentAt:new Date().toISOString(),
       imageSources:images.slice(0,4).map((_,i)=>({url:`https://multimedia.nt.qq.com.cn/${i}`}))}),'sent');
-    assert.equal(requests.length,3);assert.equal(loaded.length,4);assert.ok(!loaded.includes(images[4].imageId));assert.deepEqual(errors,[]);
+    assert.equal(requests.length,2);assert.equal(loaded.length,4);assert.ok(!loaded.includes(images[4].imageId));assert.deepEqual(errors,[]);
   }finally{await h.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await rm(dir,{recursive:true,force:true});}
 });
 
@@ -80,8 +79,7 @@ test('QQ引用原图只进入当前请求，历史与容量摘要保留引用并
     }else{
       requests.push(body);
       const current=body.messages.filter(message=>message.role==='user').map(messageText).find(text=>text.includes('[本轮明确输入]'))??'';
-      if(body.tool_choice?.function?.name==='prepare_turn'){delta=preparationDelta(`prepare-${requests.length}`);reason='tool_calls';}
-      else if(current.includes('取原图')&&!body.messages.some(message=>message.role==='tool'&&message.tool_call_id?.startsWith('read-'))){
+      if(current.includes('取原图')&&!body.messages.some(message=>message.role==='tool'&&message.tool_call_id?.startsWith('read-'))){
         delta={role:'assistant',tool_calls:[{index:0,id:`read-${requests.length}`,type:'function',function:{name:'read_image',arguments:JSON.stringify({imageId})}},{index:1,id:`history-${requests.length}`,type:'function',function:{name:'read_history',arguments:JSON.stringify({scope:'room',limit:2})}}]};reason='tool_calls';
       }else delta={role:'assistant',content:'图片回答。'};
     }
@@ -109,7 +107,7 @@ test('QQ引用原图只进入当前请求，历史与容量摘要保留引用并
   assert.doesNotMatch(JSON.stringify(normalized),/PRIVATE_AUTH/);
   let h=open();assert.equal(await h.handle(normalized),'sent');
   assert.equal(await h.handle(normalized),'duplicate');assert.equal(downloads,1);
-  assert.equal(requests.length,2);for(const body of requests)assert.deepEqual(files(body),[{type:'file',file_id:'file-api-fixture-1'}],JSON.stringify(body.messages));
+  assert.equal(requests.length,1);for(const body of requests)assert.deepEqual(files(body),[{type:'file',file_id:'file-api-fixture-1'}],JSON.stringify(body.messages));
   assert.doesNotMatch(JSON.stringify(requests),/PRIVATE_SIGNED|PRIVATE_AUTH|data:image|base64/);
   const message=(eventId,text,extra={})=>({route,eventId,text,senderId:'asker',sentAt:new Date().toISOString(),mentioned:true,...extra});
   assert.equal(await h.handle(message('followup','再解释一下',{quote:{messageId:'quote-1'}})),'sent');

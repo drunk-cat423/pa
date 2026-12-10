@@ -12,7 +12,7 @@ import { MARKDOWN_CHUNK_BYTES, splitMarkdown } from '../dist/markdown-chunks.js'
 import { QQChannel } from '../dist/qq-channel.js';
 import { ConversationStore } from '../dist/store.js';
 import { downgradeSchema30 } from './fixtures/legacy-schema.mjs';
-import { conversationMessages, isPreparationRequest, preparationDelta, totalModelCalls } from './fixtures/turn-preparation.mjs';
+import { conversationMessages } from './fixtures/turn-preparation.mjs';
 
 async function until(predicate, description) {
   const deadline = Date.now() + 5000;
@@ -31,23 +31,12 @@ function currentInput(body) {
 
 async function fixture(t, maxConcurrent = 2) {
   const directory = await mkdtemp(join(tmpdir(), 'pa-channel-async-'));
-  const requests = [], planningRequests = [], sent = [], plans = new Map(), preparations = new Map(), gates = [], harnesses = [], errors = [];
+  const requests = [], sent = [], plans = new Map(), gates = [], harnesses = [], errors = [];
   let send = async (_message, index) => ({ status: 'sent', externalMessageId: `out-${index}` });
   const server = createServer(async (request, response) => {
     try {
       let raw = ''; for await (const chunk of request) raw += chunk;
       const body = JSON.parse(raw), input = currentInput(body);
-      if (isPreparationRequest(body)) {
-        planningRequests.push({ body, input });
-        const delta = preparationDelta(`prepare-${planningRequests.length}`, preparations.get(input.currentMessage.eventId));
-        response.writeHead(200, { 'content-type': 'text/event-stream' });
-        for (const [value, finish] of [[delta, null], [{}, 'tool_calls']]) {
-          response.write(`data: ${JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1,
-            model: 'fixture', choices: [{ index: 0, delta: value, finish_reason: finish }] })}\n\n`);
-        }
-        response.end('data: [DONE]\n\n');
-        return;
-      }
       requests.push({ body, input });
       const step = plans.get(input.currentMessage.eventId)?.shift() ?? { answer: `回答：${input.currentMessage.text}` };
       if (step.gate) await step.gate.promise;
@@ -106,7 +95,7 @@ async function fixture(t, maxConcurrent = 2) {
     await rm(directory, { recursive: true, force: true });
     assert.deepEqual(errors, []);
   });
-  return { config, route, other, requests, planningRequests, totalCalls: () => totalModelCalls(requests, planningRequests), sent, plans, preparations, inspect, gate, harness, message, tasks,
+  return { config, route, other, requests, totalCalls: () => requests.length, sent, plans, inspect, gate, harness, message, tasks,
     send: operation => { send = operation; } };
 }
 
@@ -172,7 +161,6 @@ test('同群长回答分段与其它回答按队列顺序完成', async t => {
   const f = await fixture(t), output = f.gate(), h = f.harness();
   const answer = '甲'.repeat(450) + '乙'.repeat(450) + '丙'.repeat(200);
   f.plans.set('long', [{ answer }]);
-  f.preparations.set('depth', { intent: 'question', mode: 'professional', progressText: '我仔细分析一下。', updates: [] });
   f.plans.set('depth', [{ answer: '专业最终回答' }]);
   f.send(async (message, index) => {
     if (message.replyToMessageId === 'long' && message.partIndex === 0) await output.promise;
@@ -184,7 +172,7 @@ test('同群长回答分段与其它回答按队列顺序完成', async t => {
   await until(() => f.tasks().find(task => task.eventId === 'depth')?.status === 'queued', '专业回答留在持久队列');
   const normal = h.handle(f.message('normal', '普通问题', { senderId: 'carol' }));
   await until(() => f.tasks().find(task => task.eventId === 'normal')?.status === 'queued', '其它回答留在持久队列');
-  assert.equal(f.totalCalls(),2,'慢投递期间本房间不产生更多模型调用');
+  assert.equal(f.totalCalls(),1,'慢投递期间本房间不产生更多模型调用');
   assert.equal(f.sent.length, 1);
   output.release();
   assert.deepEqual(await Promise.all([first, depth, normal]), ['sent', 'sent', 'sent']);
@@ -192,12 +180,8 @@ test('同群长回答分段与其它回答按队列顺序完成', async t => {
   assert.equal(f.sent[0].replyToMessageId,'long');
   assert.ok(f.sent.slice(1).some(message => message.text === '回答：普通问题'));
   assert.ok(f.sent.slice(1).some(message => message.text === '专业最终回答'));
-  assert.ok(f.planningRequests.some(request => request.input.currentMessage.eventId === 'depth'));
-  assert.equal(f.inspect(db => JSON.parse(db.prepare(`SELECT p.plan_json FROM turn_preparations p
-    JOIN messages m ON m.id=p.source_message_id WHERE m.external_event_id='depth'`).get().plan_json).mode), 'professional');
-  assert.equal(f.sent.filter(message => message.text === '我仔细分析一下。').length, 1);
-  assert.equal(f.inspect(db => db.prepare('SELECT count(*) n FROM run_progress').get().n), 1);
-  assert.equal(f.totalCalls(), 6);
+  assert.equal(f.inspect(db => db.prepare('SELECT count(*) n FROM run_progress').get().n), 0);
+  assert.equal(f.totalCalls(), 3);
 });
 
 test('损坏canonical JSONL不阻止新聊天或其它房间启动',async t=>{
@@ -208,7 +192,7 @@ test('损坏canonical JSONL不阻止新聊天或其它房间启动',async t=>{
   assert.equal(h.info().persistence.length,2);
   assert.equal(await h.handle(f.message('safe','正常问题',{route:f.other})),'sent');
   assert.equal(await h.handle(f.message('old-bad','旧文件损坏的房间仍正常')),'sent');
-  assert.equal(f.totalCalls(),4);
+  assert.equal(f.totalCalls(),2);
 });
 
 test('QQChannel 并发令牌去重、退避重连超过5次且2次RESUME失败后回退IDENTIFY，明确鉴权失败仍停止',async()=>{

@@ -19,8 +19,6 @@ import type { ResearchToolContext } from './research-tools.js';
 import type {ReminderToolContext} from './reminder-tools.js';
 import type { TaskToolContext } from './codex-tools.js';
 import type { ResearchSender } from './research-service.js';
-import { researchUrls } from './research-target.js';
-import type { AnswerGroundingContext, GroundingSource } from './answer-grounding.js';
 import { labeledPerson, messagePeople, personLabel } from './context-people.js';
 
 export class PersistenceError extends Error {
@@ -351,7 +349,6 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
           const quoteContext = quotedMessage ? { quotedMessage } : {};
           let recalled: { content?: string; refs: MemoryRef[] };
           let conversationContext: string | undefined;
-          let answerGroundingContext: AnswerGroundingContext | undefined;
           let imageProjections: ImageProjection[] = [];
           let topics = await abortable(background.retrieve(text, controller.signal), controller.signal);
           const buildMemories = () => {
@@ -413,24 +410,6 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
               if (!fits()) payload.topics.pop();
             }
             const snapshot = persist(() => openedStore.autoMemory.conversationContext(conversation.id, inputExternal?.existingMessageId));
-            if(inputExternal) {
-              const sources: GroundingSource[] = snapshot.messages.map(message=>({id:message.id,role:message.role,text:message.text,
-                ...(message.senderId?{senderId:message.senderId}:{}),...(message.personId?{personId:message.personId}:{}),
-                ...(message.senderName?{senderName:message.senderName}:{}),corrected:false}));
-              if(quoteSourceMessageId && quoteSource?.senderId && !sources.some(source=>source.id===quoteSourceMessageId)) {
-                const quoteActor=openedStore.findActor(conversation.id,quoteSource.senderId);
-                const quotePerson=quoteActor?openedStore.autoMemory.personForActor(quoteActor):undefined;
-                sources.push({id:quoteSourceMessageId,role:quoteSource.role,text:[...quoteSource.text].slice(0,2000).join(''),
-                  senderId:quoteSource.senderId,...(quotePerson?{personId:quotePerson}:{}),
-                  corrected:false});
-              }
-              if(inputExternal.existingMessageId) sources.push({id:inputExternal.existingMessageId,role:'user',text,
-                senderId:inputExternal.senderId,...(identity?{personId:identity.currentSender.personId}:{}),
-                ...(inputExternal.senderName?{senderName:inputExternal.senderName}:{}),corrected:false});
-              answerGroundingContext={roomType:route?.roomType==='group'?'group':'private',
-                currentSender:{senderId:inputExternal.senderId,...(identity?{personId:identity.currentSender.personId}:{}),
-                  ...(inputExternal.senderName?{senderName:inputExternal.senderName}:{})},currentQuestion:text,sources};
-            }
             imageProjections = [];
             const seenImages = new Set<string>();
             const addImages = (images: import('./image-context.js').MessageImage[], content: ImageContent[]) => {
@@ -543,9 +522,6 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
               ...(conversationContext ? { conversationContext } : {}),
               ...(recalled.content ? { memoryContext: recalled.content } : {}), memoryRefs: recalled.refs,
               ...(inputExternal ? { companionTools: {
-                ...(answerGroundingContext?{answerGrounding:answerGroundingContext}:{}),
-                ...(config.fetch?.enabled && /能(?:不能|否)?.{0,12}(?:看|读)|(?:读|看|打开|访问)(?:一下|下|这个|链接|网页|仓库)|(?:总结|分析).{0,12}(?:网页|链接|仓库)/u.test(text)
-                  && researchUrls(text).length === 1 ? { verifyLink: researchUrls(text)[0] } : {}),
                 ...(options.researchContext ? { research: options.researchContext(conversation.id, run.inputMessageId, sendResearch) } : {}),
                 ...(options.reminderContext ? {reminders:options.reminderContext(conversation.id,run.inputMessageId)} : {}),
                 ...(options.taskToolContext ? { tasks: options.taskToolContext(run.inputMessageId, inputExternal.senderId, text, Boolean(imageProjections.length)) } : {}),

@@ -9,7 +9,6 @@ import { ConversationStore } from '../dist/store.js';
 import { ReminderService } from '../dist/reminder-service.js';
 import { openConversation } from '../dist/runtime.js';
 import { nextRecurrenceMs, REMINDER_RECEIPT_RETENTION_MS } from '../dist/work-ledger-store.js';
-import { preparationDelta } from './fixtures/turn-preparation.mjs';
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'pa-reminder-recurrence-'));
@@ -324,16 +323,19 @@ test('runtime 接线 update_reminder 返回更新回执后结束本轮并带确�
       const body = JSON.parse(raw);
       requests.push(body);
       const delta = requests.length === 1
-        ? preparationDelta('prepare')
-        : {
+        ? {
           role: 'assistant',
           tool_calls: [{
             index: 0, id: 'call-upd', type: 'function',
             function: { name: 'update_reminder', arguments: JSON.stringify({ id: 'w-1', goal: '改后事项' }) },
           }],
+        }
+        : {
+          role: 'assistant',
+          content: JSON.parse(body.messages.findLast(m => m.role === 'tool').content.split('\n').at(-1)).confirmation,
         };
       res.writeHead(200, { 'content-type': 'text/event-stream' });
-      for (const [value, finish] of [[delta, null], [{}, 'tool_calls']]) {
+      for (const [value, finish] of [[delta, null], [{}, delta.tool_calls ? 'tool_calls' : 'stop']]) {
         res.write(`data: ${JSON.stringify({ id: 'fix', choices: [{ index: 0, delta: value, finish_reason: finish }] })}\n\n`);
       }
       res.end('data: [DONE]\n\n');

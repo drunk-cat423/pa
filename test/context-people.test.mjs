@@ -130,7 +130,7 @@ test('speaker swap incident keeps source speaker, original AI reply target, quot
     assert.equal(Object.hasOwn(history.messages.find(item => item.text.includes('八个小时')), 'replyToLabel'), false);
     assert.equal(history.messages.find(item => item.role === 'assistant').replyToLabel, labelA);
   } finally { store.close(); }
-  assert.equal(f.requests.length, 8, 'four ordinary turns should each use the normal two model requests');
+  assert.equal(f.requests.length, 4, 'four ordinary turns should each use 1 model request');
 });
 
 test('Pi续问与旧Bot话题同时出现时，真实请求保留最近对象并明确检索仅作辅助', async t => {
@@ -163,7 +163,7 @@ test('Pi续问与旧Bot话题同时出现时，真实请求保留最近对象并
   assert.ok(serialized.includes('检索Topic是历史讨论的辅助参考'));
   assert.ok(serialized.includes('当前问题与紧邻问答决定本轮对象'));
   assert.equal(currentTurnInput(request).currentMessage.text, '仔细讲讲身份隔离的部分吧');
-  assert.equal(f.requests.length, 6, 'reference handling adds no classifier call to the three normal turns');
+  assert.equal(f.requests.length, 3, 'reference handling adds no classifier call to the three normal turns');
 });
 
 test('旧画像报错保留为历史，回答阶段仍携带现行契约且不重启写入', async t => {
@@ -197,20 +197,19 @@ test('旧画像报错保留为历史，回答阶段仍携带现行契约且不�
   const prefix = conversationContext(f.requests.at(-1)).historyRaw;
   const callsBefore = f.requests.length;
   assert.equal(await harness.handle(f.message('current-profile', question, 'a')), 'sent');
-  const [preparation, response] = f.requests.slice(callsBefore);
-  assert.equal(f.requests.length, callsBefore + 2, 'no rule classifier, rewrite or extra model request');
-  const prepareTool = preparation.tools.find(tool => tool.function.name === 'prepare_turn');
-  assert.match(prepareTool.function.description, /不必连续摘录currentMessage.text/);
-  assert.deepEqual(response.tools, preparation.tools, 'channel tools stay unified across prepare and answer');
+  const [response] = f.requests.slice(callsBefore);
+  assert.equal(f.requests.length, callsBefore + 1, 'plain query completes in 1 model request');
+  const saveTool = response.tools.find(tool => tool.function.name === 'save_memory');
+  assert.match(saveTool.function.description, /不必连续摘录currentMessage.text/);
   assert.equal(response.tool_choice, 'auto');
   const lastContent = response.messages.at(-1).content;
   const lastText = typeof lastContent === 'string' ? lastContent : lastContent.map(part => part.text ?? '').join('');
-  assert.equal(JSON.parse(lastText.split('\n').slice(1).join('\n')).stage, 'answer', 'answer cannot reopen the write phase');
+  assert.equal(JSON.parse(lastText.split('\n').slice(1).join('\n')).toolsClosed, false);
   const responseRules = response.messages.filter(message => message.role === 'system').map(message => message.content).join('\n');
-  assert.match(responseRules, /当前画像内容契约（本阶段仍不可写入）/);
+  assert.match(responseRules, /当前画像内容契约/);
   assert.match(responseRules, /不必连续摘录currentMessage.text/);
   assert.match(responseRules, /当前明确确认紧邻提议时可归纳被确认内容/);
-  for (const request of [preparation, response]) {
+  for (const request of [response]) {
     const system = request.messages.filter(message => message.role === 'system').map(message => message.content).join('\n');
     assert.match(system, /旧限制、旧报错解释或待授权提案只说明当时情况/);
     assert.match(system, /不在本轮未问及时追办旧提案/);

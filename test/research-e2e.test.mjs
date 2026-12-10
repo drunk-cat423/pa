@@ -13,7 +13,7 @@ import { ChannelHarness } from '../dist/channel-harness.js';
 import { QQChannel } from '../dist/qq-channel.js';
 import { ConversationStore } from '../dist/store.js';
 
-import { currentMessage, isPreparationRequest, preparationDelta } from './fixtures/turn-preparation.mjs';
+import { currentMessage } from './fixtures/turn-preparation.mjs';
 
 const sourceUrl = 'https://example.com/research-source';
 const report = '# CUA 部署研究\n\n## 结论\n报告应保留完整内容，仅在需要时读取。\n\n'
@@ -47,39 +47,36 @@ async function fixture(t) {
       const worker = message ? undefined : JSON.parse(userText(body));
       requests.push({ body, message, worker });
       let step;
-      if (isPreparationRequest(body)) step = { delta: preparationDelta(`prepare-${requests.length}`) };
+      const plan = message ? plans.get(message.eventId) : phasePlans.get(`${worker.task.title}:${worker.phase}`)
+        ?? (worker.phase === 'write' ? workerPlans.get(worker.task.title) : undefined);
+      if (!message) {
+        assert.equal(worker.budget, undefined);
+        assert.doesNotMatch(userText(body), /"suggestedSections"/);
+        assert.deepEqual(body.thinking, { type: 'enabled' }); assert.equal(body.reasoning_effort, 'high');
+        assert.equal(body.max_tokens, undefined); assert.equal(body.max_completion_tokens, undefined);
+        assert.ok(['none', 'auto'].includes(body.tool_choice));
+        if (worker.phase === 'plan' || worker.phase === 'write') {
+          assert.equal(body.tool_choice, 'none'); assert.deepEqual(body.tools ?? [], []);
+          assert.ok(body.messages.every(message => message.role !== 'tool' && !message.tool_calls));
+          assert.equal(worker.materialIndex, undefined);
+          assert.equal(worker.plan, undefined);
+        } else if (worker.phase === 'collect') {
+          assert.equal(worker.section, undefined);
+          assert.equal(worker.writeMode, undefined);
+          assert.equal(worker.collectionNote, undefined);
+          const instructions = body.messages.filter(m=>['system','developer'].includes(m.role));
+          assert.doesNotMatch(JSON.stringify(instructions), /写作元数据summary|150至220/);
+        } else if (worker.phase === 'review') {
+          assert.ok((body.tools ?? []).every(tool => tool.function.name === 'read_research_material'));
+          for (const key of ['collectionNote','writeMode','previousMaterial','materialIndex','remainingGaps','plan']) assert.equal(worker[key], undefined);
+        }
+      }
+      if (!plan && worker?.phase === 'plan') step = answer(planOutput());
+      else if (!plan && worker?.phase === 'collect') step = answer('沿用已有材料，未补充新来源。');
+      else if (!plan && worker?.phase === 'review') step = answer(reviewOutput());
       else {
-        const plan = message ? plans.get(message.eventId) : phasePlans.get(`${worker.task.title}:${worker.phase}`)
-          ?? (worker.phase === 'write' ? workerPlans.get(worker.task.title) : undefined);
-        if (!message) {
-          assert.equal(worker.budget, undefined);
-          assert.doesNotMatch(userText(body), /"suggestedSections"/);
-          assert.deepEqual(body.thinking, { type: 'enabled' }); assert.equal(body.reasoning_effort, 'high');
-          assert.equal(body.max_tokens, undefined); assert.equal(body.max_completion_tokens, undefined);
-          assert.ok(['none', 'auto'].includes(body.tool_choice));
-          if (worker.phase === 'plan' || worker.phase === 'write') {
-            assert.equal(body.tool_choice, 'none'); assert.deepEqual(body.tools ?? [], []);
-            assert.ok(body.messages.every(message => message.role !== 'tool' && !message.tool_calls));
-            assert.equal(worker.materialIndex, undefined);
-            assert.equal(worker.plan, undefined);
-          } else if (worker.phase === 'collect') {
-            assert.equal(worker.section, undefined);
-            assert.equal(worker.writeMode, undefined);
-            assert.equal(worker.collectionNote, undefined);
-            const instructions = body.messages.filter(m=>['system','developer'].includes(m.role));
-            assert.doesNotMatch(JSON.stringify(instructions), /写作元数据summary|150至220/);
-          } else if (worker.phase === 'review') {
-            assert.ok((body.tools ?? []).every(tool => tool.function.name === 'read_research_material'));
-            for (const key of ['collectionNote','writeMode','previousMaterial','materialIndex','remainingGaps','plan']) assert.equal(worker[key], undefined);
-          }
-        }
-        if (!plan && worker?.phase === 'plan') step = answer(planOutput());
-        else if (!plan && worker?.phase === 'collect') step = answer('沿用已有材料，未补充新来源。');
-        else if (!plan && worker?.phase === 'review') step = answer(reviewOutput());
-        else {
-          assert.ok(plan?.length, `没有为本次请求设置步骤：${message?.eventId ?? `${worker.task.title}:${worker.phase}`}`);
-          const next = plan.shift(); step = typeof next === 'function' ? next(body) : next;
-        }
+        assert.ok(plan?.length, `没有为本次请求设置步骤：${message?.eventId ?? `${worker.task.title}:${worker.phase}`}`);
+        const next = plan.shift(); step = typeof next === 'function' ? next(body) : next;
       }
       if (step.httpError) { response.writeHead(500, { 'content-type': 'application/json' });
         response.end(JSON.stringify({ error: { message: 'fixture unknown provider error' } })); return; }
@@ -247,39 +244,42 @@ test('章节报告不继承聊天输出上限，程序组装长正文；伪调�
   assert.equal(f.requests.filter(r => r.message).every(r => (r.body.max_tokens ?? r.body.max_completion_tokens) === 4096), true);
 });
 
-test('明确检查链接必须真实读取，不能只凭URL文字回答能看到', async t => {
+test('含链接消息由模型按需调用 web_fetch 读取，取消 verifyLink 强制抓取与未读报错', async t => {
   const f = await fixture(t), h = await f.harness();
   const requestsBefore = f.requests.length;
-  f.plans.set('verify', [request => {
-    assert.equal(request.tool_choice, 'auto');
-    assert.match(JSON.stringify(request.messages), /PAGE_EVIDENCE/);
-    return answer('能看到网页正文。');
-  }]);
+  f.plans.set('verify', [
+    request => {
+      assert.equal(request.tool_choice, 'auto');
+      assert.match(JSON.stringify(request.messages), /消息含链接且需了解或核对内容时按需调web_fetch读取/);
+      return call('web_fetch', { url: sourceUrl });
+    },
+    request => {
+      assert.equal(request.tool_choice, 'auto');
+      assert.match(JSON.stringify(request.messages), /PAGE_EVIDENCE/);
+      return answer('能看到网页正文。');
+    },
+  ]);
   assert.equal(await h.handle(f.message('verify', `${sourceUrl}\n能看到内容不？只回答能不能。`)), 'sent');
   assert.deepEqual(f.pages, [sourceUrl]);
   assert.equal(f.requests.length - requestsBefore, 2);
-  f.plans.set('canonical', [request => {
-    assert.equal(request.tool_choice, 'auto');
-    assert.match(JSON.stringify(request.messages), /PAGE_EVIDENCE/);
-    return answer('已读到网页正文。');
-  }]);
-  assert.equal(await h.handle(f.message('canonical', 'https://example.com/#readme\n能看到内容吗？')), 'sent');
-  assert.deepEqual(f.pages, [sourceUrl, 'https://example.com/']);
-  assert.equal(f.requests.length - requestsBefore, 4);
   f.pageFails(true);
-  f.plans.set('fail-link', [request => {
-    assert.equal(request.tool_choice, 'auto');
-    assert.match(JSON.stringify(request.messages), /本轮指定链接直接读取失败/);
-    return answer('网页暂时无法读取。');
-  }]);
+  f.plans.set('fail-link', [
+    call('web_fetch', { url: sourceUrl }),
+    request => {
+      assert.equal(request.tool_choice, 'auto');
+      assert.match(JSON.stringify(request.messages), /失败|无法|network|error/i);
+      return answer('网页暂时无法读取。');
+    },
+  ]);
   assert.equal(await h.handle(f.message('fail-link', `${sourceUrl}\n能看到内容吗？`)), 'sent');
   const { openConversation } = await import('../dist/runtime.js');
-  const blockedRuntime = await openConversation({ ...f.config, fetch: { ...f.config.fetch, enabled: false } }, 'verify-unattempted', { enableSearch: true });
+  const noFetchRuntime = await openConversation({ ...f.config, fetch: { ...f.config.fetch, enabled: false } }, 'no-fetch-unblocked', { enableSearch: true });
   try {
-    f.plans.set('skip-unattempted', [answer('能看到。')]);
-    await assert.rejects(blockedRuntime.prompt('\n' + JSON.stringify({ currentMessage: { eventId: 'skip-unattempted', text: `${sourceUrl}\n能看到内容吗？` } }), {
+    f.plans.set('skip-unattempted', [answer('当前未开启网页读取工具，暂时看不到链接里的内容。')]);
+    const reply = await noFetchRuntime.prompt('\n' + JSON.stringify({ currentMessage: { eventId: 'skip-unattempted', text: `${sourceUrl}\n能看到内容吗？` } }), {
       runId: 'skip-unattempted',
-      companionTools: { verifyLink: sourceUrl, prepareTurn: p => ({ prepared: true, mode: p.mode, saved: [] }), readHistory: () => [] },
-    }), /本轮尚未实际读取指定链接/);
-  } finally { await blockedRuntime.close(); }
+      companionTools: { prepareTurn: p => ({ prepared: true, mode: p.mode, saved: [] }), readHistory: () => [] },
+    });
+    assert.match(reply, /暂时看不到/);
+  } finally { await noFetchRuntime.close(); }
 });

@@ -9,27 +9,13 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { ChannelHarness } from '../dist/channel-harness.js';
-import { isPreparationRequest, preparationDelta, totalModelCalls } from './fixtures/turn-preparation.mjs';
 
-test('搜索及后续网页核验不附网址，单独读取网页仍保留来源，实际工具参数与投递落库', async t => {
+test('搜索及后续网页核验保留实际抓取来源，单独读取网页仍保留来源，实际工具参数与投递落库', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'pa-channel-web-'));
-  const requests = [], planningRequests = [], sent = [], nativeSearch = [], pageRequests = [], dnsRequests = [];
+  const requests = [], sent = [], nativeSearch = [], pageRequests = [], dnsRequests = [];
   const server = createServer(async (request, response) => {
     let text = ''; for await (const chunk of request) text += chunk;
     const body = JSON.parse(text);
-    if (isPreparationRequest(body)) {
-      planningRequests.push(body);
-      const delta = preparationDelta(`prepare-${planningRequests.length}`, planningRequests.length === 1
-        ? { intent: 'research', mode: 'professional', progressText: '我先查找并核对资料。', updates: [] }
-        : { intent: 'question', mode: 'casual', updates: [] });
-      response.writeHead(200, { 'content-type': 'text/event-stream' });
-      for (const choices of [[{ index: 0, delta, finish_reason: null }], [{ index: 0, delta: {}, finish_reason: 'tool_calls' }]]) {
-        response.write(`data: ${JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1,
-          model: 'test', choices })}\n\n`);
-      }
-      response.end('data: [DONE]\n\n');
-      return;
-    }
     requests.push(body);
     const tool = requests.length === 1 ? 'web_search' : [2, 4].includes(requests.length) ? 'web_fetch' : undefined;
     const argumentsText = JSON.stringify(tool === 'web_search' ? { query: '与 example.com search-source 有关的资料' }
@@ -96,8 +82,7 @@ test('搜索及后续网页核验不附网址，单独读取网页仍保留来�
   assert.equal(pageRequests.length, 1);
   assert.equal(pageRequests[0].url, 'https://example.com/search-source');
   assert.equal(requests[0].tool_choice, 'auto');
-  const expectedTools = ['prepare_turn', 'read_history', 'web_search', 'web_fetch', 'create_reminder', 'list_reminders', 'get_reminder', 'update_reminder', 'cancel_reminder'].sort();
-  assert.deepEqual(planningRequests[0].tools.map(tool => tool.function.name).sort(), expectedTools);
+  const expectedTools = ['save_memory', 'read_history', 'web_search', 'web_fetch', 'create_reminder', 'list_reminders', 'get_reminder', 'update_reminder', 'cancel_reminder'].sort();
   assert.deepEqual(requests[0].tools.map(tool => tool.function.name).sort(), expectedTools);
   assert.ok(nativeSearch[0].messages[0].content[0].text.endsWith('Perform a web search for the query: 与 example.com search-source 有关的资料'));
   assert.deepEqual(requests[0].tools.find(tool => tool.function.name === 'web_search').function.parameters.required, ['query']);
@@ -105,7 +90,7 @@ test('搜索及后续网页核验不附网址，单独读取网页仍保留来�
   assert.match(JSON.stringify(requests[1].messages.filter(message => message.role === 'tool')), /https:\/\/example.com\/search-source/);
   assert.match(JSON.stringify(requests[2].messages.filter(message => message.role === 'tool')), /PAGE_MARKER/);
   assert.ok(sent.length > 1);
-  assert.doesNotMatch(sent.map(part => part.text).join(''), /参考链接|https?:\/\//);
+  assert.match(sent.map(part => part.text).join(''), /\[参考链接\]\nhttps:\/\/example\.com\/search-source/);
   assert.ok(sent.every(part => Buffer.byteLength(part.text) <= 1500));
   const previousSends = sent.length;
   assert.equal(await harness.handle(message('https://example.com/article')), 'sent');
@@ -125,9 +110,9 @@ test('搜索及后续网页核验不附网址，单独读取网页仍保留来�
   assert.equal(documents.length, 2);
   assert.equal(documents[0].summary,'');
   assert.equal(documents[0].pages_json,'[]');
-  assert.doesNotMatch(documents[0].rendered_body, /参考链接|https?:\/\//);
-  assert.match(documents[1].rendered_body, /\[参考链接\]\nhttps:\/\/example.com\/article$/);
-  assert.equal(totalModelCalls(requests, planningRequests), 7);
+  assert.match(documents[0].rendered_body, /\[参考链接\]\nhttps:\/\/example\.com\/search-source$/);
+  assert.match(documents[1].rendered_body, /\[参考链接\]\nhttps:\/\/example\.com\/article$/);
+  assert.equal(requests.length, 5);
   assert.equal(await harness.handle(message('https://example.com/no-mention', false)), 'observed');
   assert.equal(pageRequests.length, 2);
   await harness.close();
@@ -136,14 +121,14 @@ test('搜索及后续网页核验不附网址，单独读取网页仍保留来�
     const parts = database.prepare('SELECT text, status, external_message_id FROM delivery_parts ORDER BY rowid').all();
     const views = database.prepare('SELECT text, status, external_message_id FROM answer_page_views ORDER BY rowid').all();
     const progress = database.prepare('SELECT text, status, external_message_id FROM run_progress ORDER BY rowid').all();
-    assert.deepEqual(progress.map(item => item.text), ['我先查找并核对资料。', '我看一下链接里的内容。']);
+    assert.deepEqual(progress.map(item => item.text), ['我查一下相关资料。', '我看一下链接里的内容。']);
     assert.ok(progress.every(item => item.status === 'sent' && item.external_message_id));
     const progressIds = new Set(progress.map(item => item.external_message_id));
     const replySent = sent.filter((_message, index) => !progressIds.has('part-' + (index + 1)));
     assert.equal(views.length,0);
     assert.deepEqual(parts.map(part => part.text), replySent.map(part => part.text));
     assert.ok(parts.every(part => part.status === 'sent' && part.external_message_id));
-    assert.doesNotMatch(parts.map(part => part.text).join(''), /https:\/\/example.com\/search-source/);
+    assert.match(parts.map(part => part.text).join(''), /https:\/\/example.com\/search-source/);
     assert.match(parts.map(part => part.text).join(''), /https:\/\/example.com\/article/);
   } finally { database.close(); }
 });

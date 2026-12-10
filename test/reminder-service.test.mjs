@@ -8,7 +8,6 @@ import {ChannelHarness} from '../dist/channel-harness.js';
 import {ConversationStore} from '../dist/store.js';
 import {ReminderService} from '../dist/reminder-service.js';
 import {requestTimeData} from '../dist/request-time.js';
-import {preparationDelta} from './fixtures/turn-preparation.mjs';
 
 const route={channel:'qq',accountId:'fixture',roomType:'group',roomId:'group-one'};
 async function until(predicate){const deadline=Date.now()+4000;while(!predicate()){if(Date.now()>deadline)throw new Error('等待提醒超时');await new Promise(r=>setTimeout(r,10));}}
@@ -32,11 +31,13 @@ test('真实harness落库后确认，重开服务由1秒循环补提醒，群目
   const server=createServer(async(req,res)=>{
     try{
       let raw='';for await(const part of req)raw+=part;const body=JSON.parse(raw);requests.push(body);
-      const delta=body.tool_choice?.function?.name==='prepare_turn'?preparationDelta('prepare'):
-        {role:'assistant',tool_calls:[{index:0,id:'reminder-create',type:'function',function:{name:'create_reminder',arguments:JSON.stringify({
+      const lastTool=body.messages.findLast(m=>m.role==='tool');
+      const delta=lastTool
+        ? {role:'assistant',content:JSON.parse(lastTool.content.split('\n').at(-1)).confirmation}
+        : {role:'assistant',tool_calls:[{index:0,id:'reminder-create',type:'function',function:{name:'create_reminder',arguments:JSON.stringify({
           key:'expense',goal:'提交报销',remindAt:new Date(due).toISOString(),timezone:'Asia/Shanghai'})}}]};
       res.writeHead(200,{'content-type':'text/event-stream'});
-      for(const [value,finish]of[[delta,null],[{},'tool_calls']])res.write('data: '+JSON.stringify({id:'fixture',choices:[{index:0,delta:value,finish_reason:finish}]})+'\n\n');
+      for(const [value,finish]of[[delta,null],[{},delta.tool_calls?'tool_calls':'stop']])res.write('data: '+JSON.stringify({id:'fixture',choices:[{index:0,delta:value,finish_reason:finish}]})+'\n\n');
       res.end('data: [DONE]\n\n');
     }catch(e){errors.push(e);res.writeHead(500);res.end();}
   });
@@ -98,10 +99,11 @@ test('私聊补充时间继承原事项，第二轮两次模型请求后绑定�
     try{
       let raw='';for await(const part of req)raw+=part;const body=JSON.parse(raw);requests.push(body);
       let delta;
-      if(body.tool_choice?.function?.name==='prepare_turn')delta=preparationDelta('prepare');
-      else if(requests.length===2)delta={role:'assistant',content:clarification};
+      const lastTool=body.messages.findLast(m=>m.role==='tool');
+      if(requests.length===1)delta={role:'assistant',content:clarification};
+      else if(lastTool)delta={role:'assistant',content:JSON.parse(lastTool.content.split('\n').at(-1)).confirmation};
       else {
-        assert.equal(requests.length,4);
+        assert.equal(requests.length,2);
         const context=JSON.stringify(body.messages);
         assert.ok(context.includes(firstText));assert.ok(context.includes(clarification));assert.ok(context.includes(secondText));
         delta={role:'assistant',tool_calls:[{index:0,id:'reminder-create-private',type:'function',function:{name:'create_reminder',arguments:JSON.stringify({
@@ -119,10 +121,10 @@ test('私聊补充时间继承原事项，第二轮两次模型请求后绑定�
   t.after(async()=>{await h.close();server.closeAllConnections();await new Promise(r=>server.close(r));rmSync(dir,{recursive:true,force:true});assert.deepEqual(errors,[]);});
   await h.start();
   assert.equal(await h.handle({route,eventId:'private-first',senderId:'member_private',text:firstText,mentioned:false,sentAt:new Date().toISOString()}),'sent');
-  assert.equal(sent.length,1);assert.match(sent[0].text,/明天晚上8点/);assert.equal(requests.length,2);
+  assert.equal(sent.length,1);assert.match(sent[0].text,/明天晚上8点/);assert.equal(requests.length,1);
   assert.equal(await h.handle({route,eventId:'private-second',senderId:'member_private',text:secondText,mentioned:false,sentAt:new Date().toISOString()}),'sent');
-  assert.equal(requests.length,4);assert.equal(sent.length,2);assert.match(sent[1].text,/已安排.*北京时间/);
-  const createTool=requests[3].tools.find(tool=>tool.function.name==='create_reminder');
+  assert.equal(requests.length,3);assert.equal(sent.length,2);assert.match(sent[1].text,/已安排.*北京时间/);
+  const createTool=requests[2].tools.find(tool=>tool.function.name==='create_reminder');
   assert.ok(createTool);assert.ok(!('requestQuote' in createTool.function.parameters.properties));
   const inspect=new ConversationStore(join(config.dataDir,'pa.sqlite'));
   try{

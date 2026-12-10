@@ -1,6 +1,5 @@
 import { MemoryError } from './memory-types.js';
 import type { ProfileSubjectEvidence } from './profile-attribution.js';
-import { ANSWER_GROUNDING_SCHEMA, validateAnswerGrounding, type AnswerGroundingPlan } from './answer-grounding.js';
 
 export type ReplyMode = 'casual' | 'standard' | 'professional';
 export interface TurnUpdate {
@@ -16,7 +15,6 @@ export interface TurnPlan {
   mode: ReplyMode;
   updates: TurnUpdate[];
   progressText?: string;
-  grounding?: AnswerGroundingPlan;
 }
 export interface TurnReceipt {
   prepared: true;
@@ -25,25 +23,51 @@ export interface TurnReceipt {
   error?: string;
 }
 
+const TURN_UPDATES_SCHEMA = {
+  type: 'array',
+  maxItems: 8,
+  items: {
+    type: 'object',
+    properties: {
+      target: { type: 'string', enum: ['sender', 'mentioned_person', 'ai_self', 'room_rule', 'room_memory'] },
+      content: { type: 'string', minLength: 1, maxLength: 4000 },
+      sourceType: { type: 'string', enum: ['self', 'third_party'] },
+      senderId: { type: 'string', minLength: 1, maxLength: 512 },
+      key: { type: 'string', minLength: 1, maxLength: 80 },
+      subject: {
+        type: 'object',
+        properties: {
+          subjectKind: { type: 'string', enum: ['self', 'mention', 'name', 'ai'] },
+          subjectQuote: { type: 'string', minLength: 1, maxLength: 512 },
+        },
+        required: ['subjectKind', 'subjectQuote'],
+        additionalProperties: false,
+      },
+    },
+    required: ['target', 'content'],
+    additionalProperties: false,
+  },
+};
+
 export const TURN_PLAN_SCHEMA = { type: 'object', properties: {
-  grounding: ANSWER_GROUNDING_SCHEMA,
   intent: { type: 'string', enum: ['social', 'question', 'research', 'memory_update'] },
   mode: { type: 'string', enum: ['casual', 'standard', 'professional'] },
   progressText: { type: 'string', minLength: 1, maxLength: 60 },
-  updates: { type: 'array', maxItems: 8, items: { type: 'object', properties: {
-    target: { type: 'string', enum: ['sender', 'mentioned_person', 'ai_self', 'room_rule', 'room_memory'] },
-    content: { type: 'string', minLength: 1, maxLength: 4000 },
-    sourceType: { type: 'string', enum: ['self', 'third_party'] },
-    senderId: { type: 'string', minLength: 1, maxLength: 512 },
-    key: { type: 'string', minLength: 1, maxLength: 80 },
-    subject: { type: 'object', properties: { subjectKind: {type:'string',enum:['self','mention','name','ai']},
-      subjectQuote: {type:'string',minLength:1,maxLength:512} }, required:['subjectKind','subjectQuote'],additionalProperties:false },
-  }, required: ['target', 'content'], additionalProperties: false } },
+  updates: TURN_UPDATES_SCHEMA,
 }, required: ['intent', 'mode', 'updates'], additionalProperties: false };
+
+export const SAVE_MEMORY_SCHEMA = {
+  type: 'object',
+  properties: {
+    updates: { ...TURN_UPDATES_SCHEMA, minItems: 1 },
+  },
+  required: ['updates'],
+  additionalProperties: false,
+};
 
 export function validateTurnPlan(value: unknown): TurnPlan {
   const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
-  if (!object(value) || Object.keys(value).some(k => !['intent', 'mode', 'updates', 'progressText','grounding'].includes(k))
+  if (!object(value) || Object.keys(value).some(k => !['intent', 'mode', 'updates', 'progressText'].includes(k))
     || !['social', 'question', 'research', 'memory_update'].includes(String(value.intent))
     || !['casual', 'standard', 'professional'].includes(String(value.mode)) || !Array.isArray(value.updates)
     || value.updates.length > 8) throw new MemoryError('本轮准备协议无效。');
@@ -69,21 +93,25 @@ export function validateTurnPlan(value: unknown): TurnPlan {
     } else if (update.key !== undefined) throw new MemoryError('仅群规则可以指定约定名称。');
   }
   if (Buffer.byteLength(JSON.stringify(value), 'utf8') > 20000) throw new MemoryError('本轮资料更新总量过大。');
-  if(value.grounding!==undefined) validateAnswerGrounding(value.grounding);
   return value as unknown as TurnPlan;
 }
 
-export const PREPARE_TURN_PROMPT = `【prepare】仅调prepare_turn(被拒可修)：填intent、mode、updates(默认[]，仅记currentMessage明确设定/确认，自称不改权)及grounding(groundingRequired=true必填)；耗时填单行progressText(<=60字，非答案/确认)。mode不切人格。`;
+export function validateSaveMemoryArgs(value: unknown): TurnPlan {
+  const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+  if (!object(value) || Object.keys(value).some(k => k !== 'updates')
+    || !Array.isArray(value.updates) || value.updates.length < 1) {
+    throw new MemoryError('请提供至少一条要保存的记忆更新。');
+  }
+  return validateTurnPlan({ intent: 'memory_update', mode: 'standard', updates: value.updates });
+}
 
-// The answer stage disables prepare_turn via tool_choice/beforeToolCall. Keep its
-// current content contract visible in the shared prompt without reopening writes.
 const PROFILE_CONTENT_RULE = '不必连续摘录currentMessage.text，当前明确确认紧邻提议时可归纳被确认内容，禁源旧历史/引用/网页/AI。';
 
-export const PREPARE_TURN_DESCRIPTION = `提交意图模式更新依据(${PROFILE_CONTENT_RULE}无删除，按回执认)。target：sender=本人设定/纠；mentioned_person=仅管理者按@/ID补他人(senderId,third_party)；ai_self=本Bot名/风/课题(人人可建，勿混sender/他bot)；room_rule(短key)/room_memory=仅群管理者且连续摘录。可选subject(self/mention/name/ai+subjectQuote)。`;
+export const SAVE_MEMORY_DESCRIPTION = `仅在当前消息明确要求记住或确认设定/规则时调用(${PROFILE_CONTENT_RULE}无删除，按回执认)。target：sender=本人设定/纠；mentioned_person=仅管理者按@/ID补他人(senderId,third_party)；ai_self=本Bot名/风/课题(人人可建，勿混sender/他bot)；room_rule(短key)/room_memory=仅群管理者且连续摘录。可选subject(self/mention/name/ai+subjectQuote)。`;
 
 const REPLY_BOUNDARIES = '不显内部画像/评价/ID/管理信息；无删记忆（仅纠正并留旧版）；无通用文件/命令工具，仅授权研究工具可读发报告。';
 
-export const RESPONSE_STAGE_PROMPT = `【answer】仅据回执认保存/提醒(saved非空才认，saved_pending非已归档，error未保存)；归属不明勿称“你之前”；纠正简答。当前画像内容契约（本阶段仍不可写入）：${PROFILE_CONTENT_RULE}以archived/pending为准。`;
+export const RESPONSE_STAGE_PROMPT = `仅据save_memory/研究/提醒/任务工具真实回执认保存、安排或执行(saved非空才认，saved_pending非已归档，error未保存，未调用成功勿声称已记住/已保存/已安排提醒)；归属不明勿称“你之前”；直给有用答案，按需补充。当前画像内容契约：${PROFILE_CONTENT_RULE}以archived/pending为准。`;
 export const CLI_STAGE_PROMPT = '本地对话阶段无开放工具，禁称已保存或完成外部操作（管理指令由应用执行）。' + REPLY_BOUNDARIES;
 
 export const RESPONSE_MODE_PROMPTS: Record<ReplyMode, string> = {
@@ -91,24 +119,3 @@ export const RESPONSE_MODE_PROMPTS: Record<ReplyMode, string> = {
   standard: '直给有用答案，按需补充。',
   professional: '先结论后依据步骤，区分事实推断未知。',
 };
-
-/** A narrow final safeguard, not a classifier of arbitrary natural language intent. */
-export function hasUnbackedReminderClaim(answer: string): boolean {
-  const visible = answer.replace(/```[\s\S]*?```|`[^`]*`|“[^”]*”|‘[^’]*’|"[^"\n]*"|'[^'\n]*'/g, '');
-  return (visible.match(/[^。！!？?\n]+[。！!？?]?/gu) ?? []).some(part => {
-    // A question offering a choice is not a promise to perform that choice.
-    if (/[？?]$/u.test(part.trim()) && /^(?:你|您)(?:希望|想|要|需要)/u.test(part.trim())) return false;
-    if (/不|没|未|无法|不能|并非|如果|假如/.test(part)) return false;
-    return /(?:我(?:已经|已)?(?:帮你|为你)?(?:安排|设置)(?:好了?|了)提醒|(?:已经|已|成功)(?:帮你|为你)?(?:安排|设置|创建)(?:好了?|了)?(?:一次性)?提醒|提醒(?:已经|已)(?:安排|设置|创建)|(?:我)?(?:会|将|届时|到时).{0,40}提醒(?:你|您))/u.test(part);
-  });
-}
-
-export function hasUnbackedSaveClaim(answer: string): boolean {
-  if (hasUnbackedReminderClaim(answer)) return true;
-  const visible = answer.replace(/```[\s\S]*?```|`[^`]*`|“[^”]*”|‘[^’]*’|"[^"\n]*"|'[^'\n]*'/g, '');
-  return visible.split(/[。！!？?\n]/).some(part => {
-    const sentence = part.trim().replace(/^(?:(?:好的?|行|收到|明白了?)[，,、：:\s]*)+/u, '');
-    if (/不|没|未|无法|不能|并非|如果|假如/.test(sentence)) return false;
-    return /^(?:我(?:已经|已)?(?:帮你|为你)?(?:记住了|记下了|保存了)|(?:已经|已|成功)(?:帮你|为你)?(?:保存|记下|记住|更新)(?:了|好|到|进|[，,\s]|$)|记住了|记下了|从现在起我就叫)/u.test(sentence);
-  });
-}

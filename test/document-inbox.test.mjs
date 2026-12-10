@@ -16,7 +16,7 @@ import {
   extractPdfText,
 } from '../dist/document-assets.js';
 import { normalizeQQMessage } from '../dist/qq-channel.js';
-import { conversationMessages, preparationDelta } from './fixtures/turn-preparation.mjs';
+import { conversationMessages } from './fixtures/turn-preparation.mjs';
 
 function buildPdf(streams) {
   const objects = [
@@ -316,14 +316,6 @@ test('ChannelHarness end-to-end DM document inbox, /doc commands, group rejectio
       let raw = '';
       for await (const chunk of req) raw += chunk;
       const body = JSON.parse(raw);
-      if (body.tool_choice?.function?.name === 'prepare_turn') {
-        const delta = preparationDelta(`prep-${requests.length + 1}`);
-        res.writeHead(200, { 'content-type': 'text/event-stream' });
-        res.write(`data: ${JSON.stringify({ id: 'p', object: 'chat.completion.chunk', created: 1, model: 'fixture', choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`);
-        res.write(`data: ${JSON.stringify({ id: 'p', object: 'chat.completion.chunk', created: 1, model: 'fixture', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`);
-        res.end('data: [DONE]\n\n');
-        return;
-      }
       requests.push(body);
       const delta = { role: 'assistant', content: '已收到并整理你的文档内容。' };
       res.writeHead(200, { 'content-type': 'text/event-stream' });

@@ -22,10 +22,10 @@ async function fixture(t, respond = () => ({}), overrides = {}) {
       response.end(JSON.stringify({ error: { message: 'fixture failed' } })); return;
     }
     response.writeHead(200, { 'content-type': 'text/event-stream' });
-    const preparing = body.tool_choice?.function?.name === 'prepare_turn';
-    const delta = preparing ? { role: 'assistant', tool_calls: [{ index: 0, id: 'prepare', type: 'function', function: {
-      name: 'prepare_turn', arguments: JSON.stringify({ intent: 'question', mode: 'standard', updates: [] }) } }] } : { role: 'assistant', content: '回答' };
-    for (const [part, reason] of [[delta, null], [{}, preparing ? 'tool_calls' : 'stop']]) {
+    const saving = !body.messages.some(m => m.role === 'tool');
+    const delta = saving ? { role: 'assistant', tool_calls: [{ index: 0, id: 'save-1', type: 'function', function: {
+      name: 'save_memory', arguments: JSON.stringify({ updates: [{ target: 'sender', content: '喜欢简单回复', sourceType: 'self' }] }) } }] } : { role: 'assistant', content: '回答' };
+    for (const [part, reason] of [[delta, null], [{}, saving ? 'tool_calls' : 'stop']]) {
       response.write(`data: ${JSON.stringify({ id: 'fixture', model: 'model', choices: [{ index: 0, delta: part, finish_reason: reason }] })}\n\n`);
     }
     if (!next.omitUsage) response.write(`data: ${JSON.stringify({ id: 'fixture', choices: [], usage: next.usage ?? sdkUsage() })}\n\n`);
@@ -47,7 +47,7 @@ async function fixture(t, respond = () => ({}), overrides = {}) {
   return { config, open, requests, log: new DiagnosticLog(config.dataDir) };
 }
 
-test('successful prepare usage is learned before answer payload is sent in the same tool loop', async t => {
+test('first tool call usage is learned before final payload is sent in the same tool loop', async t => {
   const f = await fixture(t, () => ({}), { contextWindow: 290000 });
   const runtime = await f.open('tool-loop');
   let learnedInTool = false;

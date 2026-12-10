@@ -1,132 +1,170 @@
 import assert from 'node:assert/strict';
-import {mkdtemp,rm} from 'node:fs/promises';
-import {createServer} from 'node:http';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import {openConversation} from '../dist/runtime.js';
-import { bindAnswerGrounding, validateAnswerGrounding } from '../dist/answer-grounding.js';
-import {preparationDelta} from './fixtures/turn-preparation.mjs';
+import { openConversation } from '../dist/runtime.js';
 import { DiagnosticLog } from '../dist/diagnostics.js';
+import { personLabel } from '../dist/context-people.js';
 
-const context={roomType:'group',currentSender:{senderId:'owner',personId:'primary-owner',senderName:'佑'},
-  currentQuestion:'真的假的 opencode里的claude是啥型号',sources:[
-    {id:'source',role:'user',text:'我之前用的免费插件8个小时才写了几行代码',senderId:'chocolate',personId:'person-chocolate',senderName:'巧克力'},
-  ]};
-const references=[{messageId:'source',quote:context.sources[0].text,subjectSenderId:'chocolate'}];
-const plan=(experienceRefs=references,freshness='stable',extra={})=>({intent:'question',mode:'standard',updates:[],
-  grounding:{freshness,experienceRefs,...(freshness==='current_external'?{searchQuery:'opencode Go 当前口碑 官方型号',...extra}:{})}});
-const tool=(name,args,id='tool')=>({role:'assistant',tool_calls:[{index:0,id,type:'function',function:{name,arguments:JSON.stringify(args)}}]});
-const nativeFetch=globalThis.fetch;
+const nativeFetch = globalThis.fetch;
 
-async function fixture(t,respond,overrides={},native) {
-  const directory=await mkdtemp(join(tmpdir(),'pa-grounding-')),requests=[],errors=[],runtimes=[],nativeRequests=[];
-  const server=createServer(async(req,res)=>{
+async function fixture(t, respond, overrides = {}, native) {
+  const directory = await mkdtemp(join(tmpdir(), 'pa-grounding-'));
+  const requests = [], errors = [], runtimes = [], nativeRequests = [];
+  const server = createServer(async (req, res) => {
     try {
-      let raw='';for await(const part of req)raw+=part;
-      const body=JSON.parse(raw);requests.push(body);
-      const delta=await respond(body,requests.length);
-      if(delta.httpStatus){res.writeHead(delta.httpStatus,{'content-type':'application/json'});res.end(JSON.stringify({error:{message:'fixture unavailable'}}));return;}
-      res.writeHead(200,{'content-type':'text/event-stream'});
-      for(const [value,finish] of [[delta,null],[{},delta.tool_calls?'tool_calls':'stop']])res.write(`data: ${JSON.stringify({id:'fixture',choices:[{index:0,delta:value,finish_reason:finish}]})}\n\n`);
+      let raw = '';
+      for await (const part of req) raw += part;
+      const body = JSON.parse(raw);
+      requests.push(body);
+      const delta = await respond(body, requests.length);
+      if (delta.httpStatus) {
+        res.writeHead(delta.httpStatus, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'fixture unavailable' } }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      for (const [value, finish] of [[delta, null], [{}, delta.tool_calls ? 'tool_calls' : 'stop']]) {
+        res.write(`data: ${JSON.stringify({ id: 'fixture', choices: [{ index: 0, delta: value, finish_reason: finish }] })}\n\n`);
+      }
       res.end('data: [DONE]\n\n');
-    } catch(error) {errors.push(error);res.writeHead(500);res.end('fixture failure');}
+    } catch (error) {
+      errors.push(error);
+      res.writeHead(500);
+      res.end('fixture failure');
+    }
   });
-  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  const originalFetch=nativeFetch,baseUrl=`http://127.0.0.1:${server.address().port}/v1`;
-  globalThis.fetch=async(url,options)=>{
-    if(String(url).startsWith(baseUrl))return originalFetch(url,options);
-    assert.equal(String(url),'https://api.deepseek.com/anthropic/v1/messages');
-    assert.ok(native,'Unexpected external request');nativeRequests.push(JSON.parse(options.body));
-    return native(nativeRequests.at(-1));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const originalFetch = nativeFetch;
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  globalThis.fetch = async (url, options) => {
+    if (String(url).startsWith(baseUrl)) return originalFetch(url, options);
+    assert.equal(String(url), 'https://api.deepseek.com/anthropic/v1/messages');
+    assert.ok(native, 'Unexpected external request');
+    nativeRequests.push(JSON.parse(options.body));
+    return native(nativeRequests.at(-1), nativeRequests.length);
   };
-  t.after(async()=>{await Promise.allSettled(runtimes.map(r=>r.close()));globalThis.fetch=originalFetch;
-    server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await rm(directory,{recursive:true,force:true});assert.deepEqual(errors,[]);});
-  const config={cwd:directory,dataDir:join(directory,'data'),provider:'fixture',model:'fixture',apiKey:'fixture-key',
-    baseUrl,contextWindow:131072,maxOutputTokens:1024,timeoutMs:5000,loop:{maxModelCalls:6,maxToolCalls:8},...overrides};
-  return {requests,nativeRequests,directory,async open(name){const r=await openConversation(config,name,{enableSearch:true});runtimes.push(r);return r;}};
+  t.after(async () => {
+    await Promise.allSettled(runtimes.map(r => r.close()));
+    globalThis.fetch = originalFetch;
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+    assert.deepEqual(errors, []);
+  });
+  const config = {
+    cwd: directory, dataDir: join(directory, 'data'), provider: 'fixture', model: 'fixture', apiKey: 'fixture-key',
+    baseUrl, contextWindow: 131072, maxOutputTokens: 1024, timeoutMs: 5000, loop: { maxModelCalls: 6, maxToolCalls: 8 },
+    ...overrides,
+  };
+  return {
+    requests, nativeRequests, directory,
+    async open(name) {
+      const r = await openConversation(config, name, { enableSearch: true });
+      runtimes.push(r);
+      return r;
+    },
+  };
 }
-const metadata=(ctx=context)=>({runId:'grounded',conversationContext:'稳定会话前缀\n'+ctx.sources.map(source=>JSON.stringify(source)).join('\n'),
-  companionTools:{answerGrounding:ctx,prepareTurn:p=>({prepared:true,mode:p.mode,saved:[]}),readHistory:()=>[]}});
 
-test('同一真人消息可提交两段摘录并在两次模型调用内完成回答，仍拒绝无效第二段',async t=>{
-  const sameSpeakerContext={...context,currentSender:{senderId:'chocolate',personId:'person-chocolate',senderName:'巧克力'}};
-  const excerpts=[
-    {messageId:'source',quote:'之前用的免费插件'},
-    {messageId:'source',quote:'8个小时才写了几行代码'},
-  ];
-  const f=await fixture(t,(body,n)=>{
-    if(n===1)return preparationDelta('same-message-excerpts',plan(excerpts));
-    assert.equal(n,2);
-    const content=body.messages.findLast(m=>m.role==='tool').content;
-    const receipt=JSON.parse(content.split('\n').at(-1)).answerGrounding;
-    assert.equal(receipt.references.length,2);
-    assert.deepEqual(receipt.references.map(ref=>ref.speaker.senderId),['chocolate','chocolate']);
-    assert.deepEqual(receipt.references.map(ref=>ref.quote),excerpts.map(ref=>ref.quote));
-    return {role:'assistant',content:'巧克力提到过这段插件经历。'};
+test('普通问答 1 次模型调用完成，群聊跨人引用不触发额外审稿且不抹杀正文', async t => {
+  const f = await fixture(t, (body, n) => {
+    assert.equal(body.tool_choice, 'auto');
+    if (n === 1) return { role: 'assistant', content: '你好！有什么可以帮你的？' };
+    assert.equal(n, 2);
+    const contextText = JSON.stringify(body.messages);
+    assert.ok(contextText.includes(personLabel('person-chocolate')));
+    assert.ok(contextText.includes('8个小时才写了几行代码'));
+    return { role: 'assistant', content: '巧克力刚才提到的插件确实耗时较长，具体型号可以结合他使用的配置来确认。' };
   });
-  const runtime=await f.open('same-message-excerpts');
-  assert.equal(await runtime.prompt(sameSpeakerContext.currentQuestion,metadata(sameSpeakerContext)),'巧克力提到过这段插件经历。');
-  assert.equal(f.requests.length,2);
-  const correctedContext={...context,sources:[...context.sources,
-    {id:'corrected-source',role:'user',text:excerpts[1].quote,senderId:'chocolate',personId:'person-chocolate',senderName:'巧克力',corrected:true},
-  ]};
-  for(const second of [
-    {...excerpts[1],quote:'伪造摘录'},
-    {...excerpts[1],messageId:'corrected-source'},
-    {...excerpts[1],messageId:'unknown-source'},
-  ]) assert.throws(()=>bindAnswerGrounding(plan([excerpts[0],second]).grounding,correctedContext));
+  const runtime = await f.open('single-stage-and-group');
+
+  const plainAnswer = await runtime.prompt('你好', {
+    runId: 'plain-1',
+    companionTools: { prepareTurn: p => ({ prepared: true, mode: p.mode, saved: [] }), readHistory: () => [] },
+  });
+  assert.equal(plainAnswer, '你好！有什么可以帮你的？');
+  assert.equal(f.requests.length, 1);
+
+  const historyLine = JSON.stringify({
+    id: 'source',
+    role: 'user',
+    speakerLabel: personLabel('person-chocolate'),
+    senderId: 'chocolate',
+    personId: 'person-chocolate',
+    senderName: '巧克力',
+    text: '我之前用的免费插件8个小时才写了几行代码',
+  });
+  const groupAnswer = await runtime.prompt('他说的插件是什么情况？', {
+    runId: 'group-1',
+    conversationContext: `稳定会话前缀\n${historyLine}\n`,
+    companionTools: { prepareTurn: p => ({ prepared: true, mode: p.mode, saved: [] }), readHistory: () => [] },
+  });
+  assert.equal(groupAnswer, '巧克力刚才提到的插件确实耗时较长，具体型号可以结合他使用的配置来确认。');
+  assert.equal(f.requests.length, 2, 'group cross-person turn completes in 1 model call with no attribution_review');
+  assert.doesNotMatch(groupAnswer, /这段经历的归属未能可靠核实/);
+
+  const log = new DiagnosticLog(join(f.directory, 'data'));
+  assert.equal(log.events().some(e => e.event === 'answer.attribution_checked'), false);
 });
 
-test('跨人物经历才进入有界无工具核验，修正回复和原始草稿均保留且前缀不重排',async t=>{
-  const f=await fixture(t,(body,n)=>{
-    if(n===1)return preparationDelta('prepare',plan());
-    if(n===2){const receipt=JSON.parse(body.messages.findLast(m=>m.role==='tool').content.split('\n').at(-1));
-      assert.equal(receipt.answerGrounding.references[0].speaker.senderId,'chocolate');
-      return {role:'assistant',content:'你之前那个8小时写几行的插件，可能存在排队。'};}
-    assert.equal(n,3);assert.equal(body.tool_choice,'none');assert.deepEqual(body.tools,[]);
-    assert.equal(body.messages.length,2);assert.match(JSON.stringify(body.messages),/只核验候选回复的人物经历归属/);
-    assert.ok(JSON.stringify(body).length<10000);
-    return {role:'assistant',content:JSON.stringify({status:'corrected',answer:'巧克力刚才提到的插件，可能存在排队。具体型号尚不能确认。'})};
+test('按需搜索成功不拼固定免责前缀，失败交回模型支持改词重搜，onProgress 报错不中止整轮', async t => {
+  const search = { enabled: true, budgetId: 'current', model: 'deepseek-flash', maxRequests: 3, maxUses: 3, maxTokens: 1024, timeoutMs: 1000, maxResults: 5 };
+  const f = await fixture(t, (body, n) => {
+    assert.equal(body.tool_choice, 'auto');
+    if (n === 1) {
+      return {
+        role: 'assistant',
+        tool_calls: [{ index: 0, id: 's-1', type: 'function', function: { name: 'web_search', arguments: JSON.stringify({ query: '无效词_404' }) } }],
+      };
+    }
+    if (n === 2) {
+      const lastTool = body.messages.findLast(m => m.role === 'tool');
+      assert.ok(lastTool, 'failed search error must be returned to model');
+      return {
+        role: 'assistant',
+        tool_calls: [{ index: 0, id: 's-2', type: 'function', function: { name: 'web_search', arguments: JSON.stringify({ query: 'opencode Go 官方型号' }) } }],
+      };
+    }
+    assert.equal(n, 3);
+    const toolContent = body.messages.findLast(m => m.role === 'tool').content;
+    assert.match(toolContent, /https:\/\/example\.org\/official/);
+    assert.match(toolContent, /当前官方信息摘要/);
+    return { role: 'assistant', content: '根据检索结果，官方目前提供了新版模型支持。' };
+  }, { search }, (_body, count) => {
+    if (count === 1) return new Response('upstream error', { status: 500 });
+    return new Response(JSON.stringify({
+      content: [
+        { type: 'web_search_tool_result', content: [{ type: 'web_search_result', url: 'https://example.org/official', title: '官方说明', page_age: '2026-10-10' }] },
+        { type: 'text', text: '当前官方信息摘要。' },
+      ],
+      usage: { input_tokens: 10, output_tokens: 10 },
+    }));
   });
-  const runtime=await f.open('cross-person'),input=metadata();
-  const answer=await runtime.prompt(context.currentQuestion,input);
-  assert.match(answer,/巧克力刚才/);assert.equal(f.requests.length,3);
-  const histories=f.requests.slice(0,2).map(r=>r.messages.find(m=>m.role==='user').content);
-  assert.deepEqual(histories[0],histories[1]);
-  const systems=f.requests.slice(0,2).map(r=>r.messages.find(m=>m.role==='system').content);
-  assert.ok(systems[0].startsWith('你是用户的个人对话伙伴。'));assert.ok(systems[1].startsWith('你是用户的个人对话伙伴。'));
-  assert.equal(runtime.recordedTurns().at(-1).assistant.text,answer);
-  const log=new DiagnosticLog(join(f.directory,'data'));
-  const evidence=JSON.stringify(log.calls().map(call=>log.artifact(call.callId,'response')));
-  assert.match(evidence,/你之前那个8小时/);assert.match(evidence,/巧克力刚才/);
-  assert.equal(runtime.info().sessionFile,undefined);
-  const plain=runtime.estimate('下一轮',undefined,{channel:true});
-  const larger=runtime.estimate('下一轮',undefined,{channel:true,conversationContext:'新增背景'.repeat(2000)});
-  assert.ok(larger.inputTokens>plain.inputTokens+5000);
-});
 
-test('现况回答强制先搜索绑定的当前问题，日期未核验的结果必须明示且不自动追加搜索',async t=>{
-  const search={enabled:true,budgetId:'current',model:'deepseek-flash',maxRequests:1,maxUses:1,maxTokens:1024,timeoutMs:1000,maxResults:5};
-  const f=await fixture(t,(body,n)=>{
-    if(n===1)return preparationDelta('prepare',plan([],'current_external',{startDate:'2026-10-01',endDate:'2026-10-15'}));
-    assert.equal(n,2);assert.equal(body.tool_choice,'auto');
-    const prepareToolResult=body.messages.findLast(m=>m.role==='tool').content;
-    assert.match(prepareToolResult,/https:\/\/example\.org\/old/);
-    assert.match(prepareToolResult,/有相关讨论，但发布时间较旧/);
-    return {role:'assistant',content:'检索结果显示有相关讨论，不能确认当前完整口碑。'};
-  },{search},()=>new Response(JSON.stringify({content:[{type:'web_search_tool_result',content:[
-    {type:'web_search_result',url:'https://example.org/old',title:'旧讨论',page_age:'2020-01-01'},
-  ]},{type:'text',text:'有相关讨论，但发布时间较旧。'}],usage:{input_tokens:10,output_tokens:10}})));
-  const runtime=await f.open('current-search'),answer=await runtime.prompt('现在口碑如何？',metadata());
-  assert.equal(f.requests.length,2);assert.equal(f.nativeRequests.length,1);
-  const searchInput=f.nativeRequests[0].messages[0].content[0].text;
-  assert.match(searchInput,/opencode Go 当前口碑 官方型号/);
-  assert.deepEqual(JSON.parse(searchInput.split('\n')[1]).requestedDateRange,{startDate:'2026-10-01',endDate:'2026-10-15'});
-  assert.match(answer,/来源日期与现况尚未独立核验/);assert.equal(runtime.recordedTurns().at(-1).assistant.text,answer);
-  assert.throws(()=>validateAnswerGrounding(plan([],'current_external',{startDate:'2026-10-20',endDate:'2026-10-10'}).grounding));
-  const unavailable=await fixture(t,()=>preparationDelta('prepare',plan([],'current_external')));
-  const unavailableRuntime=await unavailable.open('unavailable-search');
-  assert.equal(await unavailableRuntime.prompt('现在口碑如何？',metadata()),'本次未能核验当前外部信息，暂时不能确认现在的口碑、型号或其他现况；请勿把已有背景当作最新结论。');
-  assert.equal(unavailable.requests.length,1);
+  const runtime = await f.open('search-retry-and-progress');
+  const progressCalls = [];
+  const answer = await runtime.prompt('现在 opencode 里的是什么型号？', {
+    runId: 'search-retry-1',
+    companionTools: {
+      prepareTurn: p => ({ prepared: true, mode: p.mode, saved: [] }),
+      readHistory: () => [],
+      onProgress: async text => {
+        progressCalls.push(text);
+        throw new Error('QQ progress send failed');
+      },
+    },
+  });
+
+  assert.equal(answer, '根据检索结果，官方目前提供了新版模型支持。');
+  assert.doesNotMatch(answer, /已搜索相关资料，但来源日期与现况尚未独立核验/);
+  assert.doesNotMatch(answer, /本次未能核验当前外部信息/);
+  assert.equal(f.requests.length, 3);
+  assert.equal(f.nativeRequests.length, 2);
+  assert.deepEqual(progressCalls, ['我查一下相关资料。']);
+
+  const log = new DiagnosticLog(join(f.directory, 'data'));
+  assert.ok(log.events({ traceId: 'search-retry-1' }).some(e => e.event === 'progress.failed'));
 });

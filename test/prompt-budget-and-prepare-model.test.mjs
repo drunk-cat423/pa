@@ -7,11 +7,11 @@ import test from 'node:test';
 import { readConfig } from '../dist/config.js';
 import { openConversation } from '../dist/runtime.js';
 import { DiagnosticLog } from '../dist/diagnostics.js';
-import { TURN_PLAN_SCHEMA } from '../dist/turn-plan.js';
+import { SAVE_MEMORY_SCHEMA, TURN_PLAN_SCHEMA } from '../dist/turn-plan.js';
 import { REMINDER_TOOL_SPECS } from '../dist/reminder-tools.js';
 import { RESEARCH_TOOL_SPECS } from '../dist/research-tools.js';
 import { COORDINATOR_TOOL_SPECS, CODEX_READ_TOOL } from '../dist/codex-tools.js';
-import { isPreparationRequest, preparationDelta } from './fixtures/turn-preparation.mjs';
+import { saveMemoryDelta } from './fixtures/turn-preparation.mjs';
 
 const sdkUsage = (input = 2500) => ({
   prompt_tokens: input,
@@ -39,9 +39,7 @@ async function fixture(t, respond, overrides = {}) {
         return;
       }
       response.writeHead(200, { 'content-type': 'text/event-stream' });
-      const delta = next.delta ?? (isPreparationRequest(body)
-        ? preparationDelta(`prepare-${requests.length}`, { intent: 'question', mode: 'standard', updates: [] })
-        : { role: 'assistant', content: '你好。' });
+      const delta = next.delta ?? { role: 'assistant', content: '你好。' };
       for (const [part, reason] of [[delta, null], [{}, delta.tool_calls ? 'tool_calls' : 'stop']]) {
         response.write(`data: ${JSON.stringify({ id: 'fixture', model: body.model, choices: [{ index: 0, delta: part, finish_reason: reason }] })}\n\n`);
       }
@@ -134,8 +132,10 @@ test('32K default channel prompt slimming fits research:true and lowers baseline
   const estWithRes = rWithRes.estimate('你好', undefined, { channel: true });
   assert.ok(estWithRes.fits && estWithRes.ratio < 0.90, `expected research:true to fit (down from 1.0238), got ${estWithRes.ratio}`);
 
-  assert.deepEqual(Object.keys(TURN_PLAN_SCHEMA.properties).sort(), ['grounding', 'intent', 'mode', 'progressText', 'updates']);
+  assert.deepEqual(Object.keys(TURN_PLAN_SCHEMA.properties).sort(), ['intent', 'mode', 'progressText', 'updates']);
   assert.deepEqual(TURN_PLAN_SCHEMA.required, ['intent', 'mode', 'updates']);
+  assert.deepEqual(Object.keys(SAVE_MEMORY_SCHEMA.properties), ['updates']);
+  assert.deepEqual(SAVE_MEMORY_SCHEMA.required, ['updates']);
   assert.deepEqual(REMINDER_TOOL_SPECS.map(s => s.name), ['create_reminder', 'list_reminders', 'get_reminder', 'update_reminder', 'cancel_reminder']);
   assert.deepEqual(RESEARCH_TOOL_SPECS.map(s => s.name), [
     'create_research', 'list_research', 'read_research', 'send_research_report', 'continue_research', 'archive_research', 'cancel_research',
@@ -166,92 +166,60 @@ test('readConfig validates PA_PREPARE_MODEL and omits when unset or matching PA_
   }
 });
 
-test('PA_PREPARE_MODEL routes prepare_turn to fast-prep, keeps answer on main model, enforces guards, and isolates token calibration', async t => {
-  const f = await fixture(t, (body, number) => {
-    if (isPreparationRequest(body)) {
-      return { delta: preparationDelta(`prep-${number}`), usage: sdkUsage(4200) };
-    }
-    if (number === 2) {
-      return { delta: { role: 'assistant', content: '记住了。' }, usage: sdkUsage(2600) };
-    }
-    return { delta: { role: 'assistant', content: '好的，直接回答你的问题。' }, usage: sdkUsage(2600) };
-  }, { prepareModel: 'fast-prep' });
+test('PA_PREPARE_MODEL 向后兼容配置但单阶段 ReAct 统一走主模型并保持 KV 前缀与 token 校准', async t => {
+  const f = await fixture(t, (_body, number) => (
+    number === 1
+      ? { delta: { role: 'assistant', content: '好的，直接回答你的问题。' }, usage: sdkUsage(2600) }
+      : { delta: { role: 'assistant', content: '继续回答。' }, usage: sdkUsage(2600) }
+  ), { prepareModel: 'fast-prep' });
 
   const sharedContext = '固定完整历史。'.repeat(6000);
   const runtime = await f.open('prep-fast', { enableSearch: true, contextCalibrationScope: 'isolated-scope' }, { contextWindow: 290000 });
-  let learnedDuringPrepare = true;
   const answer = await runtime.prompt('你好', {
     runId: 'fast-1',
     conversationContext: sharedContext,
     companionTools: {
-      answerGrounding: { roomType: 'private', currentSender: { senderId: 'u1' }, currentQuestion: '你好', sources: [] },
-      prepareTurn: plan => {
-        learnedDuringPrepare = runtime.estimate('next', undefined, { channel: true }).method === 'usage-calibrated';
-        return { prepared: true, mode: plan.mode, saved: [] };
-      },
+      prepareTurn: plan => ({ prepared: true, mode: plan.mode, saved: [] }),
       readHistory: () => [],
     },
   });
 
   assert.equal(answer, '好的，直接回答你的问题。');
-  assert.equal(learnedDuringPrepare, false, 'tokenEstimator must not learn from fast-prep prepare call');
-  assert.equal(f.requests.length, 3);
-  assert.equal(f.requests[0].model, 'fast-prep');
-  assert.equal(f.requests[1].model, 'main-model');
-  assert.equal(f.requests[2].model, 'main-model');
-  assert.equal(f.requests[2].tool_choice, 'none');
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.requests[0].model, 'main-model');
+  assert.equal(f.requests[0].tool_choice, 'auto');
 
   const calls = [...f.log.calls()].reverse();
-  assert.equal(calls.length, 3);
-  assert.equal(calls[0].model, 'fast-prep');
-  assert.equal(calls[0].contextCalibration, undefined);
-  assert.equal(calls[1].model, 'main-model');
-  assert.ok(calls[1].contextCalibration);
-  assert.equal(calls[2].model, 'main-model');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].model, 'main-model');
+  assert.ok(calls[0].contextCalibration);
   assert.equal(runtime.estimate('next', undefined, { channel: true }).method, 'usage-calibrated');
 
   const reopenedCalibrated = await f.open('prep-fast-reopened', { enableSearch: true, contextCalibrationScope: 'isolated-scope' }, { contextWindow: 290000 });
   assert.equal(reopenedCalibrated.estimate('next', undefined, { channel: true, conversationContext: sharedContext }).method, 'usage-calibrated');
   assert.equal(reopenedCalibrated.estimate('next', undefined, { channel: true, conversationContext: sharedContext }).calibration.sampleInputTokens, 2600);
-
-  const fOnlyPrep = await fixture(t, (body, number) => {
-    if (number === 1) return { delta: preparationDelta('prep-only'), usage: sdkUsage(4500) };
-    return { httpStatus: 500 };
-  }, { prepareModel: 'fast-prep', contextWindow: 290000 });
-  const r1 = await fOnlyPrep.open('only-prep', { enableSearch: true, contextCalibrationScope: 'prep-only-scope' });
-  await assert.rejects(r1.prompt('测试', {
-    runId: 'prep-only',
-    conversationContext: sharedContext,
-    companionTools: {
-      prepareTurn: plan => ({ prepared: true, mode: plan.mode, saved: [] }),
-      readHistory: () => [],
-    },
-  }));
-  await r1.close();
-
-  const r2 = await fOnlyPrep.open('only-prep-reopened', { enableSearch: true, contextCalibrationScope: 'prep-only-scope' });
-  assert.equal(r2.estimate('测试', undefined, { channel: true, conversationContext: sharedContext }).method, 'utf8-byte-estimate',
-    'reopened runtime must not restore calibration from prepareModel calls');
 });
 
-test('unset PA_PREPARE_MODEL keeps main model across prepare and answer with identical system and tools prefix', async t => {
-  const f = await fixture(t, (body, number) => (
+test('单阶段工具循环（save_memory）保持主模型与 system/tools KV 前缀完全一致', async t => {
+  const f = await fixture(t, (_body, number) => (
     number === 1
-      ? { delta: preparationDelta('prep-std'), usage: sdkUsage(2500) }
-      : { delta: { role: 'assistant', content: '普通回答。' }, usage: sdkUsage(2500) }
+      ? { delta: saveMemoryDelta('save-1', [{ target: 'sender', content: '喜欢极简回复', sourceType: 'self' }]), usage: sdkUsage(2500) }
+      : { delta: { role: 'assistant', content: '已记住你喜欢极简回复。' }, usage: sdkUsage(2550) }
   ));
-  const runtime = await f.open('no-prep-model', { enableSearch: true });
-  const answer = await runtime.prompt('你好', {
-    runId: 'no-prep',
+  const runtime = await f.open('save-memory-prefix', { enableSearch: true });
+  const answer = await runtime.prompt('记住我喜欢极简回复', {
+    runId: 'save-prefix',
     companionTools: {
-      prepareTurn: plan => ({ prepared: true, mode: plan.mode, saved: [] }),
+      prepareTurn: plan => ({ prepared: true, mode: plan.mode, saved: [{ target: 'sender', status: 'saved_pending' }] }),
       readHistory: () => [],
     },
   });
-  assert.equal(answer, '普通回答。');
+  assert.equal(answer, '已记住你喜欢极简回复。');
   assert.equal(f.requests.length, 2);
   assert.equal(f.requests[0].model, 'main-model');
   assert.equal(f.requests[1].model, 'main-model');
+  assert.equal(f.requests[0].tool_choice, 'auto');
+  assert.equal(f.requests[1].tool_choice, 'auto');
   assert.deepEqual(systems(f.requests[0]), systems(f.requests[1]));
   assert.deepEqual(f.requests[0].tools, f.requests[1].tools);
 });
