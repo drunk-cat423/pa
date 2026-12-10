@@ -8,7 +8,6 @@ import test from 'node:test';
 import { ConversationStore } from '../dist/store.js';
 import { ResearchService } from '../dist/research-service.js';
 import { openConversation } from '../dist/runtime.js';
-import { preparationDelta } from './fixtures/turn-preparation.mjs';
 
 const route = { channel: 'qq', accountId: 'bot', roomType: 'group', roomId: 'group-1' };
 const dmRoute = { channel: 'qq', accountId: 'bot', roomType: 'private', roomId: 'dm-1' };
@@ -148,7 +147,7 @@ test('ResearchService.cancel_research 中止正在运行的任务而不关闭服
   }
 });
 
-test('runtime 接线 cancel_research 允许确认取消且不被 saveClaim 拦截', async t => {
+test('runtime 接线 cancel_research 允许确认取消且不被拦截', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'pa-research-cancel-runtime-'));
   const requests = [], runtimes = [], errors = [];
   const server = createServer(async (req, res) => {
@@ -158,10 +157,8 @@ test('runtime 接线 cancel_research 允许确认取消且不被 saveClaim 拦�
       const body = JSON.parse(raw);
       requests.push(body);
       const delta = requests.length === 1
-        ? preparationDelta('prepare')
-        : requests.length === 2
-          ? { role: 'assistant', tool_calls: [{ index: 0, id: 'c-1', type: 'function', function: { name: 'cancel_research', arguments: JSON.stringify({ id: 'R' + '0'.repeat(32) }) } }] }
-          : { role: 'assistant', content: '已为你取消该研究任务。' };
+        ? { role: 'assistant', tool_calls: [{ index: 0, id: 'c-1', type: 'function', function: { name: 'cancel_research', arguments: JSON.stringify({ id: 'R' + '0'.repeat(32) }) } }] }
+        : { role: 'assistant', content: '已为你取消该研究任务。' };
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       for (const [v, finish] of [[delta, null], [{}, delta.tool_calls ? 'tool_calls' : 'stop']]) {
         res.write(`data: ${JSON.stringify({ id: 'fix', choices: [{ index: 0, delta: v, finish_reason: finish }] })}\n\n`);
@@ -197,7 +194,7 @@ test('runtime 接线 cancel_research 允许确认取消且不被 saveClaim 拦�
     },
   });
   assert.equal(answer, '已为你取消该研究任务。');
-  assert.equal(requests.length, 3);
+  assert.equal(requests.length, 2);
 });
 
 test('PA_RESEARCH_AUTO_ATTACH_DM=true 仅对私聊已完成且 <=512KB 报告自动附带 txt 文件', async t => {

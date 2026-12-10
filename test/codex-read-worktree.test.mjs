@@ -16,7 +16,7 @@ import {
 } from '../dist/codex-read-project.js';
 import { startCodexReadService } from '../dist/codex-read-service.js';
 import { readConfig } from '../dist/config.js';
-import { currentMessage, isPreparationRequest, preparationDelta } from './fixtures/turn-preparation.mjs';
+import { currentMessage } from './fixtures/turn-preparation.mjs';
 
 function httpJson(socketPath, method, path, data) {
   return new Promise((resolve, reject) => {
@@ -372,15 +372,15 @@ test('end-to-end adapter and QQ ChannelHarness dispatch dynamic branch:main and 
 
   model = createServer(async (req, res) => {
     const body = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString('utf8'));
-    if (isPreparationRequest(body)) return modelReply(res, preparationDelta('prepare'), 'tool_calls');
     const event = currentMessage(body)?.eventId;
-    if (event === 'nl-beta' && !body.messages.some(m => m.role === 'tool' && m.name === 'analyze_project')) {
+    if (event === 'nl-beta' && !body.messages.some(m => m.role === 'tool')) {
       return modelReply(res, {
         role: 'assistant',
         tool_calls: [{ index: 0, id: 'call-beta', type: 'function', function: { name: 'analyze_project', arguments: JSON.stringify({ project: 'beta' }) } }],
       }, 'tool_calls');
     }
-    return modelReply(res, { role: 'assistant', content: '已收到。' }, 'stop');
+    const lastTool = body.messages.findLast(m => m.role === 'tool');
+    return modelReply(res, { role: 'assistant', content: lastTool ? String(lastTool.content) : '已收到。' }, 'stop');
   });
   await new Promise(resolve => model.listen(0, '127.0.0.1', resolve));
 

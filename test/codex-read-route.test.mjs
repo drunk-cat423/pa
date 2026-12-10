@@ -9,7 +9,7 @@ import test from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import { ChannelHarness } from '../dist/channel-harness.js';
 import { readConfig } from '../dist/config.js';
-import { currentMessage, isPreparationRequest, preparationDelta } from './fixtures/turn-preparation.mjs';
+import { currentMessage } from './fixtures/turn-preparation.mjs';
 
 function modelReply(res, delta, finish) {
   res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -60,15 +60,15 @@ test('本人私聊按登记项目和固定提交接分析任务，重放与拒�
   });
   const model = createServer(async (req, res) => {
     const body = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
-    if (isPreparationRequest(body)) return modelReply(res, preparationDelta('prepare'), 'tool_calls');
     const event = currentMessage(body)?.eventId;
     const tools = body.tools?.map(t => t.function.name) ?? [];
     projections.set(event, tools);
-    if ((event === 'analysis' || event === 'wrong') && !body.messages.some(message => message.role === 'tool' && message.name === 'analyze_project')) {
+    if ((event === 'analysis' || event === 'wrong') && !body.messages.some(message => message.role === 'tool')) {
       return modelReply(res, { role:'assistant',tool_calls:[{index:0,id:'analysis-local',type:'function',
         function:{name:'analyze_project',arguments:JSON.stringify({project:event === 'wrong' ? 'other' : 'daily'})}}] }, 'tool_calls');
     }
-    return modelReply(res, { role:'assistant',content:'请写明需要分析的登记项目。' }, 'stop');
+    const lastTool = body.messages.findLast(message => message.role === 'tool');
+    return modelReply(res, { role:'assistant',content: lastTool ? String(lastTool.content) : '请写明需要分析的登记项目。' }, 'stop');
   });
   const transport = { async send(message) {
     sent.push(message);

@@ -4,24 +4,17 @@
   "tests": [
     {
       "file": "test/answer-grounding.test.mjs",
-      "name": "同一真人消息可提交两段摘录并在两次模型调用内完成回答，仍拒绝无效第二段",
+      "name": "普通问答 1 次模型调用完成，群聊跨人引用不触发额外审稿且不抹杀正文",
       "basis": "incident",
-      "reason": "群友经历被认成提问者的经历、同一原文两段摘录被误拒，以及现况回答未实际搜索这几类已确认错误。",
-      "evidence": "Confirmed production bug: answer-grounding rejected two distinct consecutive quotes from one real user message as duplicate messageId, causing repeated preparation and budget exhaustion. Local Pi/HTTP regression verifies both excerpts bind to the same real speaker in the normal two-call flow; forged, corrected, and unknown sources remain rejected."
+      "reason": "取消强制两段式与归属二审误杀，普通问答 1 次模型调用直出，群聊跨人引用依赖 speakerLabel/replyToLabel 不再额外审稿或整篇替换。",
+      "evidence": "PR-1 chat-loop simplification: single-stage ReAct removes prepare_turn and attribution_review; local Pi/HTTP regression verifies 1 model call for plain chat and preserved group answer."
     },
     {
       "file": "test/answer-grounding.test.mjs",
-      "name": "跨人物经历才进入有界无工具核验，修正回复和原始草稿均保留且前缀不重排",
+      "name": "按需搜索成功不拼固定免责前缀，失败交回模型支持改词重搜，onProgress 报错不中止整轮",
       "basis": "incident",
-      "reason": "群友经历被认成提问者的经历、同一原文两段摘录被误拒，以及现况回答未实际搜索这几类已确认错误。",
-      "evidence": "2026-10-24 production: Chocolate plugin experience attributed to owner and current OpenCode opinion answered without search; .local/server-audit-20261026/findings.md"
-    },
-    {
-      "file": "test/answer-grounding.test.mjs",
-      "name": "现况回答强制先搜索绑定的当前问题，日期未核验的结果必须明示且不自动追加搜索",
-      "basis": "incident",
-      "reason": "群友经历被认成提问者的经历、同一原文两段摘录被误拒，以及现况回答未实际搜索这几类已确认错误。",
-      "evidence": "2026-10-24 production: Chocolate plugin experience attributed to owner and current OpenCode opinion answered without search; .local/server-audit-20261026/findings.md"
+      "reason": "取消 freshness=current_external 门禁、固定免责前缀、搜索失败封杀与进度回调致死，改为按需搜索失败可改词重搜，onProgress 异常仅记录诊断日志。",
+      "evidence": "PR-1 chat-loop simplification: removes forced current_external search gate, UNVERIFIED_CURRENT_NOTICE, and failPersistence on onProgress."
     },
     {
       "file": "test/auto-memory-retrieval.test.mjs",
@@ -87,9 +80,9 @@
     },
     {
       "file": "test/channel-web-tools.test.mjs",
-      "name": "搜索及后续网页核验不附网址，单独读取网页仍保留来源，实际工具参数与投递落库",
+      "name": "搜索及后续网页核验保留实际抓取来源，单独读取网页仍保留来源，实际工具参数与投递落库",
       "basis": "user_issue",
-      "reason": "用户明确要求web_search不在回复中附网址，但单独读取网页仍保留来源及真实工具过程。"
+      "reason": "web_search 本身不附搜索网址，但实际调用 web_fetch 抓取的网页即使同轮用过 web_search 也保留实际抓取来源及真实工具过程。"
     },
     {
       "file": "test/codex-service.test.mjs",
@@ -243,9 +236,9 @@
     },
     {
       "file": "test/reminder-runtime.test.mjs",
-      "name": "提醒拒绝不确认成功，已保存画像也不能授权无回执的未来提醒承诺",
+      "name": "提醒拒绝返回真实错误回执，设提醒后允许继续回答复合诉求中的第二个问题",
       "basis": "critical",
-      "reason": "拒绝不能变成未来提醒承诺；提醒已落库后取消对话不能丢失真实成功确认。"
+      "reason": "拒绝返回结构化错误回执交回模型，且设提醒成功后取消强制早退，允许同一消息继续处理第二个问题。"
     },
     {
       "file": "test/reminder-runtime.test.mjs",
@@ -291,9 +284,9 @@
     },
     {
       "file": "test/research-e2e.test.mjs",
-      "name": "明确检查链接必须真实读取，不能只凭URL文字回答能看到",
+      "name": "含链接消息由模型按需调用 web_fetch 读取，取消 verifyLink 强制抓取与未读报错",
       "basis": "incident",
-      "reason": "实际发生网络/工具失败、报告被聊天输出上限截断、模型未读链接却声称可读；分别保留故障端到端。"
+      "reason": "取消 verifyLink 强制抓取与未读报错，由模型按需调用 web_fetch 读取链接，失败或关闭抓站时返回真实状态由模型说明。"
     },
     {
       "file": "test/research-materials.test.mjs",
@@ -327,15 +320,15 @@
     },
     {
       "file": "test/runtime-cache-prefix.test.mjs",
-      "name": "channel wire keeps per-stage system fixed across three modes while link/target controls follow long history",
+      "name": "channel wire keeps system and tools fixed across turns while target/toolsClosed controls follow long history",
       "basis": "incident",
-      "reason": "实际缓存骤降分别来自模式前置system、保存承诺纠正分支，以及工具续轮移动控制块；三个独立触发路径。"
+      "reason": "单阶段 ReAct 保持 system 与 tools 在所有续轮和 toolsClosed 间完全一致，仅在控制字段变化时追加末尾控制块。"
     },
     {
       "file": "test/runtime-cache-prefix.test.mjs",
-      "name": "save-claim correction closes tools in trailing controls without changing fixed answer system at the default context window",
+      "name": "unified channel tools enforce budget guards in beforeToolCall and keep tools prefix on toolsClosed",
       "basis": "incident",
-      "reason": "实际缓存骤降分别来自模式前置system、保存承诺纠正分支，以及工具续轮移动控制块；三个独立触发路径。"
+      "reason": "单阶段工具循环在 toolsClosed 时通过 tool_choice=none 与控制块收口，同时保留完整 tools 前缀维持 KV 缓存。"
     },
     {
       "file": "test/runtime-cache-prefix.test.mjs",
@@ -358,9 +351,9 @@
     },
     {
       "file": "test/runtime-token-calibration.test.mjs",
-      "name": "successful prepare usage is learned before answer payload is sent in the same tool loop",
+      "name": "first tool call usage is learned before final payload is sent in the same tool loop",
       "basis": "incident",
-      "reason": "同一轮准备阶段已返回usage但回答阶段仍按旧估计发送，属于用户指出的实际token校准问题。"
+      "reason": "同一轮首个工具调用返回的 usage 在后续请求发送前完成学习，属于实际 token 校准问题。"
     },
     {
       "file": "test/search-concurrency.test.mjs",
@@ -395,10 +388,9 @@
     },
     {
       "file": "test/tool-recovery-e2e.test.mjs",
-      "name": "真实Pi循环：准备schema和跨目标字段被拒后可修正，未保存承诺仅重写一次且不扩大预算",
+      "name": "真实Pi循环：save_memory 参数和跨目标字段被拒后可修正，且不扩大预算",
       "basis": "incident",
-      "reason": "用户实际报告工具参数错误中断整轮、未保存却说记住了、部分研究成功被后续失败吞掉；只保留这三个端到端故障路径。",
-      "evidence": "2026-10-23 production: prepare rejected ai_self attribution, unbacked save claim, research e56 offset 14000 over 8000; independent review confirmed partial-success and rejected-call budget cases."
+      "reason": "save_memory 参数或权限校验被拒后不中断整轮，可按错误修正后重试落库。"
     },
     {
       "file": "test/tool-recovery-e2e.test.mjs",
@@ -409,10 +401,9 @@
     },
     {
       "file": "test/tool-recovery-e2e.test.mjs",
-      "name": "真实Pi研究创建：同批成功任务保留，失败项修正后不重跑成功项，预算耗尽明示部分失败",
+      "name": "真实Pi研究创建：同批成功任务保留，失败项修正后不重跑成功项，模型总结部分失败",
       "basis": "incident",
-      "reason": "用户实际报告工具参数错误中断整轮、未保存却说记住了、部分研究成功被后续失败吞掉；只保留这三个端到端故障路径。",
-      "evidence": "2026-10-23 production: prepare rejected ai_self attribution, unbacked save claim, research e56 offset 14000 over 8000; independent review confirmed partial-success and rejected-call budget cases."
+      "reason": "同批研究创建允许修正失败项而不重跑成功项，且失败时把完整回执交回模型自然总结。"
     },
     {
       "file": "test/trending-content.test.mjs",
@@ -683,9 +674,9 @@
     },
     {
       "file": "test/channel-utils-and-turn-state.test.mjs",
-      "name": "TurnState 正确封装状态重置、归属核验门禁、工具关闭条件与未确认保存承诺检测",
+      "name": "TurnState 正确封装状态重置与工具关闭条件",
       "basis": "critical",
-      "reason": "拆分 TurnState 后必须保持重置保留 fatal、归属核验预留预算及未确认保存/提醒承诺拦截不变。"
+      "reason": "简化 TurnState 后仍需保持重置保留 fatal 与工具预算关闭边界不变。"
     },
     {
       "file": "test/channel-utils-and-turn-state.test.mjs",
@@ -719,9 +710,9 @@
     },
     {
       "file": "test/prompt-budget-and-prepare-model.test.mjs",
-      "name": "PA_PREPARE_MODEL routes prepare_turn to fast-prep, keeps answer on main model, enforces guards, and isolates token calibration",
+      "name": "PA_PREPARE_MODEL 向后兼容配置但单阶段 ReAct 统一走主模型并保持 KV 前缀与 token 校准",
       "basis": "critical",
-      "reason": "PA_PREPARE_MODEL 快速准备阶段必须仅切 Call 1 线缆模型，主回答仍用 PA_MODEL 并执行安全护栏，且准备模型用量绝不能污染主模型 token 校准（含重启恢复）。"
+      "reason": "保留 PA_PREPARE_MODEL 向后兼容解析不报错，同时单阶段循环统一走 PA_MODEL 主模型与正常校准恢复。"
     },
     {
       "file": "test/sqlite-utils.test.mjs",

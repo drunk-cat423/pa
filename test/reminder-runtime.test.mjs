@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { openConversation, RequestError } from '../dist/runtime.js';
 import { MemoryError } from '../dist/memory-types.js';
-import { preparationDelta } from './fixtures/turn-preparation.mjs';
 
 const call = (name, args) => ({ role: 'assistant', tool_calls: [{ index: 0, id: `call-${name}`, type: 'function',
   function: { name, arguments: JSON.stringify(args) } }] });
@@ -45,23 +44,47 @@ async function fixture(t, respond, overrides = {}) {
   } };
 }
 
-test('提醒拒绝不确认成功，已保存画像也不能授权无回执的未来提醒承诺', async t => {
+test('提醒拒绝返回真实错误回执，设提醒后允许继续回答复合诉求中的第二个问题', async t => {
   const f = await fixture(t, (body, n) => {
-    if (n === 1) return preparationDelta('prepare');
-    if (n === 2) return call('create_reminder', params);
-    if (n === 3) { assert.match(JSON.stringify(body.messages), /本次提醒被拒绝/); return { role: 'assistant', content: '我会提醒你吃药。' }; }
-    assert.equal(n, 4); assert.equal(body.tool_choice, 'none');
+    if (n === 1) return call('create_reminder', params);
+    assert.equal(n, 2);
+    assert.match(JSON.stringify(body.messages), /本次提醒被拒绝/);
     return { role: 'assistant', content: '这次提醒没有安排成功。' };
   });
   const runtime = await f.open('rejected');
   const tools = context({ execute() { throw new MemoryError('本次提醒被拒绝：原文没有有效授权。'); } });
-  tools.prepareTurn = plan => ({ prepared: true, mode: plan.mode, saved: [{ target: 'sender', status: 'saved' }] });
   assert.equal(await runtime.prompt(sourceText, { runId: 'run-rejected', companionTools: tools }), '这次提醒没有安排成功。');
-  assert.equal(f.requests.length, 4);
+  assert.equal(f.requests.length, 2);
+
+  const compound = await fixture(t, (body, n) => {
+    if (n === 1) return call('create_reminder', params);
+    if (n === 2) {
+      assert.match(JSON.stringify(body.messages), /已安排：北京时间2026年10月27日09:00/);
+      return call('read_history', { scope: 'room' });
+    }
+    assert.equal(n, 3);
+    return { role: 'assistant', content: '已帮你安排明早九点吃药提醒；另外关于 XX 的解释如下：XX 是一种常见概念。' };
+  });
+  const compoundRuntime = await compound.open('compound-reminder');
+  const compoundAnswer = await compoundRuntime.prompt('明早九点提醒我吃药，顺便解释下 XX', {
+    runId: 'compound-run',
+    companionTools: {
+      prepareTurn: plan => ({ prepared: true, mode: plan.mode, saved: [] }),
+      readHistory: () => ({ messages: [{ id: 'm1', role: 'user', text: '之前聊过XX' }] }),
+      reminders: {
+        execute() {
+          return { saved: true, id: 'reminder-compound', remindAt: params.remindAt, goal: params.goal, confirmation };
+        },
+      },
+    },
+  });
+  assert.match(compoundAnswer, /吃药提醒/);
+  assert.match(compoundAnswer, /XX 是一种常见概念/);
+  assert.equal(compound.requests.length, 3);
 });
 
 test('提醒已保存后取消本轮请求，RequestError保留实际成功确认', async t => {
-  const f = await fixture(t, (_body, n) => n === 1 ? preparationDelta('prepare') : call('create_reminder', params));
+  const f = await fixture(t, () => call('create_reminder', params));
   const runtime = await f.open('cancel-after-save');
   await assert.rejects(runtime.prompt(sourceText, { runId: 'cancel-after-save', companionTools: context({
     execute() {
@@ -70,5 +93,5 @@ test('提醒已保存后取消本轮请求，RequestError保留实际成功确�
       return { saved: true, id: 'reminder-1', remindAt: params.remindAt, goal: params.goal, confirmation };
     } }) }), error => error instanceof RequestError && error.kind === 'cancelled'
     && assert.deepEqual(error.confirmedActions, [confirmation]) === undefined);
-  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests.length, 1);
 });

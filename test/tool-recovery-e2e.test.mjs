@@ -7,7 +7,7 @@ import test from 'node:test';
 import { MemoryError } from '../dist/memory-types.js';
 import { openConversation } from '../dist/runtime.js';
 import { ResearchMaterialReader } from '../dist/research-material-reader.js';
-import { conversationMessages, preparationDelta } from './fixtures/turn-preparation.mjs';
+import { conversationMessages, saveMemoryDelta } from './fixtures/turn-preparation.mjs';
 
 const call = (name, args, id='call') => ({ role:'assistant',tool_calls:[{index:0,id,type:'function',function:{name,arguments:JSON.stringify(args)}}] });
 async function fixture(t, respond, overrides={}) {
@@ -35,31 +35,24 @@ async function fixture(t, respond, overrides={}) {
   return {requests, async open(id,options){const runtime=await openConversation(config,id,options);runtimes.push(runtime);return runtime;}};
 }
 
-test('真实Pi循环：准备schema和跨目标字段被拒后可修正，未保存承诺仅重写一次且不扩大预算',async t=>{
+test('真实Pi循环：save_memory 参数和跨目标字段被拒后可修正，且不扩大预算',async t=>{
   let preparations=0;
   const f=await fixture(t,(body,n)=>{
-    if(n===1)return call('prepare_turn',{intent:'question',mode:'invalid',updates:[]},'schema');
-    if(n===2){assert.equal(conversationMessages(body).at(-1).role,'tool');return preparationDelta('business',{
-      intent:'question',mode:'standard',updates:[{target:'ai_self',content:'轻松一点',attribution:{kind:'statement',subjectSenderIds:[],excludedSenderIds:[],correctsMessageIds:[]}}]});}
-    if(n===3){assert.equal(preparations,0);assert.equal(conversationMessages(body).at(-1).role,'tool');return preparationDelta('valid');}
-    if(n===4)return {role:'assistant',content:'你可以在设置中修改。记下了。'};
-    assert.equal(n,5);assert.equal(body.tool_choice,'none');
-    const control=body.messages.at(-1).content;
-    assert.match(typeof control==='string'?control:control.map(part=>part.text??'').join(''),/"saveClaimCorrection":true/);
-    return {role:'assistant',content:'你可以在设置中修改。'};
+    if(n===1)return call('save_memory',{updates:[]},'schema');
+    if(n===2){assert.equal(conversationMessages(body).at(-1).role,'tool');return saveMemoryDelta('business',[{
+      target:'ai_self',content:'轻松一点',attribution:{kind:'statement',subjectSenderIds:[],excludedSenderIds:[],correctsMessageIds:[]}}]);}
+    if(n===3){assert.equal(preparations,0);assert.equal(conversationMessages(body).at(-1).role,'tool');return saveMemoryDelta('valid',[{
+      target:'sender',content:'喜欢在设置里看说明',sourceType:'self'}]);}
+    assert.equal(n,4);
+    assert.match(conversationMessages(body).at(-1).content,/saved_pending/);
+    return {role:'assistant',content:'你可以在设置中修改，已记住你的偏好。'};
   });
   const runtime=await f.open('recover-prepare');
-  const answer=await runtime.prompt('在哪里改设置？',{runId:'recover-prepare',companionTools:{
-    prepareTurn(plan){preparations++;return {prepared:true,mode:plan.mode,saved:[]};},readHistory(){throw Error('不应读取');}}});
-  assert.equal(answer,'你可以在设置中修改。');assert.equal(preparations,1);assert.equal(f.requests.length,5);
-  assert.ok(f.requests.slice(0,3).every(body=>body.tool_choice.function.name==='prepare_turn'));
+  const answer=await runtime.prompt('在哪里改设置？顺便记住我喜欢在设置里看说明',{runId:'recover-prepare',companionTools:{
+    prepareTurn(plan){preparations++;return {prepared:true,mode:plan.mode,saved:[{target:'sender',status:'saved_pending'}]};},readHistory(){throw Error('不应读取');}}});
+  assert.equal(answer,'你可以在设置中修改，已记住你的偏好。');assert.equal(preparations,1);assert.equal(f.requests.length,4);
+  assert.ok(f.requests.every(body=>body.tool_choice==='auto'));
   const turns=runtime.recordedTurns();assert.equal(turns.at(-1).assistant.text,answer);
-  const bounded=await fixture(t,(_body,n)=>n===1?preparationDelta('once'):{role:'assistant',content:'记下了。'},
-    {loop:{maxModelCalls:3,maxToolCalls:8}});
-  const fallback=await bounded.open('claim-fallback');
-  const notice=await fallback.prompt('你好',{runId:'claim-fallback',companionTools:{prepareTurn:plan=>({prepared:true,mode:plan.mode,saved:[]}),readHistory:()=>[]}});
-  assert.match(notice,/没有保存任何新资料/);assert.equal(bounded.requests.length,3);
-  assert.equal(fallback.recordedTurns().at(-1).assistant.text,notice);
 });
 
 test('真实Pi研究循环：越界材料给出真实范围并可续读，末轮失败有记录，存储故障仍硬停止',async t=>{
@@ -89,7 +82,7 @@ test('真实Pi研究循环：越界材料给出真实范围并可续读，末轮
   const bounded=await rejected.open('rejected-batch',{research:{phase:'collect',maxSearchCalls:0,
     record:e=>{assert.ok(e.toolCalls<=1);counts.push(e.toolCalls);},readMaterial:()=>{throw Error('must not run');}}});
   assert.equal(await bounded.prompt('读取材料'),'');assert.equal(Math.max(...counts),1);assert.equal(rejected.requests.length,1);
-  const fatal=await fixture(t,()=>preparationDelta('fatal'));
+  const fatal=await fixture(t,()=>saveMemoryDelta('fatal',[{target:'sender',content:'测试存储故障',sourceType:'self'}]));
   const broken=await fatal.open('fatal-storage');
   await assert.rejects(broken.prompt('你好',{runId:'fatal-storage',companionTools:{
     prepareTurn(){throw Error('SQLITE_IOERR fixture');},readHistory(){return [];}}}),/SQLITE_IOERR/);
@@ -98,16 +91,16 @@ test('真实Pi研究循环：越界材料给出真实范围并可续读，末轮
 
 
 
-test('真实Pi研究创建：同批成功任务保留，失败项修正后不重跑成功项，预算耗尽明示部分失败',async t=>{
+test('真实Pi研究创建：同批成功任务保留，失败项修正后不重跑成功项，模型总结部分失败',async t=>{
   for(const repair of [true,false]) {
     const executed=[];
     const f=await fixture(t,(_body,n)=>{
-      if(n===1)return preparationDelta('prepare');
       const a=call('create_research',{key:'a',title:'A',goal:'研究A'},'a').tool_calls[0];
       const b=call('create_research',{key:'b',title:'B',goal:'研究B'},'b').tool_calls[0];
-      if(n===2)return {role:'assistant',tool_calls:[a,{...b,index:1}]};
-      assert.equal(n,3);return repair?call('create_research',{key:'b',title:'B修正',goal:'研究B'},'fixed-b'):{role:'assistant',content:'处理结束'};
-    },{research:{enabled:true},loop:{maxModelCalls:repair?5:3,maxToolCalls:8}});
+      if(n===1)return {role:'assistant',tool_calls:[a,{...b,index:1}]};
+      if(n===2)return repair?call('create_research',{key:'b',title:'B修正',goal:'研究B'},'fixed-b'):{role:'assistant',content:'已入队《A》，但《B》因目标不明确未能创建，还有研究操作失败。'};
+      assert.equal(n,3);return {role:'assistant',content:'已为你安排《A》和《B修正》两项研究。'};
+    },{research:{enabled:true},loop:{maxModelCalls:repair?4:3,maxToolCalls:8}});
     const runtime=await f.open('partial-create-'+repair);
     const answer=await runtime.prompt('建立A和B研究任务',{runId:'partial-create-'+repair,companionTools:{
       prepareTurn:plan=>({prepared:true,mode:plan.mode,saved:[]}),readHistory:()=>[],research:{execute(_name,params){
@@ -122,8 +115,7 @@ test('真实Pi研究创建：同批成功任务保留，失败项修正后不重
   }
   const completed=[];
   const lost=await fixture(t,(_body,n)=>{
-    if(n===1)return preparationDelta('prepare');
-    if(n===2)return {role:'assistant',tool_calls:[
+    if(n===1)return {role:'assistant',tool_calls:[
       ...call('create_research',{key:'a',title:'已保存A',goal:'研究A'},'success').tool_calls,
       {...call('create_research',{key:'b',title:'B',goal:'研究B'},'invalid').tool_calls[0],index:1},
     ]};
@@ -135,5 +127,5 @@ test('真实Pi研究创建：同批成功任务保留，失败项修正后不重
       if(p.key==='b')throw new MemoryError('目标需澄清');
       completed.push(p.key);return {saved:true,id:'saved-a',status:'queued',title:p.title};
     }}}}),error=>{assert.match(error.confirmedActions.join('\n'),/saved-a/);return true;});
-  assert.deepEqual(completed,['a']);assert.equal(lost.requests.length,3);
+  assert.deepEqual(completed,['a']);assert.equal(lost.requests.length,2);
 });

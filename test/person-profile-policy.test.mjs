@@ -11,7 +11,7 @@ import { openRecordedConversation } from '../dist/conversation.js';
 import { prepareMemoryExtraction } from '../dist/memory-provider.js';
 import { SELF_PROFILE_POLICY } from '../dist/profile-policy.js';
 import { emptyExtraction } from './fixtures/memory-output.mjs';
-import { currentMessage, isPreparationRequest, preparationDelta } from './fixtures/turn-preparation.mjs';
+import { currentMessage, saveMemoryDelta } from './fixtures/turn-preparation.mjs';
 import { decodeMemoryWireResponse } from '../dist/memory-wire.js';
 import { validateExtract } from '../dist/auto-memory.js';
 
@@ -120,11 +120,11 @@ test('给定正确计划时Bot名称落AI pending，下一轮注入并归档原�
     try {
       let raw = ''; for await (const chunk of request) raw += chunk;
       const body = JSON.parse(raw); requests.push(body);
-      const preparing = isPreparationRequest(body);
-      const delta = preparing ? preparationDelta(`ownership-${requests.length}`, {
-        intent: 'memory_update', mode: 'casual', updates: plans.get(currentMessage(body)?.text) ?? [] }) : { role: 'assistant', content: '好。' };
+      const updates = plans.get(currentMessage(body)?.text);
+      const callingSave = Boolean(updates?.length) && !body.messages.some(message => message.role === 'tool');
+      const delta = callingSave ? saveMemoryDelta(`ownership-${requests.length}`, updates) : { role: 'assistant', content: '好。' };
       response.writeHead(200, { 'content-type': 'text/event-stream' });
-      for (const [value, finish] of [[delta, null], [{}, preparing ? 'tool_calls' : 'stop']]) {
+      for (const [value, finish] of [[delta, null], [{}, callingSave ? 'tool_calls' : 'stop']]) {
         response.write(`data: ${JSON.stringify({ id: 'ownership', object: 'chat.completion.chunk', created: 1,
           model: 'fixture', choices: [{ index: 0, delta: value, finish_reason: finish }] })}\n\n`);
       }
@@ -145,12 +145,12 @@ test('给定正确计划时Bot名称落AI pending，下一轮注入并归档原�
       conversation.acknowledge(result.deliveryId, 'sent', `out-${sequence}`);
     }
     assert.deepEqual(errors, []);
-    assert.equal(requests.length, 6, 'three turns retain exactly preparation + answer');
+    assert.equal(requests.length, 5, 'two save_memory turns take 2 calls each and one plain turn takes 1 call');
     for (const request of requests.slice(2)) {
       const text = request.messages.map(message => typeof message.content === 'string' ? message.content
         : (message.content ?? []).map(part => part.text ?? '').join('')).join('\n');
       const block = text.split('[AI自身画像｜已归档与未归档]\n')[1];
-      assert.ok(block, 'the next preparation and answer must both receive AI pending');
+      assert.ok(block, 'every subsequent turn must receive AI pending');
       const self = block.split('\n').map(line => { try { return JSON.parse(line); } catch { return undefined; } })
         .find(value => value && typeof value.archived === 'string' && Array.isArray(value.pending));
       assert.deepEqual(self, { archived: '', pending: [botName] });

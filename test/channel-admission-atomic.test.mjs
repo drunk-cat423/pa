@@ -37,7 +37,7 @@ test('channel ingress uses the atomic transaction and a replay after rollback ex
   inspect.db.exec('DROP TRIGGER reject_admission');inspect.close();
   const resumed=create();assert.equal(await resumed.handle(input),'sent');
   assert.equal(await resumed.handle(input),'duplicate');
-  assert.equal(sent.length,1);assert.equal(requests.length,2);
+  assert.equal(sent.length,1);assert.equal(requests.length,1);
   inspect=new ConversationStore(join(config.dataDir,'pa.sqlite'));
   try{
     assert.equal(inspect.db.prepare("SELECT count(*) n FROM channel_tasks WHERE status='completed'").get().n,1);

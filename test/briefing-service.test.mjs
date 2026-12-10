@@ -13,7 +13,7 @@ import { readBriefingConfig, readConfig } from '../dist/config.js';
 import { ConversationStore } from '../dist/store.js';
 import { TaskCoordinatorStore } from '../dist/task-coordinator/store.js';
 import { TrendingStore } from '../dist/trending-store.js';
-import { conversationMessages, isPreparationRequest, preparationDelta } from './fixtures/turn-preparation.mjs';
+import { conversationMessages } from './fixtures/turn-preparation.mjs';
 
 const dmRoute = { channel: 'qq', accountId: 'bot', roomType: 'private', roomId: 'user-1' };
 const dmRoute2 = { channel: 'qq', accountId: 'bot', roomType: 'private', roomId: 'user-2' };
@@ -482,18 +482,6 @@ test('ChannelHarness 支持 /briefing 与 /晨报 本地命令、群聊拦截，
     let raw = '';
     for await (const chunk of request) raw += chunk;
     const body = JSON.parse(raw);
-    if (isPreparationRequest(body)) {
-      const user = conversationMessages(body).findLast(m => m.role === 'user');
-      const rawText = typeof user.content === 'string' ? user.content : user.content.map(p => p.text ?? '').join('\n');
-      const line = rawText.split('\n').findLast(item => item.startsWith('{') && item.includes('"currentMessage"'));
-      const input = JSON.parse(line ?? '{}');
-      const delta = preparationDelta(`prep-${llmRequests.length}`, undefined);
-      response.writeHead(200, { 'content-type': 'text/event-stream' });
-      response.write(`data: ${JSON.stringify({ id: 'fix', object: 'chat.completion.chunk', created: 1, model: 'fixture', choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`);
-      response.end(`data: ${JSON.stringify({ id: 'fix', object: 'chat.completion.chunk', created: 1, model: 'fixture', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`);
-      void input;
-      return;
-    }
     llmRequests.push(body);
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.write(`data: ${JSON.stringify({ id: 'fix', object: 'chat.completion.chunk', created: 1, model: 'fixture', choices: [{ index: 0, delta: { role: 'assistant', content: '已收到，正在处理第2个项目。' }, finish_reason: null }] })}\n\n`);

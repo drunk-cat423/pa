@@ -12,7 +12,7 @@ import { codexOwnerKey } from '../dist/codex-service.js';
 import { ChannelHarness } from '../dist/channel-harness.js';
 import { QQChannel } from '../dist/qq-channel.js';
 import { QQTaskRouter } from '../dist/task-coordinator/qq-router.js';
-import { currentMessage, isPreparationRequest, preparationDelta } from './fixtures/turn-preparation.mjs';
+import { currentMessage } from './fixtures/turn-preparation.mjs';
 
 const account = 'fixture-app';
 const member = 'owner-private';
@@ -71,7 +71,6 @@ test('V11 QQ task entry preserves authorized versioned delivery across cutover a
     try {
       const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf-8'));
       modelRequests.push(body);
-      if (isPreparationRequest(body)) return replyModel(response, preparationDelta('prepare-local'), 'tool_calls');
       if (body.messages.some(message => message.role === 'system' && message.content.includes('本次后台文字任务'))) {
         assert.deepEqual(body.tools ?? [], []);
         const { content } = body.messages.find(message => message.role === 'user');
@@ -81,6 +80,12 @@ test('V11 QQ task entry preserves authorized versioned delivery across cutover a
         const outputs = { [initialGoal]: originalFile, [revisedGoal]: revisedFile, [independentGoal]: independentFile };
         assert.ok(Object.hasOwn(outputs, input.goal), 'unexpected task ' + input.goal);
         return replyModel(response, { role: 'assistant', content: outputs[input.goal] }, 'stop');
+      }
+      const lastTool = body.messages.findLast(message => message.role === 'tool');
+      if (lastTool) {
+        const parsed = JSON.parse(String(lastTool.content).slice(String(lastTool.content).lastIndexOf('\n') + 1));
+        replyModel(response, { role: 'assistant', content: parsed.confirmation ?? '已接办后台任务。' }, 'stop');
+        return;
       }
       const tools = body.tools?.map(tool => tool.function.name) ?? [];
       if (!tools.includes('delegate_task')) {
@@ -408,10 +413,8 @@ test('QQ /task 列表、省略版本续办取消重领、引用正文透传、�
   const model = createServer(async (request, response) => {
     try {
       const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString('utf8'));
-      if (isPreparationRequest(body)) return replyModel(response, preparationDelta('prepare-ux'), 'tool_calls');
       const userText = currentMessage(body)?.text ?? '';
-      const hasActionResult = body.messages.some(message => message.role === 'assistant'
-        && message.tool_calls?.some(tc => tc.function.name !== 'prepare_turn'));
+      const hasActionResult = body.messages.some(message => message.role === 'tool');
       if (hasActionResult) {
         const lastTool = body.messages.findLast(message => message.role === 'tool');
         return replyModel(response, { role: 'assistant', content: `工具回执：${lastTool.content}` }, 'stop');
