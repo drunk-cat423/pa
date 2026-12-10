@@ -155,3 +155,49 @@ test('等待房间输出期间取消或撤销权限不发送；未知投递重�
   const result=restarted.context(f.room.id,f.source).execute('get_reminder',{id:unknown.id});
   assert.equal(result.status,'delivery_uncertain');assert.equal(result.notificationStatus,'uncertain');
 });
+
+test('零待办时事件驱动休眠不空查，有回执仅按1小时清理，超长定时分段唤醒且kick立即调度', async t => {
+  const f = storageFixture(t);
+  let nowMs = Date.now();
+  const scheduledDelays = [];
+  const origSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, delay, ...args) => {
+    scheduledDelays.push(delay);
+    return origSetTimeout(fn, delay, ...args);
+  });
+
+  // 1. Completely empty work_* tables -> nextWakeDelayMs returns null, zero timer armed after start().
+  assert.equal(f.store.workLedger.nextWakeDelayMs(nowMs, true), null);
+  const svc = f.service(async () => ({ status: 'sent', externalMessageId: 'ok' }), () => nowMs);
+  let polls = 0;
+  const origPoll = svc.poll.bind(svc);
+  t.mock.method(svc, 'poll', () => { polls++; return origPoll(); });
+  svc.start();
+  assert.equal(polls, 1);
+  assert.deepEqual(scheduledDelays, [], 'idle reminder service with empty tables must not arm a 30s timer');
+
+  // 2. Adding a retention receipt (with 0 pending reminders) arms 1-hour (3_600_000ms) purge timer, not 30s.
+  f.store.db.prepare(`INSERT INTO work_delivery_receipts VALUES('w-r','m-r','k-r','p-r','h-r','n-r','sent','ext-r',?,?)`)
+    .run(nowMs, nowMs + 10_000);
+  scheduledDelays.length = 0;
+  svc.poll();
+  assert.deepEqual(scheduledDelays, [3_600_000]);
+
+  // 3. Far-future reminder (40 days) returns exact ms from nextWakeDelayMs and segments timer at 24h cap.
+  f.store.db.prepare('DELETE FROM work_delivery_receipts').run();
+  const farIso = new Date(nowMs + 40 * 24 * 60 * 60 * 1000).toISOString();
+  const created = svc.context(f.room.id, f.source).execute('create_reminder', {
+    key: 'far-future', goal: '40天后提醒', remindAt: farIso, timezone: 'Asia/Shanghai',
+  });
+  assert.equal(created.saved, true);
+  assert.equal(f.store.workLedger.nextWakeDelayMs(nowMs, true), 40 * 24 * 60 * 60 * 1000);
+  // kick() scheduled immediate 0ms poll; wait one macrotask for poll() + scheduleNext() to compute segmented 24h timer.
+  await new Promise(r => origSetTimeout(r, 30));
+  assert.equal(scheduledDelays.at(-1), 24 * 60 * 60 * 1000);
+
+  // 4. Updating reminder to 2 seconds ahead calls kick() and schedules exact 2000ms timer.
+  const soonIso = new Date(nowMs + 2000).toISOString();
+  svc.context(f.room.id, f.source).execute('update_reminder', { id: created.id, remindAt: soonIso });
+  await new Promise(r => origSetTimeout(r, 30));
+  assert.equal(scheduledDelays.at(-1), 2000);
+});

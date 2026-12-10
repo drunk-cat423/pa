@@ -12,10 +12,11 @@ import {
 import { migrateResearch, migrateResearchArchives } from '../research-store.js';
 import { migrateResearchCollection, migrateResearchWorkflow } from '../research-workflow-store.js';
 import { migrateSelfProfile, migrateSelfProfileUpdates } from '../self-profile-store.js';
-import { migrateSessionIntegrity } from '../session-integrity-store.js';
+import { dropSessionIntegrityTriggers, migrateSessionIntegrity } from '../session-integrity-store.js';
+import { inImmediateTransaction } from '../sqlite-utils.js';
 import { migrateReminderDelivery, migrateWorkLedger } from '../work-ledger-store.js';
 
-export const SCHEMA_VERSION = 33;
+export const SCHEMA_VERSION = 34;
 const OWNER_ID = 'local-owner';
 
 export function ensureHotPathIndexes(db: DatabaseSync): void {
@@ -144,9 +145,9 @@ export function runStoreMigrations(db: DatabaseSync, databasePath: string, nowIs
   // Old channel CHECK constraints require table replacement. Disable FK enforcement
   // before the transaction, then validate the complete migrated graph before commit.
   db.exec('PRAGMA foreign_keys = OFF;');
-  db.exec('BEGIN IMMEDIATE');
   try {
-    const version = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+    inImmediateTransaction(db, () => {
+      const version = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
     if (version > SCHEMA_VERSION) throw new Error(`数据库版本 ${version} 高于当前支持版本 ${SCHEMA_VERSION}。`);
     if (version > 0 && db.prepare('PRAGMA foreign_key_check').all().length > 0) throw new Error('数据库已有外键损坏，拒绝迁移。');
     if (version === 0) {
@@ -483,12 +484,10 @@ export function runStoreMigrations(db: DatabaseSync, databasePath: string, nowIs
     }
     if (version < 32) migrateWorkLedger(db);
     if (version < 33) migrateReminderDelivery(db);
+    if (version < 34) dropSessionIntegrityTriggers(db);
     ensureHotPathIndexes(db);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
-    db.exec('COMMIT');
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
+    });
   } finally {
     db.exec('PRAGMA foreign_keys = ON;');
   }

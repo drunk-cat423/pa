@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import {existsSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {performance} from 'node:perf_hooks';
+import { DatabaseSync } from 'node:sqlite';
 import {ConversationStore } from '../dist/store.js';
 import {BackgroundMemory} from '../dist/auto-memory.js';
 import {acquireConversationLock} from '../dist/conversation-lock.js';
 import {DiagnosticLog} from '../dist/diagnostics.js';
+import { queryDiagnostics } from '../dist/logs.js';
 import {ReminderService} from '../dist/reminder-service.js';
 import {openConversation} from '../dist/runtime.js';
 import {TrendingService} from '../dist/trending-service.js';
@@ -76,7 +79,7 @@ test('批量历史读取保持1000条逐条查询结果并将SQL准备次数降�
 
 test('热路径索引不升业务版本，空闲后台与提醒及Trending零写事务且1小时回执清理随假时钟触发',async t=>{
   const f=fixture(t);
-  assert.equal(f.db.prepare('PRAGMA user_version').get().user_version,33);
+  assert.equal(f.db.prepare('PRAGMA user_version').get().user_version,34);
   assert.equal(f.db.prepare('PRAGMA temp_store').get().temp_store,2);
   const indexes=new Set(f.db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map(r=>String(r.name)));
   for(const name of [
@@ -217,4 +220,179 @@ test('诊断连接复用保持脱敏与删库重创安全，锁目录自动清�
   } finally {
     await runtime.close();
   }
+});
+
+test('诊断校准样本仅保留最新8条blocks并有界滚动清理30天/5000行旧索引', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pa-diag-pruning-'));
+  t.after(() => { rmSync(dir, { recursive: true, force: true }); });
+  const log = new DiagnosticLog(dir);
+  t.after(() => { log.close(); });
+
+  const calKey = createHash('sha256').update('scope-key-1').digest('hex');
+  const blockHash = (n) => createHash('sha256').update(`block-${n}`).digest('hex');
+  const callIds = [];
+  for (let i = 0; i < 10; i++) {
+    const calibration = {
+      version: 2,
+      key: calKey,
+      footprint: {
+        bytes: 1000 + i,
+        blocks: [{ hash: blockHash(i), bytes: 1000 + i, count: 1 }],
+      },
+    };
+    const id = log.startCall(
+      { traceId: `trace-${i}`, kind: 'chat', provider: 'deepseek', model: 'deepseek-chat', phase: 'request', contextCalibration: calibration },
+      { messages: [{ role: 'user', content: `hi-${i}` }] },
+    );
+    log.saveResponse(id, { role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage: { input: 500 + i, cacheRead: 0, cacheWrite: 0, output: 10, totalTokens: 510 + i } });
+    log.finishCall(id, 'completed', 'response');
+    callIds.push(id);
+  }
+
+  // calibrationCalls still returns the newest 8 valid samples in reverse chronological order.
+  const samples = log.calibrationCalls(calKey, 100);
+  assert.equal(samples.length, 8);
+  assert.deepEqual(samples.map(s => s.callId), callIds.slice(2).reverse());
+  assert.ok(samples.every(s => s.contextCalibration.footprint.blocks.length === 1));
+
+  // Older 2 records had footprint.blocks trimmed to [], while keeping bytes, usage, and queryDiagnostics intact.
+  const allCalls = log.calls({ limit: 20 });
+  const olderTwo = allCalls.filter(c => callIds.slice(0, 2).includes(c.callId));
+  assert.equal(olderTwo.length, 2);
+  for (const old of olderTwo) {
+    assert.deepEqual(old.contextCalibration.footprint.blocks, []);
+    assert.ok(old.contextCalibration.footprint.bytes >= 1000);
+    assert.ok(old.usage && typeof old.usage === 'object');
+  }
+  const summary = queryDiagnostics(log, { limit: 20 }, false);
+  assert.equal(summary.calls.length, 10);
+  log.close();
+
+  // Verify finishCall/pruneCalibrationBlocks does not throw when calls contains a malformed JSON row.
+  const persistentLog = new DiagnosticLog(dir, [], { persistent: true });
+  t.after(() => { persistentLog.close(); });
+  const extraId = persistentLog.startCall(
+    {
+      traceId: 'trace-malformed-guard',
+      kind: 'chat',
+      provider: 'deepseek',
+      model: 'deepseek-chat',
+      phase: 'request',
+      contextCalibration: { version: 2, key: calKey, footprint: { bytes: 1011, blocks: [{ hash: blockHash(11), bytes: 1011, count: 1 }] } },
+    },
+    { messages: [{ role: 'user', content: 'guard' }] },
+  );
+  persistentLog.saveResponse(extraId, { role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage: { input: 511, cacheRead: 0, cacheWrite: 0, output: 10, totalTokens: 521 } });
+  const rawGuardDb = new DatabaseSync(join(dir, 'diagnostics', 'index.sqlite'));
+  try {
+    rawGuardDb.exec('DROP INDEX IF EXISTS calls_calibration_eligible_v1');
+    rawGuardDb.prepare('INSERT INTO calls(call_id,job_id,task_id,trace_id,record_json) VALUES (?,?,?,?,?)')
+      .run('30000000-0000-4000-8000-000000000001', null, null, 'malformed-call', '{broken');
+  } finally {
+    rawGuardDb.close();
+  }
+  assert.doesNotThrow(() => persistentLog.finishCall(extraId, 'completed', 'response'));
+  assert.equal(persistentLog.calls({ callId: extraId })[0]?.status, 'completed');
+  persistentLog.close();
+
+  // Seed 5020 rows + >30d expired rows + a malformed JSON row in a fresh DB to verify startup/first-write bounded cleanup.
+  const bulkDir = mkdtempSync(join(tmpdir(), 'pa-diag-bulk-'));
+  t.after(() => { rmSync(bulkDir, { recursive: true, force: true }); });
+  const seedLog = new DiagnosticLog(bulkDir);
+  const seedId = seedLog.startCall(
+    { traceId: 'seed', kind: 'chat', provider: 'deepseek', model: 'deepseek-chat', phase: 'request' },
+    { ok: true },
+  );
+  seedLog.finishCall(seedId, 'completed', 'response');
+  seedLog.close();
+  const rawDb = new DatabaseSync(join(bulkDir, 'diagnostics', 'index.sqlite'));
+  try {
+    rawDb.exec('BEGIN IMMEDIATE');
+    const oldIso = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString();
+    const freshIso = new Date().toISOString();
+    const insCall = rawDb.prepare('INSERT INTO calls(call_id,job_id,task_id,trace_id,record_json) VALUES (?,?,?,?,?)');
+    const insEvent = rawDb.prepare('INSERT INTO events(id,call_id,job_id,task_id,trace_id,event_json) VALUES (?,?,?,?,?,?)');
+    for (let i = 0; i < 5020; i++) {
+      const ts = i < 5 ? oldIso : freshIso;
+      insCall.run(`00000000-0000-4000-8000-${String(i).padStart(12, '0')}`, null, null, `bulk-${i}`,
+        JSON.stringify({ callId: `c-${i}`, updatedAt: ts, createdAt: ts, status: 'completed', kind: 'chat' }));
+      insEvent.run(`10000000-0000-4000-8000-${String(i).padStart(12, '0')}`, null, null, null, `bulk-${i}`,
+        JSON.stringify({ id: `e-${i}`, at: ts, phase: 'response', event: 'call_completed' }));
+    }
+    insEvent.run('20000000-0000-4000-8000-000000000001', null, null, null, 'bad-json', '{broken');
+    rawDb.exec('COMMIT');
+  } finally {
+    rawDb.close();
+  }
+
+  // Write up to the 64-write maintenance boundary (seed=2, start=1, 60 events, finish=1 -> 64).
+  const cleanupLog = new DiagnosticLog(bulkDir);
+  t.after(() => { cleanupLog.close(); });
+  const freshId = cleanupLog.startCall(
+    { traceId: 'trace-after-cleanup', kind: 'chat', provider: 'deepseek', model: 'deepseek-chat', phase: 'request' },
+    { ok: true },
+  );
+  for (let i = 0; i < 60; i++) {
+    cleanupLog.event({ traceId: 'trace-after-cleanup' }, 'request', 'tick', { i }, freshId);
+  }
+  cleanupLog.finishCall(freshId, 'completed', 'response');
+  cleanupLog.close();
+
+  const verifyDb = new DatabaseSync(join(bulkDir, 'diagnostics', 'index.sqlite'), { readOnly: true });
+  try {
+    const callCount = verifyDb.prepare('SELECT COUNT(*) AS n FROM calls').get().n;
+    const eventCount = verifyDb.prepare('SELECT COUNT(*) AS n FROM events').get().n;
+    assert.ok(callCount <= 5000, `expected calls <= 5000, got ${callCount}`);
+    assert.ok(eventCount <= 5000, `expected events <= 5000, got ${eventCount}`);
+    assert.equal(verifyDb.prepare("SELECT COUNT(*) AS n FROM calls WHERE trace_id='bulk-0'").get().n, 0, '31-day-old call must be pruned');
+    assert.equal(verifyDb.prepare("SELECT COUNT(*) AS n FROM events WHERE trace_id='bulk-0'").get().n, 0, '31-day-old event must be pruned');
+    assert.ok(verifyDb.prepare('SELECT 1 FROM calls WHERE call_id=?').get(freshId));
+  } finally {
+    verifyDb.close();
+  }
+});
+
+test('store 停止写入 answer_documents 冗余拷贝且 /result 无 answer_documents 时无缝回退读取', t => {
+  const f = fixture(t);
+  assert.equal('answerPage' in ConversationStore.prototype, false);
+  assert.equal('ensureHotPathIndexes' in ConversationStore.prototype, false);
+
+  const inbound = (eventId, text) => ({
+    route: { channel: 'qq', accountId: 'fixture', roomType: 'group', roomId: 'room' },
+    eventId,
+    senderId: 'alice',
+    text,
+    mentioned: true,
+    sentAt: new Date().toISOString(),
+  });
+
+  // 1. prepareMarkdownDelivery writes delivery_parts only (0 rows in answer_documents), /result falls back to delivery_parts.
+  const adm1 = f.store.admitChannelMessage(f.room.id, inbound('evt-md', '问题1'));
+  f.store.claimChannelTask(adm1.task.id);
+  const run1 = f.store.beginRun(f.room.id, '问题1', 'fixture', 'fixture-model', [], {
+    existingMessageId: adm1.source.id, eventId: 'evt-md', senderId: 'alice',
+  });
+  const del1 = f.store.completeRun(run1.id, '原始正文1', undefined, undefined);
+  f.store.finishChannelTask(adm1.task.id, 'completed', del1.deliveryId);
+  f.store.prepareMarkdownDelivery(f.room.id, del1.deliveryId, '完整正文1\n\n[参考链接]\nhttps://example.com', ['完整正文1', '\n\n[参考链接]\nhttps://example.com']);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM answer_documents').get().n, 0);
+  const res1 = f.store.latestTaskResult(f.room.id, 'alice', adm1.task.id);
+  assert.equal(res1?.text, '完整正文1\n\n[参考链接]\nhttps://example.com');
+
+  // 2. Without answer_documents and without delivery_parts, /result falls back to messages.text.
+  const adm2 = f.store.admitChannelMessage(f.room.id, inbound('evt-msg', '问题2'));
+  f.store.claimChannelTask(adm2.task.id);
+  const run2 = f.store.beginRun(f.room.id, '问题2', 'fixture', 'fixture-model', [], {
+    existingMessageId: adm2.source.id, eventId: 'evt-msg', senderId: 'alice',
+  });
+  const del2 = f.store.completeRun(run2.id, '仅消息正文2', undefined, undefined);
+  f.store.finishChannelTask(adm2.task.id, 'completed', del2.deliveryId);
+  const res2 = f.store.latestTaskResult(f.room.id, 'alice', adm2.task.id);
+  assert.equal(res2?.text, '仅消息正文2');
+
+  // 3. Legacy answer_documents row still takes priority for backward compatibility.
+  f.db.prepare(`INSERT INTO answer_documents(id,conversation_id,summary,pages_json,rendered_body,created_at) VALUES (?,?,?,?,?,?)`)
+    .run(del2.deliveryId, f.room.id, '', '[]', '历史文档正文2', new Date().toISOString());
+  const res2Legacy = f.store.latestTaskResult(f.room.id, 'alice', adm2.task.id);
+  assert.equal(res2Legacy?.text, '历史文档正文2');
 });

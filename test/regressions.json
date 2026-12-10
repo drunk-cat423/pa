@@ -682,7 +682,7 @@
       "file": "test/channel-utils-and-turn-state.test.mjs",
       "name": "CLI 参数解析支持 --help、--search 与子命令，且迁移重导出与 SCHEMA_VERSION 保持兼容",
       "basis": "critical",
-      "reason": "保证拆分存储迁移与统一 CLI 后 SCHEMA_VERSION=33、自动记忆迁移重导出及 --search/--help 解析完全向后兼容。"
+      "reason": "保证拆分存储迁移与统一 CLI 后 SCHEMA_VERSION=34、自动记忆迁移重导出及 --search/--help 解析完全向后兼容。"
     },
     {
       "file": "test/console-server.test.mjs",
@@ -791,6 +791,36 @@
       "name": "1M 64KB记忆注入预算、活跃历史Topic去重与searchTopics噪声收口",
       "basis": "incident",
       "reason": "适配 1M 大窗口放宽 10KB 记忆上限至自适应 64KB，排除已完整存在于未压缩活跃上下文中的重复 Topic，并对无意义噪声查询做合理收口。"
+    },
+    {
+      "file": "test/storage-efficiency.test.mjs",
+      "name": "诊断校准样本仅保留最新8条blocks并有界滚动清理30天/5000行旧索引",
+      "basis": "critical",
+      "reason": "防止 diagnostics/index.sqlite 因历史校准样本 footprint.blocks 与旧索引行无上限膨胀，同时保障最近 8 条校准样本与非阻塞维护正常。"
+    },
+    {
+      "file": "test/storage-efficiency.test.mjs",
+      "name": "store 停止写入 answer_documents 冗余拷贝且 /result 无 answer_documents 时无缝回退读取",
+      "basis": "critical",
+      "reason": "移除 QQ 投递第三份正文冗余写入，确保 /result 对已有旧 answer_documents 与无 answer_documents 的新记录均可无缝读取。"
+    },
+    {
+      "file": "test/console-server.test.mjs",
+      "name": "getTokenMetrics 通过 SQLite json_extract 跳过大 blocks 与损坏行并保持统计一致",
+      "basis": "critical",
+      "reason": "防止控制台统计 Token 时全表读取并 JSON.parse 百兆 footprint.blocks 进 Node 内存，同时安全跳过损坏 JSON 行。"
+    },
+    {
+      "file": "test/session-integrity.test.mjs",
+      "name": "schema v34 卸载 6 个 session_integrity 死触发器并完整保留历史账本表与记录",
+      "basis": "critical",
+      "reason": "确认 v33->v34 迁移与新建库均卸载 6 个 session_integrity_* 死触发器，同时只读保留历史账本表与记录并通过清理结构契约。"
+    },
+    {
+      "file": "test/reminder-service.test.mjs",
+      "name": "零待办时事件驱动休眠不空查，有回执仅按1小时清理，超长定时分段唤醒且kick立即调度",
+      "basis": "critical",
+      "reason": "消除提醒服务无待办时的每 30 秒空轮询空查 SQLite，并保障有回执时 1 小时间隔清理、超长提醒分段定时与写路径 kick 立即生效。"
     }
   ]
 }

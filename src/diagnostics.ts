@@ -64,6 +64,12 @@ export class DiagnosticPersistenceError extends Error {
 
 export const DIAGNOSTIC_MAX_ARTIFACT_BYTES = 16 * 1024 * 1024;
 const MAX_EVENT_BYTES = 256 * 1024;
+const MAX_CALIBRATION_SAMPLES = 8;
+const MAX_INDEX_ROWS = 5_000;
+const INDEX_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const MAINTENANCE_EVERY_WRITES = 64;
+const MAINTENANCE_INTERVAL_MS = 10 * 60 * 1000;
+const MAINTENANCE_DELETE_BATCH = 1_000;
 const VERSION = 1;
 const CALIBRATION_INDEX = 'calls_calibration_eligible_v1';
 const RETENTION_NOTICE = '研究诊断正文已按30天保留规则清理；调用用量/失败阶段/审计仍保留，无法离线重放。';
@@ -75,6 +81,7 @@ function fail(message: string): never { throw new DiagnosticPersistenceError(mes
 
 const windowsAclAppliedRoots = new Set<string>();
 const securedEventFiles = new Set<string>();
+const maintenanceStates = new Map<string, { writes: number; lastAt: number }>();
 
 interface CachedDatabase {
   db: DatabaseSync;
@@ -365,18 +372,21 @@ export class DiagnosticLog {
     if (existing) {
       existing.inUse = true;
       try {
-        if (write) existing.db.exec('BEGIN IMMEDIATE');
-        try {
-          const result = action(existing.db);
-          if (write) existing.db.exec('COMMIT');
+        if (write) {
+          const result = inImmediateTransaction(existing.db, () => {
+            const output = action(existing.db);
+            this.maybeRunMaintenance(existing.db, dbKey, created);
+            return output;
+          });
           this.trackEntry(dbKey, existing);
           return result;
-        } catch (error) {
-          if (write) {
-            try { existing.db.exec('ROLLBACK'); } catch { closeCachedEntry(dbKey, existing); }
-          }
-          throw error;
         }
+        const result = action(existing.db);
+        this.trackEntry(dbKey, existing);
+        return result;
+      } catch (error) {
+        if (write && existing.db.isTransaction) closeCachedEntry(dbKey, existing);
+        throw error;
       } finally { existing.inUse = false; }
     }
     registerExitCleanup();
@@ -409,6 +419,7 @@ export class DiagnosticLog {
               AND json_extract(record_json, '$.kind') = 'chat'
               AND json_extract(record_json, '$.usageSource') = 'sdk-normalized'`);
           const result = action(database);
+          this.maybeRunMaintenance(database, dbKey, created);
           const entry: CachedDatabase = {
             db: database, readOnly: false, initialized: true,
             dev: stat.dev, ino: stat.ino, birthtimeMs: stat.birthtimeMs,
@@ -477,6 +488,98 @@ export class DiagnosticLog {
       }
       return false;
     }) ?? false;
+  }
+
+  private pruneCalibrationBlocks(database: DatabaseSync, calibrationKey: string): void {
+    try {
+      const keep = database.prepare(`SELECT rowid FROM calls
+        WHERE json_valid(record_json)
+          AND json_extract(record_json, '$.contextCalibration.key') = ?
+          AND json_extract(record_json, '$.status') = 'completed'
+          AND json_extract(record_json, '$.kind') = 'chat'
+          AND json_extract(record_json, '$.usageSource') = 'sdk-normalized'
+        ORDER BY rowid DESC LIMIT ?`).all(calibrationKey, MAX_CALIBRATION_SAMPLES) as Array<{ rowid: number | bigint }>;
+      if (keep.length < MAX_CALIBRATION_SAMPLES) return;
+      const oldestKeptRowid = keep[MAX_CALIBRATION_SAMPLES - 1]!.rowid;
+      database.prepare(`UPDATE calls
+        SET record_json = json_set(record_json, '$.contextCalibration.footprint.blocks', json('[]'))
+        WHERE json_valid(record_json)
+          AND json_extract(record_json, '$.contextCalibration.key') = ?
+          AND json_extract(record_json, '$.status') = 'completed'
+          AND json_extract(record_json, '$.kind') = 'chat'
+          AND json_extract(record_json, '$.usageSource') = 'sdk-normalized'
+          AND rowid < ?
+          AND json_array_length(record_json, '$.contextCalibration.footprint.blocks') > 0`)
+        .run(calibrationKey, oldestKeptRowid);
+    } catch {
+      // Calibration pruning must never block or fail the foreground request path.
+    }
+  }
+
+  private maybeRunMaintenance(database: DatabaseSync, dbKey: string, reset: boolean): void {
+    if (reset) maintenanceStates.delete(dbKey);
+    const nowMs = Date.now();
+    const state = maintenanceStates.get(dbKey) ?? { writes: 0, lastAt: 0 };
+    state.writes += 1;
+    const shouldRun = state.writes === 1
+      || state.writes % MAINTENANCE_EVERY_WRITES === 0
+      || nowMs - state.lastAt >= MAINTENANCE_INTERVAL_MS
+      || nowMs < state.lastAt;
+    if (!shouldRun) {
+      maintenanceStates.set(dbKey, state);
+      return;
+    }
+    state.lastAt = nowMs;
+    maintenanceStates.set(dbKey, state);
+    try {
+      const cutoffIso = new Date(nowMs - INDEX_RETENTION_MS).toISOString();
+      database.prepare(`DELETE FROM calls WHERE rowid IN (
+        SELECT rowid FROM calls
+        WHERE json_valid(record_json)
+          AND json_type(record_json, '$.updatedAt') = 'text'
+          AND json_extract(record_json, '$.updatedAt') < ?
+        ORDER BY rowid ASC LIMIT ?
+      )`).run(cutoffIso, MAINTENANCE_DELETE_BATCH);
+      database.prepare(`DELETE FROM events WHERE rowid IN (
+        SELECT rowid FROM events
+        WHERE json_valid(event_json)
+          AND json_type(event_json, '$.at') = 'text'
+          AND json_extract(event_json, '$.at') < ?
+        ORDER BY rowid ASC LIMIT ?
+      )`).run(cutoffIso, MAINTENANCE_DELETE_BATCH);
+      for (const table of ['calls', 'events'] as const) {
+        const boundary = database.prepare(`SELECT rowid FROM ${table} ORDER BY rowid DESC LIMIT 1 OFFSET ?`)
+          .get(MAX_INDEX_ROWS - 1) as { rowid?: number | bigint } | undefined;
+        if (boundary?.rowid !== undefined) {
+          database.prepare(`DELETE FROM ${table} WHERE rowid IN (
+            SELECT rowid FROM ${table} WHERE rowid < ? ORDER BY rowid ASC LIMIT ?
+          )`).run(boundary.rowid, MAINTENANCE_DELETE_BATCH);
+        }
+      }
+      // Trim leftover blocks on failed/unknown/abandoned calls and unpruned legacy calibration keys.
+      database.prepare(`UPDATE calls
+        SET record_json = json_set(record_json, '$.contextCalibration.footprint.blocks', json('[]'))
+        WHERE rowid IN (
+          SELECT rowid FROM calls
+          WHERE json_valid(record_json)
+            AND json_extract(record_json, '$.status') IN ('failed', 'unknown')
+            AND json_array_length(record_json, '$.contextCalibration.footprint.blocks') > 0
+          LIMIT ?
+        )`).run(MAINTENANCE_DELETE_BATCH);
+      const unprunedKeys = database.prepare(`SELECT DISTINCT json_extract(record_json, '$.contextCalibration.key') AS key
+        FROM calls
+        WHERE json_valid(record_json)
+          AND json_extract(record_json, '$.status') = 'completed'
+          AND json_extract(record_json, '$.kind') = 'chat'
+          AND json_extract(record_json, '$.usageSource') = 'sdk-normalized'
+          AND json_array_length(record_json, '$.contextCalibration.footprint.blocks') > 0
+        LIMIT 32`).all() as Array<{ key?: unknown }>;
+      for (const row of unprunedKeys) {
+        if (typeof row.key === 'string') this.pruneCalibrationBlocks(database, row.key);
+      }
+    } catch {
+      // Bounded index maintenance must never block or fail the foreground write path.
+    }
   }
 
   private persistCall(database: DatabaseSync, record: DiagnosticCallRecord): void {
@@ -594,7 +697,14 @@ export class DiagnosticLog {
         record.status = status;
         record.phase = this.clean(phase) as string;
         record.updatedAt = new Date().toISOString();
+        if ((status === 'failed' || status === 'unknown') && record.contextCalibration?.footprint.blocks.length) {
+          record.contextCalibration.footprint.blocks = [];
+        }
         this.persistCall(database, record);
+        if (status === 'completed' && record.kind === 'chat' && record.usageSource === 'sdk-normalized'
+          && record.contextCalibration) {
+          this.pruneCalibrationBlocks(database, record.contextCalibration.key);
+        }
         this.appendEvent(database, record, record.phase, `call_${status}`, details, callId);
       }, () => fail('诊断调用不存在。'));
     });

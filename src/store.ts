@@ -17,7 +17,8 @@ import { reclassifySelfProfileTerms, type SelfProfileTermMove } from './self-pro
 import { imageMetadata, type MessageImage } from './image-context.js';
 import { ResearchStore } from './research-store.js';
 import { messagePeople } from './context-people.js';
-import { SCHEMA_VERSION, ensureHotPathIndexes, runStoreMigrations } from './migrations/store-migrations.js';
+import { SCHEMA_VERSION, runStoreMigrations } from './migrations/store-migrations.js';
+import { inImmediateTransaction } from './sqlite-utils.js';
 
 export interface ConversationRecord {
   id: string;
@@ -240,10 +241,6 @@ export class ConversationStore {
     runStoreMigrations(this.db, this.databasePath, now);
   }
 
-  private ensureHotPathIndexes(): void {
-    ensureHotPathIndexes(this.db);
-  }
-
   private enableWal(): void {
     this.db.exec('PRAGMA synchronous = FULL;');
     const mode = this.db.prepare('PRAGMA journal_mode = WAL').get()?.journal_mode;
@@ -289,34 +286,36 @@ export class ConversationStore {
     }
     const roomId = randomUUID();
     const id = randomUUID();
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    inImmediateTransaction(this.db, () => {
       this.db.prepare('INSERT INTO rooms (id, channel, account, external_chat_id, room_type) VALUES (?, ?, ?, ?, ?)')
         .run(roomId, selected.channel, selected.accountId, selected.roomId, selected.roomType);
       this.db.prepare('INSERT INTO conversations (id, room_id, pi_session_file) VALUES (?, ?, ?)')
         .run(id, roomId, piSessionFile);
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
     return { id, key, piSessionFile };
   }
 
   private memoryTransaction<T>(operation: () => T): T {
+    if (this.transactionDepth === 0) {
+      return inImmediateTransaction(this.db, () => {
+        this.transactionDepth += 1;
+        try {
+          return operation();
+        } finally {
+          this.transactionDepth -= 1;
+        }
+      });
+    }
     const savepoint = `store_operation_${this.transactionDepth}`;
-    const nested = this.transactionDepth > 0;
-    this.db.exec(nested ? `SAVEPOINT ${savepoint}` : 'BEGIN IMMEDIATE');
+    this.db.exec(`SAVEPOINT ${savepoint}`);
     this.transactionDepth += 1;
     try {
       const result = operation();
-      this.db.exec(nested ? `RELEASE SAVEPOINT ${savepoint}` : 'COMMIT');
+      this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
       return result;
     } catch (error) {
-      if (nested) {
-        this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
-        this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
-      } else this.db.exec('ROLLBACK');
+      this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+      this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
       throw error;
     } finally {
       this.transactionDepth -= 1;
@@ -989,9 +988,11 @@ export class ConversationStore {
         AND NOT (r.provider='local' AND r.model='memory-control') AND (? IS NULL OR t.id=?)
       ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1`).get(conversationId, senderId, selectedId ?? null, selectedId ?? null);
     if (!row) return undefined;
-    const parts = this.db.prepare('SELECT text FROM delivery_parts WHERE delivery_id=? ORDER BY part_index').all(row.delivery_id!);
     const document = this.db.prepare('SELECT rendered_body FROM answer_documents WHERE id=? AND conversation_id=?')
       .get(row.delivery_id!,conversationId);
+    const parts = document
+      ? []
+      : this.db.prepare('SELECT text FROM delivery_parts WHERE delivery_id=? ORDER BY part_index').all(row.delivery_id!);
     return { taskId: String(row.id), text: document ? String(document.rendered_body)
       : parts.length ? parts.map(part => String(part.text)).join('') : String(row.text),
       deliveryId: String(row.delivery_id), sourceEventId: String(row.external_event_id), sourceText: String(row.source_text) };
@@ -1163,17 +1164,6 @@ export class ConversationStore {
     });
   }
 
-  answerPage(conversationId: string, answerId: string, page: number): { answerId: string; page: number; count: number; text: string } | undefined {
-    if (!Number.isSafeInteger(page) || page < 0) return undefined;
-    const row = this.db.prepare(`SELECT a.summary,a.pages_json FROM answer_documents a JOIN deliveries d ON d.id=a.id
-      WHERE a.id=? AND a.conversation_id=? AND a.pages_json<>'[]' AND d.status='sent'`).get(answerId,conversationId);
-    if (!row) return undefined;
-    const pages = JSON.parse(String(row.pages_json)) as string[];
-    const text = page === 0 ? String(row.summary) : pages[page - 1] === undefined ? undefined
-      : `**回答 ${answerId.slice(0,8)} · 正文 ${page}/${pages.length}**\n\n${pages[page - 1]}`;
-    return text === undefined ? undefined : { answerId,page,count:pages.length,text };
-  }
-
   prepareDeliveryParts(conversationId: string, deliveryId: string, texts: readonly string[]): void {
     if (!texts.length || texts.some(text => typeof text !== 'string' || !text.length)) throw new Error('投递分段不能为空。');
     this.memoryTransaction(() => {
@@ -1190,12 +1180,7 @@ export class ConversationStore {
   prepareMarkdownDelivery(conversationId: string, deliveryId: string, renderedBody: string, texts: readonly string[]): void {
     if (typeof renderedBody !== 'string' || !renderedBody.trim() || !texts.length
       || texts.some(text => typeof text !== 'string' || !text.length)) throw new Error('Markdown投递内容无效。');
-    this.memoryTransaction(() => {
-      this.prepareDeliveryParts(conversationId,deliveryId,texts);
-      const createdAt = now();
-      this.db.prepare('INSERT INTO answer_documents(id,conversation_id,summary,pages_json,rendered_body,created_at) VALUES (?,?,\'\',\'[]\',?,?)')
-        .run(deliveryId,conversationId,renderedBody,createdAt);
-    });
+    this.prepareDeliveryParts(conversationId, deliveryId, texts);
   }
 
   beginDeliveryPart(conversationId: string, deliveryId: string, partIndex: number, mode: DeliveryMode = 'passive', replySlot?: number): void {

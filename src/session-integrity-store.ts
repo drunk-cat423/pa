@@ -6,33 +6,18 @@ export type SessionCheckpoint = {
   hash: string | null; sqlHash: string | null; error: string | null;
 };
 
-const register = (prefix: 'OLD' | 'NEW') => `
-  INSERT INTO session_integrity(conversation_id,file,run_id,input_message_id,status,revision,changed_at)
-  SELECT ${prefix}.conversation_id,${prefix}.pi_session_file,${prefix}.id,${prefix}.input_message_id,'dirty',1,strftime('%Y-%m-%dT%H:%M:%fZ','now')
-  WHERE ${prefix}.pi_session_file IS NOT NULL
-  ON CONFLICT(file) DO UPDATE SET revision=revision+1,
-    status=CASE WHEN status='corrupt' THEN status ELSE 'dirty' END,changed_at=excluded.changed_at;
-  DELETE FROM session_integrity_canonical_messages WHERE message_id IN (${prefix}.input_message_id,${prefix}.response_message_id)
-    AND ${prefix}.pi_session_file IS NOT NULL;`;
+const SESSION_INTEGRITY_TRIGGERS = [
+  'session_integrity_runs_insert',
+  'session_integrity_runs_update',
+  'session_integrity_runs_delete',
+  'session_integrity_messages_insert',
+  'session_integrity_messages_update',
+  'session_integrity_messages_delete',
+] as const;
 
-// Export exact DDL so offline maintenance can verify this known, ledger-only side effect.
-export const SESSION_INTEGRITY_TRIGGER_SQL = [
-  `CREATE TRIGGER session_integrity_runs_insert AFTER INSERT ON agent_runs BEGIN ${register('NEW')} END`,
-  `CREATE TRIGGER session_integrity_runs_update AFTER UPDATE ON agent_runs BEGIN ${register('OLD')} ${register('NEW')} END`,
-  `CREATE TRIGGER session_integrity_runs_delete BEFORE DELETE ON agent_runs BEGIN ${register('OLD')} END`,
-  ...(['INSERT', 'UPDATE', 'DELETE'] as const).map(event => {
-    const ids = event === 'INSERT' ? 'NEW.id' : event === 'DELETE' ? 'OLD.id' : 'OLD.id,NEW.id';
-    return `CREATE TRIGGER session_integrity_messages_${event.toLowerCase()} AFTER ${event} ON messages BEGIN
-      ${event !== 'INSERT' ? 'DELETE FROM session_integrity_canonical_messages WHERE message_id=OLD.id;' : ''}
-      ${event !== 'DELETE' ? `INSERT INTO session_integrity_canonical_messages(message_id,conversation_id,message_rowid)
-        SELECT NEW.id,NEW.conversation_id,NEW.rowid WHERE NEW.pi_entry_id IS NOT NULL AND NOT EXISTS
-          (SELECT 1 FROM agent_runs WHERE pi_session_file IS NOT NULL AND (input_message_id=NEW.id OR response_message_id=NEW.id))
-        ON CONFLICT(message_id) DO UPDATE SET conversation_id=excluded.conversation_id,message_rowid=excluded.message_rowid;` : ''}
-      UPDATE session_integrity SET revision=revision+1,status=CASE WHEN status='corrupt' THEN status ELSE 'dirty' END,
-        changed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE file IN
-        (SELECT pi_session_file FROM agent_runs WHERE input_message_id IN (${ids}) OR response_message_id IN (${ids})); END`;
-  }),
-];
+export function dropSessionIntegrityTriggers(db: DatabaseSync): void {
+  db.exec(SESSION_INTEGRITY_TRIGGERS.map(name => `DROP TRIGGER IF EXISTS ${name};`).join('\n'));
+}
 
 export function migrateSessionIntegrity(db: DatabaseSync): void {
   db.exec(`CREATE TABLE session_integrity (
@@ -55,8 +40,7 @@ export function migrateSessionIntegrity(db: DatabaseSync): void {
       AND (r.input_message_id=m.id OR r.response_message_id=m.id));
   INSERT INTO session_integrity(conversation_id,file,run_id,input_message_id,status,revision,changed_at)
     SELECT conversation_id,pi_session_file,id,input_message_id,'dirty',1,strftime('%Y-%m-%dT%H:%M:%fZ','now')
-    FROM agent_runs WHERE pi_session_file IS NOT NULL;
-  ${SESSION_INTEGRITY_TRIGGER_SQL.join(';')};`);
+    FROM agent_runs WHERE pi_session_file IS NOT NULL;`);
 }
 
 function checkpoint(row: Record<string, unknown>): SessionCheckpoint {

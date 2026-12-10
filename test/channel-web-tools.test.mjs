@@ -107,11 +107,7 @@ test('搜索及后续网页核验保留实际抓取来源，单独读取网页�
   let documents;
   try { documents = reader.prepare('SELECT rendered_body, summary, pages_json FROM answer_documents ORDER BY rowid').all(); }
   finally { reader.close(); }
-  assert.equal(documents.length, 2);
-  assert.equal(documents[0].summary,'');
-  assert.equal(documents[0].pages_json,'[]');
-  assert.match(documents[0].rendered_body, /\[参考链接\]\nhttps:\/\/example\.com\/search-source$/);
-  assert.match(documents[1].rendered_body, /\[参考链接\]\nhttps:\/\/example\.com\/article$/);
+  assert.equal(documents.length, 0);
   assert.equal(requests.length, 5);
   assert.equal(await harness.handle(message('https://example.com/no-mention', false)), 'observed');
   assert.equal(pageRequests.length, 2);

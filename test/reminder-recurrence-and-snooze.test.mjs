@@ -102,7 +102,7 @@ test('nextRecurrenceMs 按北京时间精确推进 daily/weekdays/weekly/monthly
 test('周期提醒送达后自动排下一轮、写7天历史、支持最新通知取消及有界清理', t => {
   const f = fixture(t);
   const ledger = f.store.workLedger;
-  assert.equal(f.db.prepare('PRAGMA user_version').get().user_version, 33);
+  assert.equal(f.db.prepare('PRAGMA user_version').get().user_version, 34);
   assert.equal(f.db.prepare("SELECT version FROM maintenance_contracts WHERE domain='work-ledger'").get().version, 2);
 
   const dueAt = Date.now() + 3_600_000;
