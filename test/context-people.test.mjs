@@ -145,13 +145,17 @@ test('Pi续问与旧Bot话题同时出现时，真实请求保留最近对象并
   try {
     const room = { id: f.conversationId(f.route) };
     const now = Date.now();
-    store.autoMemory.reserveMaterialsIfDue(room.id, now);
-    assert.ok(store.autoMemory.reserveMaterialsIfDue(room.id, now + 600001));
+    store.autoMemory.reserveMaterialsIfDue(room.id, now, { minMessages: 1 });
+    assert.ok(store.autoMemory.reserveMaterialsIfDue(room.id, now + 600001, { minMessages: 1 }));
     const job = store.autoMemory.claimNext(room.id, { owner: 'topic-reference', leaseMs: 60000, pipeline: 'materials' });
     const input = store.autoMemory.taskInput(job);
     const output = emptyExtraction(input);
     store.autoMemory.commit(job.id, job.leaseToken, { ...output,
       topics: [{ summary: 'DeepSeek-Bot身份隔离：初号机按群友区分身份', messageIds: [], sourceRange: output.processedRanges[0] }] });
+    store.autoMemory.reserveCompressionBatch(room.id);
+    const compressed = store.autoMemory.claimNext(room.id, { owner: 'topic-compress', leaseMs: 60000, pipeline: 'compression' });
+    const compressedInput = store.autoMemory.taskInput(compressed);
+    store.autoMemory.commit(compressed.id, compressed.leaseToken, emptyExtraction(compressedInput, '已讨论Bot身份隔离'));
   } finally { store.close(); }
   assert.equal(await harness.handle(f.message('pi-link', 'https://earendil.com/posts/pi-durable/ 这个呢', 'a')), 'sent');
   const prefix = conversationContext(f.requests.at(-1)).historyRaw;
@@ -175,24 +179,32 @@ test('旧画像报错保留为历史，回答阶段仍携带现行契约且不�
   f.route.roomType = 'private';
   const harness = f.open();
   const sourceText = '回顾以前的画像归纳保存失败。';
-  assert.equal(await harness.handle(f.message('old-profile-error', sourceText, 'a')), 'sent');
+  assert.equal(await harness.handle(f.message('old-topic-seed', '以前讨论过画像保存规范。', 'a')), 'sent');
   const store = new ConversationStore(join(f.config.dataDir, 'pa.sqlite'));
   let frozenJob, topic, oldMessages;
   try {
     const conversationId = f.conversationId(f.route), now = Date.now();
-    store.autoMemory.reserveMaterialsIfDue(conversationId, now);
-    const reserved = store.autoMemory.reserveMaterialsIfDue(conversationId, now + 600001);
+    store.autoMemory.reserveMaterialsIfDue(conversationId, now, { minMessages: 1 });
+    const reserved = store.autoMemory.reserveMaterialsIfDue(conversationId, now + 600001, { minMessages: 1 });
     const job = store.autoMemory.claimNext(conversationId, { owner: 'historical-rules', leaseMs: 60000, pipeline: 'materials' });
     assert.equal(job.id, reserved.id);
     const input = store.autoMemory.taskInput(job), output = emptyExtraction(input);
     store.autoMemory.commit(job.id, job.leaseToken, { ...output,
       topics: [{ summary: '画像保存曾要求连续摘录原话，50多条合并成8组的旧提案仍待授权。',
         messageIds: [], sourceRange: output.processedRanges[0] }] });
+    store.autoMemory.reserveCompressionBatch(conversationId);
+    const compressed = store.autoMemory.claimNext(conversationId, { owner: 'historical-compress', leaseMs: 60000, pipeline: 'compression' });
+    const compressedInput = store.autoMemory.taskInput(compressed);
+    store.autoMemory.commit(compressed.id, compressed.leaseToken, emptyExtraction(compressedInput, '已归档历史画像规则说明'));
     store.autoMemory.selfProfile.review(0, '', '我是用中文交流的长期伙伴。');
     frozenJob = store.db.prepare('SELECT * FROM auto_memory_jobs WHERE id=?').get(job.id);
     topic = store.db.prepare('SELECT * FROM memory_topics WHERE job_id=?').get(job.id);
-    oldMessages = store.db.prepare('SELECT * FROM messages ORDER BY rowid').all();
   } finally { store.close(); }
+  assert.equal(await harness.handle(f.message('old-profile-error', sourceText, 'a')), 'sent');
+  const snapshotStore = new ConversationStore(join(f.config.dataDir, 'pa.sqlite'));
+  try {
+    oldMessages = snapshotStore.db.prepare('SELECT * FROM messages ORDER BY rowid').all();
+  } finally { snapshotStore.close(); }
 
   const prefix = conversationContext(f.requests.at(-1)).historyRaw;
   const callsBefore = f.requests.length;

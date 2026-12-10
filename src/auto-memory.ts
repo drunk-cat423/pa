@@ -923,9 +923,12 @@ export class BackgroundMemory {
       ...(input.previousSummary ? { summary: input.previousSummary } : {}) };
   }
 
-  async retrieve(query: string, signal?: AbortSignal) {
+  async retrieve(query: string, signal?: AbortSignal, options?: { excludeMessageIds?: readonly string[] }) {
     if (!this.config.memory?.enabled || signal?.aborted) return { status: 'unavailable' as const, topics: [] };
-    return this.store.searchTopics(this.conversationId, { text: query, limit: 5 });
+    return this.store.searchTopics(this.conversationId, {
+      text: query, limit: 5,
+      ...(options?.excludeMessageIds?.length ? { excludeActiveContextMessageIds: options.excludeMessageIds } : {}),
+    });
   }
 
   async close(): Promise<void> {

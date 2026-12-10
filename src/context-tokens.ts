@@ -16,6 +16,8 @@ const MAX_SPLIT_DEPTH = 4;
 const MAX_METADATA_BYTES = 4 * 1024 * 1024;
 const MAX_BYTES = 16 * 1024 * 1024;
 const HASH = /^[0-9a-f]{64}$/;
+const LARGE_STRING_MIN_CHARS = 4096;
+const LARGE_STRING_CACHE_MAX = 8;
 const hash = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 
 export interface ContextFootprint {
@@ -23,8 +25,27 @@ export interface ContextFootprint {
   blocks: { hash: string; bytes: number; count: number }[];
   imageIds?: string[];
 }
+type ChunkEntry = { hash: string; bytes: number };
 /** Owned by one admission estimate, never retained across prompts or sample updates. */
-export type ContextFootprintCache = Map<string, { hash: string; bytes: number }[]>;
+export type ContextFootprintCache = Map<string, ChunkEntry[]>;
+
+const STATIC_CHUNKS = new Map<string, ChunkEntry[]>(
+  ['{', '}', '[', ']', ',', '"', 'null', ':'].map(token => {
+    const data = Buffer.from(token, 'utf8');
+    return [token, [{ hash: hash(data), bytes: data.length }]];
+  }),
+);
+// Keyed only by length + SHA-256 digest so no raw prompt text is retained across calls.
+const largeLineChunks = new Map<string, ChunkEntry[]>();
+const footprintByCache = new WeakMap<ContextFootprintCache, WeakMap<object, Map<1 | 2, ContextFootprint | undefined>>>();
+
+function cloneFootprint(footprint: ContextFootprint): ContextFootprint {
+  return {
+    bytes: footprint.bytes,
+    blocks: footprint.blocks.map(block => ({ ...block })),
+    ...(footprint.imageIds ? { imageIds: [...footprint.imageIds] } : {}),
+  };
+}
 export interface ContextCalibration {
   version: 1 | 2;
   key: string;
@@ -44,11 +65,28 @@ export function contextCalibrationKey(provider: string, model: string, api: stri
 export function contextFootprint(payload: unknown, version: 1 | 2 = VERSION,
   cache?: ContextFootprintCache): ContextFootprint | undefined {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return undefined;
+  let versionCache: Map<1 | 2, ContextFootprint | undefined> | undefined;
+  if (cache) {
+    let byPayload = footprintByCache.get(cache);
+    if (!byPayload) { byPayload = new WeakMap(); footprintByCache.set(cache, byPayload); }
+    versionCache = byPayload.get(payload);
+    if (!versionCache) { versionCache = new Map(); byPayload.set(payload, versionCache); }
+    if (versionCache.has(version)) {
+      const cached = versionCache.get(version);
+      return cached ? cloneFootprint(cached) : undefined;
+    }
+  }
   const visual = imageTokenPayload(payload);
-  if (visual.imageIds.length > MAX_REQUEST_IMAGES) return undefined;
+  if (visual.imageIds.length > MAX_REQUEST_IMAGES) {
+    versionCache?.set(version, undefined);
+    return undefined;
+  }
   const textObj = visual.text as Record<string, unknown>;
   const { messages, ...envelope } = textObj;
-  if (!Array.isArray(messages)) return undefined;
+  if (!Array.isArray(messages)) {
+    versionCache?.set(version, undefined);
+    return undefined;
+  }
   const blocks = new Map<string, { hash: string; bytes: number; count: number }>();
   const activeCache: ContextFootprintCache = cache ?? new Map();
   let bytes = 0, count = 0, invalid = false;
@@ -62,35 +100,43 @@ export function contextFootprint(payload: unknown, version: 1 | 2 = VERSION,
     else blocks.set(key, { hash: digest, bytes: size, count: 1 });
     if (blocks.size > (version === 1 ? LEGACY_MAX_BLOCKS : MAX_BLOCKS)) invalid = true;
   };
+  const chunkString = (value: string): ChunkEntry[] => {
+    const staticHit = STATIC_CHUNKS.get(value);
+    if (staticHit) return staticHit;
+    const cached = activeCache.get(value);
+    if (cached) return cached;
+    const data = Buffer.from(value, 'utf8');
+    const chunks: ChunkEntry[] = [];
+    for (let offset = 0; offset < data.length; offset += CHUNK_BYTES) {
+      const chunk = data.subarray(offset, offset + CHUNK_BYTES);
+      chunks.push({ hash: hash(chunk), bytes: chunk.length });
+    }
+    activeCache.set(value, chunks);
+    return chunks;
+  };
   const add = (value: string) => {
     if (!value || invalid) return;
-    const cached = activeCache.get(value);
-    if (cached) {
-      for (const chunk of cached) {
-        if (invalid) break;
-        addBlock(chunk.hash, chunk.bytes);
-      }
-      return;
+    const chunks = chunkString(value);
+    for (const chunk of chunks) {
+      if (invalid) break;
+      addBlock(chunk.hash, chunk.bytes);
     }
-    const data = Buffer.from(value, 'utf8');
-    const chunks: { hash: string; bytes: number }[] = [];
-    for (let offset = 0; offset < data.length && !invalid; offset += CHUNK_BYTES) {
-      const chunk = data.subarray(offset, offset + CHUNK_BYTES);
-      const digest = hash(chunk);
-      chunks.push({ hash: digest, bytes: chunk.length });
-      addBlock(digest, chunk.length);
-    }
-    if (!invalid) activeCache.set(value, chunks);
   };
+  const splitCache = new WeakMap<object, boolean>();
   const hasSplitString = (value: unknown, depth: number): boolean => {
     if (typeof value === 'string') return value.length > SPLIT_STRING_MIN_CHARS && value.includes('\n');
     if (depth >= MAX_SPLIT_DEPTH || value === null || typeof value !== 'object') return false;
-    if (Array.isArray(value)) return value.some(item => hasSplitString(item, depth + 1));
-    if (typeof (value as { toJSON?: unknown }).toJSON === 'function') return false;
-    for (const child of Object.values(value as Record<string, unknown>)) {
-      if (hasSplitString(child, depth + 1)) return true;
+    const cached = splitCache.get(value);
+    if (cached !== undefined) return cached;
+    let found = false;
+    if (Array.isArray(value)) found = value.some(item => hasSplitString(item, depth + 1));
+    else if (typeof (value as { toJSON?: unknown }).toJSON !== 'function') {
+      for (const child of Object.values(value as Record<string, unknown>)) {
+        if (hasSplitString(child, depth + 1)) { found = true; break; }
+      }
     }
-    return false;
+    splitCache.set(value, found);
+    return found;
   };
   const lineBoundaryHash = (text: string, start: number, end: number): number => {
     let h = 2166136261;
@@ -102,8 +148,24 @@ export function contextFootprint(payload: unknown, version: 1 | 2 = VERSION,
     return h >>> 0;
   };
   const emitStringLines = (value: string) => {
+    const cacheKey = value.length >= LARGE_STRING_MIN_CHARS ? `${value.length}:${hash(value)}` : undefined;
+    if (cacheKey) {
+      const cached = largeLineChunks.get(cacheKey);
+      if (cached) {
+        largeLineChunks.delete(cacheKey);
+        largeLineChunks.set(cacheKey, cached);
+        add('"');
+        for (const chunk of cached) {
+          if (invalid) break;
+          addBlock(chunk.hash, chunk.bytes);
+        }
+        add('"');
+        return;
+      }
+    }
     add('"');
     const lineByLine = value.length <= LINE_PER_CHUNK_THRESHOLD;
+    const recorded: ChunkEntry[] | undefined = cacheKey ? [] : undefined;
     let chunkStart = 0;
     let start = 0;
     while (start < value.length && !invalid) {
@@ -114,12 +176,27 @@ export function contextFootprint(payload: unknown, version: 1 | 2 = VERSION,
         || (chunkLen >= MIN_LINE_CHUNK_CHARS && (lineBoundaryHash(value, start, end) & 3) === 0)) {
         // Splitting on '\n' (U+000A) never splits a UTF-16 surrogate pair, so escaping per
         // line-aligned chunk yields the exact same wire bytes as JSON.stringify(value).
-        add(JSON.stringify(value.slice(chunkStart, end)).slice(1, -1));
+        const escaped = JSON.stringify(value.slice(chunkStart, end)).slice(1, -1);
+        if (escaped) {
+          const chunks = chunkString(escaped);
+          for (const chunk of chunks) {
+            if (invalid) break;
+            addBlock(chunk.hash, chunk.bytes);
+            recorded?.push(chunk);
+          }
+        }
         chunkStart = end;
       }
       start = end;
     }
     add('"');
+    if (cacheKey && recorded && !invalid) {
+      if (largeLineChunks.size >= LARGE_STRING_CACHE_MAX) {
+        const oldest = largeLineChunks.keys().next().value;
+        if (oldest !== undefined) largeLineChunks.delete(oldest);
+      }
+      largeLineChunks.set(cacheKey, recorded);
+    }
   };
   const resolveJson = (value: unknown): unknown =>
     value && typeof value === 'object' && typeof (value as { toJSON?: unknown }).toJSON === 'function'
@@ -196,7 +273,9 @@ export function contextFootprint(payload: unknown, version: 1 | 2 = VERSION,
     if (invalid) return undefined;
   }
   const footprint = { bytes, blocks: [...blocks.values()], ...(visual.imageIds.length ? { imageIds: visual.imageIds.map(hash) } : {}) };
-  return JSON.stringify(footprint).length <= MAX_METADATA_BYTES - 256 ? footprint : undefined;
+  const result = JSON.stringify(footprint).length <= MAX_METADATA_BYTES - 256 ? footprint : undefined;
+  versionCache?.set(version, result ? cloneFootprint(result) : undefined);
+  return result;
 }
 
 export function validContextCalibration(value: unknown): value is ContextCalibration {
@@ -271,18 +350,31 @@ export class ContextTokenEstimator {
   }
 
   estimate(payload: unknown, cache?: ContextFootprintCache): CalibratedInput | undefined {
-    const footprints = new Map<1 | 2, ContextFootprint | undefined>();
-    for (const sample of this.samples.toReversed()) {
-      if (!footprints.has(sample.version)) footprints.set(sample.version, contextFootprint(payload, sample.version, cache));
-      const current = footprints.get(sample.version);
-      if (!current) continue;
-      const blocks = new Map(current.blocks.map(block => [`${block.hash}:${block.bytes}`, block]));
+    if (!this.samples.length) return undefined;
+    const footprints = new Map<1 | 2, {
+      current: ContextFootprint;
+      blocks: Map<string, { hash: string; bytes: number; count: number }>;
+      totalParts: number;
+    } | undefined>();
+    for (let index = this.samples.length - 1; index >= 0; index--) {
+      const sample = this.samples[index]!;
+      if (!footprints.has(sample.version)) {
+        const current = contextFootprint(payload, sample.version, cache);
+        footprints.set(sample.version, current ? {
+          current,
+          blocks: new Map(current.blocks.map(block => [`${block.hash}:${block.bytes}`, block])),
+          totalParts: current.blocks.reduce((sum, block) => sum + block.count, 0),
+        } : undefined);
+      }
+      const entry = footprints.get(sample.version);
+      if (!entry) continue;
+      const { current, blocks, totalParts } = entry;
       const remaining = [...(current.imageIds ?? [])];
       let missingImage = false;
       for (const id of sample.footprint.imageIds ?? []) {
-        const index = remaining.indexOf(id);
-        if (index < 0) { missingImage = true; break; }
-        remaining.splice(index, 1);
+        const found = remaining.indexOf(id);
+        if (found < 0) { missingImage = true; break; }
+        remaining.splice(found, 1);
       }
       if (missingImage) continue;
       let retainedBytes = 0, retainedParts = 0;
@@ -297,7 +389,7 @@ export class ContextTokenEstimator {
       // Keep the full observed input even when some old blocks were removed.
       // New bytes receive no learned density discount. Reserve separators and token
       // boundaries even when a large number of tiny messages is appended/reordered.
-      const newParts = current.blocks.reduce((sum, block) => sum + block.count, 0) - retainedParts;
+      const newParts = totalParts - retainedParts;
       const inputTokens = sample.inputTokens + newBytes + remaining.length * IMAGE_TOKENS + 64 + newParts * 2;
       return {
         inputTokens, calibration: { sampleInputTokens: sample.inputTokens, retainedBytes, newBytes },

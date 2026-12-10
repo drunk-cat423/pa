@@ -32,8 +32,8 @@ test('two rooms sharing one person serialize material snapshots, preserve compre
   f.store.autoMemory.configurePersons([{id:'alice',bindings:[f.a,f.b].map(room=>({route:f.route(room===f.a?'a':'b'),senderId:'alice'}))}]);
   f.inbound(f.a,'今天讨论学习计划');f.inbound(f.b,'明天讨论研究计划');
   for(const room of [f.a,f.b]) {
-    f.store.autoMemory.reserveMaterialsIfDue(room.id,1000);
-    assert.ok(f.store.autoMemory.reserveMaterialsIfDue(room.id,601001));
+    f.store.autoMemory.reserveMaterialsIfDue(room.id,1000,{minMessages:1});
+    assert.ok(f.store.autoMemory.reserveMaterialsIfDue(room.id,601001,{minMessages:1}));
   }
   let unblock,started;
   const gate=new Promise(resolve=>{unblock=resolve;}),begun=new Promise(resolve=>{started=resolve;});
@@ -43,8 +43,12 @@ test('two rooms sharing one person serialize material snapshots, preserve compre
     if(input.pipeline==='compression') return emptyExtraction(input,'压缩独立完成');
     versions.push(input.profiles[0].baseVersion);
     if(versions.length===1){started();await gate;}
+    const source=input.messages.find(message=>message.role==='user'&&message.personId===input.profiles[0].personId);
     return {...emptyExtraction(input),profiles:input.profiles.map(profile=>({personId:profile.personId,
-      baseVersion:profile.baseVersion,facts:profile.facts,pendingResults:[],updates:[]}))};
+      baseVersion:profile.baseVersion,
+      facts:[...profile.facts,...(source?[{content:source.text,sourceType:'self',messageIds:[source.id]}]:[])],
+      pendingResults:[],
+      updates:source?[{factIndex:profile.facts.length,baselineFactIndexes:[],evidence:[{messageId:source.id,factQuote:source.text,subjectKind:'self',subjectQuote:source.text}]}]:[]}))};
   }};
   t.after(()=>unblock());
   const first=f.worker(f.a,provider),second=f.worker(f.b,provider),cancelled=f.worker(f.b,provider);
@@ -63,14 +67,14 @@ test('two rooms sharing one person serialize material snapshots, preserve compre
   await first.close();await second.close();
   f.inbound(f.b,'新增资料由外部工作器领取');
   const now=Date.now();
-  f.store.autoMemory.reserveMaterialsIfDue(f.b.id,now);
-  assert.ok(f.store.autoMemory.reserveMaterialsIfDue(f.b.id,now+600001));
+  f.store.autoMemory.reserveMaterialsIfDue(f.b.id,now,{minMessages:1});
+  assert.ok(f.store.autoMemory.reserveMaterialsIfDue(f.b.id,now+600001,{minMessages:1}));
   const external=f.store.autoMemory.claimNext(f.b.id,{owner:'external-process',leaseMs:1000,pipeline:'materials'});
   assert.ok(external);
   const blocked=f.worker(f.a,provider);
   f.inbound(f.a,'另一个房间也有待整理内容');
-  f.store.autoMemory.reserveMaterialsIfDue(f.a.id,now);
-  f.store.autoMemory.reserveMaterialsIfDue(f.a.id,now+600001);
+  f.store.autoMemory.reserveMaterialsIfDue(f.a.id,now,{minMessages:1});
+  f.store.autoMemory.reserveMaterialsIfDue(f.a.id,now+600001,{minMessages:1});
   const tick=Date.now();blocked.start();
   await new Promise(resolve=>setTimeout(resolve,25));
   assert.ok(Date.now()-tick<800,'a foreign lease must not trigger a microtask spin that starves heartbeat timers');
