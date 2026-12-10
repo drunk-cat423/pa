@@ -560,14 +560,24 @@ export function getTokenMetrics(dataDir: string, days = 14): TokenMetricsResult 
         { calls: number; inputTokens: number; outputTokens: number; cacheReadTokens: number }
       >();
 
-      for (const row of db.prepare('SELECT record_json FROM calls').iterate() as Iterable<{
-        record_json?: unknown;
+      for (const row of db
+        .prepare(
+          `SELECT COALESCE(json_extract(record_json, '$.createdAt'), json_extract(record_json, '$.updatedAt')) AS ts,
+                  json_extract(record_json, '$.model') AS model,
+                  json_extract(record_json, '$.phase') AS phase,
+                  json_extract(record_json, '$.usage') AS usage_json,
+                  json_extract(record_json, '$.billedUsage') AS billed_usage
+           FROM calls
+           WHERE json_valid(record_json) AND json_type(record_json) = 'object'`,
+        )
+        .iterate() as Iterable<{
+        ts?: unknown;
+        usage_json?: unknown;
       }>) {
-        const record = safeJsonParse<Record<string, unknown> | null>(row.record_json, null);
-        if (!record || typeof record !== 'object') continue;
-        const day = toBeijingDay(record.createdAt ?? record.updatedAt);
+        const day = toBeijingDay(row.ts);
         if (!day) continue;
-        const { inputTokens, outputTokens, cacheReadTokens } = extractUsageCounters(record.usage);
+        const usage = safeJsonParse<unknown>(row.usage_json, null);
+        const { inputTokens, outputTokens, cacheReadTokens } = extractUsageCounters(usage);
         const bucket = byDay.get(day) ?? {
           calls: 0,
           inputTokens: 0,

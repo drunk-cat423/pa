@@ -497,26 +497,32 @@ export class WorkLedgerStore {
     });
   }
 
-  nextWakeDelayMs(now: string | number, checkQueued = true): number {
+  hasRetentionRows(): boolean {
+    return Boolean(
+      this.db.prepare('SELECT 1 FROM work_delivery_receipts LIMIT 1').get()
+      || this.db.prepare('SELECT 1 FROM work_reminder_history LIMIT 1').get(),
+    );
+  }
+
+  nextWakeDelayMs(now: string | number, checkQueued = true): number | null {
     const at = this.toMs(now);
     if (checkQueued && this.db.prepare(`SELECT 1 FROM work_notifications n
       LEFT JOIN work_notification_retries r ON r.notification_id=n.id
       WHERE n.status='queued' AND (r.next_retry_at IS NULL OR r.next_retry_at<=?) LIMIT 1`).get(at)) return 50;
-    let earliest: number | undefined;
-    const consider = (candidate: unknown) => {
-      if (candidate == null) return;
-      const value = Number(candidate);
-      if (Number.isFinite(value)) earliest = earliest === undefined ? value : Math.min(earliest, value);
-    };
-    if (checkQueued) {
-      consider(this.db.prepare(`SELECT MIN(r.next_retry_at) AS at FROM work_notifications n
+    const row = this.db.prepare(`SELECT MIN(t) AS earliest FROM (
+      SELECT MIN(r.next_retry_at) AS t FROM work_notifications n
         JOIN work_notification_retries r ON r.notification_id=n.id
-        WHERE n.status='queued' AND r.next_retry_at>?`).get(at)?.at);
-    }
-    consider(this.db.prepare(`SELECT MIN(remind_at) AS at FROM work_items WHERE kind='reminder' AND status='scheduled'`).get()?.at);
-    consider(this.db.prepare(`SELECT MIN(lease_until) AS at FROM work_notifications WHERE status='sending'`).get()?.at);
-    consider(this.db.prepare(`SELECT MIN(lease_until) AS at FROM work_attempts WHERE status='running'`).get()?.at);
-    return earliest === undefined ? 30_000 : Math.max(50, Math.min(30_000, earliest - at));
+        WHERE ?=1 AND n.status='queued' AND r.next_retry_at>?
+      UNION ALL
+      SELECT MIN(remind_at) AS t FROM work_items WHERE kind='reminder' AND status='scheduled'
+      UNION ALL
+      SELECT MIN(lease_until) AS t FROM work_notifications WHERE status='sending'
+      UNION ALL
+      SELECT MIN(lease_until) AS t FROM work_attempts WHERE status='running'
+    )`).get(checkQueued ? 1 : 0, at) as { earliest?: unknown } | undefined;
+    const earliest = row?.earliest == null ? undefined : Number(row.earliest);
+    if (earliest === undefined || !Number.isFinite(earliest)) return null;
+    return Math.max(50, earliest - at);
   }
 
   private validateInput(input: ReminderInput): void {

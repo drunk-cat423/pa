@@ -83,7 +83,7 @@ function sqliteReport(path, hours, findings, now, system) {
     if (report.integrity.quickCheck!=='ok') findings.push(finding('database_quick_check_failed','critical','SQLite quick_check reported a problem.'));
     if (fk.length) findings.push(finding('database_foreign_key_violations','critical','SQLite foreign_key_check found violations.',{count:fk.length}));
     const available=tableSet(db);
-    const expected=Number(report.schemaVersion)===33;
+    const expected=Number(report.schemaVersion)===34;
     for (const table of TABLES) {
       if (!available.has(table)) { report.tables[table]={status:'unsupported'}; findings.push(finding('schema_table_missing','attention','A monitored table is unavailable.',{table})); continue; }
       const cols=columns(db,table);

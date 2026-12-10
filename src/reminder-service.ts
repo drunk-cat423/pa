@@ -8,6 +8,8 @@ import type {ReminderInput,ReminderRecurrence,ReminderUpdatePatch,WorkItem} from
 import {requestTimeData} from './request-time.js';
 import {routeKey,safeMentionText} from './channel-utils.js';
 
+const MAX_TIMER_DELAY_MS = 24 * 60 * 60 * 1000;
+const PURGE_INTERVAL_MS = 3_600_000;
 const RECURRENCE_LABELS: Record<ReminderRecurrence, string> = {
   once: '默认提醒一次',
   daily: '每天重复',
@@ -32,7 +34,6 @@ export class ReminderService {
   private timer:ReturnType<typeof setTimeout>|undefined;
   private polling=false;
   private fatal:unknown;
-  private lastRecoverAt:number|undefined;
   private lastPurgeAt:number|undefined;
   private readonly sending=new Map<string,Promise<void>>();
   constructor(private readonly config:Pick<PaConfig,'dataDir'>,
@@ -66,7 +67,7 @@ export class ReminderService {
     if(name==='create_reminder') {
       const input={key:p.key,goal:p.goal,remindAt:p.remindAt,timezone:p.timezone,...(p.recurrence!==undefined?{recurrence:p.recurrence}:{})} as ReminderInput;
       const work=ledger.createReminder(conversationId,sourceMessageId,input);
-      if(this.started)this.wake();
+      if(this.started)this.kick();
       if(work.status!=='scheduled'&&work.status!=='running')
         return {...publicItem(work),saved:false,confirmation:'该提醒已经处理或取消，本次没有重新安排。'};
       return {...publicItem(work),saved:true,confirmation:`已安排：北京时间 ${displayTime(work.remindAt)}，在原${work.sourceRoute.roomType==='group'?'群聊':'私聊'}提醒你「${safeText(work.goal)}」。${RECURRENCE_LABELS[work.recurrence]}。`};
@@ -93,11 +94,11 @@ export class ReminderService {
         ...(p.recurrence!==undefined?{recurrence:p.recurrence as ReminderRecurrence}:{}),
       };
       const updated=ledger.updateReminder(conversationId,sourceMessageId,p.id,work.version,patch);
-      if(this.started)this.wake();
+      if(this.started)this.kick();
       return {...publicItem(updated),updated:true,confirmation:`已更新提醒：北京时间 ${displayTime(updated.remindAt)}，在原${updated.sourceRoute.roomType==='group'?'群聊':'私聊'}提醒你「${safeText(updated.goal)}」。${RECURRENCE_LABELS[updated.recurrence]}。`};
     }
     const cancelled=ledger.cancelReminder(conversationId,sourceMessageId,p.id,work.version);
-    if(this.started)this.wake();
+    if(this.started)this.kick();
     const accepted=['cancelled','cancel_requested'].includes(cancelled.status);
     return {...publicItem(cancelled),cancelled:accepted,confirmation:accepted?'已取消这项提醒，不再安排后续发送。':'通知已经开始发送或已有结果，不能撤回；不会自动重复发送。'};
   }
@@ -114,19 +115,36 @@ export class ReminderService {
     this.scheduleNext(0);
   }
 
+  kick():void {
+    this.wake();
+  }
+
+  private nextPurgeDelayMs(at:number):number {
+    if(this.lastPurgeAt===undefined)return PURGE_INTERVAL_MS;
+    if(at<this.lastPurgeAt)return 50;
+    return Math.max(50,PURGE_INTERVAL_MS-(at-this.lastPurgeAt));
+  }
+
   private scheduleNext(overrideDelayMs?:number):void {
     clearTimeout(this.timer);
     this.timer=undefined;
     if(!this.started||this.closed||this.fatal)return;
-    let delay=overrideDelayMs;
-    if(delay===undefined) {
+    let delay:number|null=overrideDelayMs??null;
+    if(overrideDelayMs===undefined) {
       if(!this.mayRun()) delay=30_000;
       else {
         try {
-          delay=this.storage().workLedger.nextWakeDelayMs(this.now(),this.sending.size===0);
+          const at=this.now(),ledger=this.storage().workLedger;
+          const workDelay=ledger.nextWakeDelayMs(at,this.sending.size===0);
+          const purgeDelay=ledger.hasRetentionRows()?this.nextPurgeDelayMs(at):null;
+          if(workDelay!==null&&purgeDelay!==null) delay=Math.min(workDelay,purgeDelay,MAX_TIMER_DELAY_MS);
+          else if(workDelay!==null) delay=Math.min(workDelay,MAX_TIMER_DELAY_MS);
+          else if(purgeDelay!==null) delay=Math.min(purgeDelay,MAX_TIMER_DELAY_MS);
+          else delay=null;
         } catch(error) { this.fail(error); return; }
       }
     }
+    if(delay===null)return;
     this.timer=setTimeout(()=>{this.timer=undefined;this.poll();},delay);
     this.timer.unref();
   }
@@ -139,11 +157,10 @@ export class ReminderService {
     try {
       const ledger=this.storage().workLedger,at=this.now(),routes=this.allowedRoutes();
       // Do not expire our own live sends. Transport has its own bounded timeout.
-      if(!this.sending.size&&(this.lastRecoverAt===undefined||at-this.lastRecoverAt>=60_000||at<this.lastRecoverAt)) {
+      if(!this.sending.size) {
         ledger.recoverAfterRestart(at);
-        this.lastRecoverAt=at;
       }
-      if(this.lastPurgeAt===undefined||at-this.lastPurgeAt>=3_600_000||at<this.lastPurgeAt) {
+      if(this.lastPurgeAt===undefined||at-this.lastPurgeAt>=PURGE_INTERVAL_MS||at<this.lastPurgeAt) {
         ledger.purgeExpiredReceipts(at);
         this.lastPurgeAt=at;
       }

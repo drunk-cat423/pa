@@ -245,10 +245,13 @@ export function getProfiles(dataDir: string): ProfilesResult {
       if (tableExists(db, 'persons')) {
         const personCols = tableColumns(db, 'persons');
         const hasRevisions = tableExists(db, 'person_profile_revisions');
+        const revCols = hasRevisions ? tableColumns(db, 'person_profile_revisions') : new Set<string>();
         const hasRevSources = tableExists(db, 'person_profile_revision_sources');
+        const rsCols = hasRevSources ? tableColumns(db, 'person_profile_revision_sources') : new Set<string>();
         const hasPending = tableExists(db, 'person_profile_pending');
         const pendingCols = hasPending ? tableColumns(db, 'person_profile_pending') : new Set<string>();
         const hasBindings = tableExists(db, 'person_bindings');
+        const pbCols = hasBindings ? tableColumns(db, 'person_bindings') : new Set<string>();
         const hasActorBindings = tableExists(db, 'actor_person_bindings');
         const hasMessages = tableExists(db, 'messages');
         const msgCols = hasMessages ? tableColumns(db, 'messages') : new Set<string>();
@@ -266,9 +269,7 @@ export function getProfiles(dataDir: string): ProfilesResult {
           let updatedAt: string | null = p.created_at != null ? String(p.created_at) : null;
           let facts: ProfileFactView[] = [];
 
-          if (hasRevisions) {
-            const revCols = tableColumns(db, 'person_profile_revisions');
-            if (revCols.has('person_id') && revCols.has('revision') && revCols.has('facts_json')) {
+          if (hasRevisions && revCols.has('person_id') && revCols.has('revision') && revCols.has('facts_json')) {
               const revRow = (revision > 0
                 ? db
                     .prepare(
@@ -304,21 +305,17 @@ export function getProfiles(dataDir: string): ProfilesResult {
                     }));
                 }
               }
-            }
           }
 
           const factSources = new Set<string>(facts.flatMap(f => f.messageIds));
           let sourceCount = factSources.size;
-          if (hasRevSources) {
-            const rsCols = tableColumns(db, 'person_profile_revision_sources');
-            if (rsCols.has('person_id') && rsCols.has('revision') && rsCols.has('message_id')) {
+          if (hasRevSources && rsCols.has('person_id') && rsCols.has('revision') && rsCols.has('message_id')) {
               const rsRow = db
                 .prepare(
                   'SELECT COUNT(DISTINCT message_id) AS count FROM person_profile_revision_sources WHERE person_id=? AND revision=?',
                 )
                 .get(personId, revision) as { count?: unknown } | undefined;
               sourceCount = Math.max(sourceCount, Number(rsRow?.count ?? 0));
-            }
           }
 
           let pendingCount = 0;
@@ -333,14 +330,11 @@ export function getProfiles(dataDir: string): ProfilesResult {
           }
 
           let bindingsCount = 0;
-          if (hasBindings) {
-            const pbCols = tableColumns(db, 'person_bindings');
-            if (pbCols.has('person_id')) {
+          if (hasBindings && pbCols.has('person_id')) {
               const bRow = db
                 .prepare('SELECT COUNT(*) AS count FROM person_bindings WHERE person_id=?')
                 .get(personId) as { count?: unknown } | undefined;
               bindingsCount = Number(bRow?.count ?? 0);
-            }
           }
 
           const displayNames: string[] = [];

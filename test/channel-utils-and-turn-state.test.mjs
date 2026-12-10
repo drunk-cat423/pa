@@ -78,8 +78,8 @@ test('TurnState 正确封装状态重置与工具关闭条件', () => {
 });
 
 test('CLI 参数解析支持 --help、--search 与子命令，且迁移重导出与 SCHEMA_VERSION 保持兼容', () => {
-  assert.equal(STORE_SCHEMA_VERSION, 33);
-  assert.equal(MIGRATIONS_SCHEMA_VERSION, 33);
+  assert.equal(STORE_SCHEMA_VERSION, 34);
+  assert.equal(MIGRATIONS_SCHEMA_VERSION, 34);
   for (const name of [
     'migrateAutoMemory',
     'migrateMemoryRetrieval',

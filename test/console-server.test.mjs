@@ -171,7 +171,7 @@ test('多库联调验证所有 7 个只读 API、HTML 安全头与 XSS 转义、
 
   const nowMs = Date.now();
   paDb.exec(`
-    PRAGMA user_version = 33;
+    PRAGMA user_version = 34;
     CREATE TABLE rooms (id TEXT PRIMARY KEY, channel TEXT NOT NULL, account TEXT NOT NULL, external_chat_id TEXT NOT NULL, room_type TEXT NOT NULL);
     CREATE TABLE conversations (id TEXT PRIMARY KEY, room_id TEXT NOT NULL, pi_session_file TEXT NOT NULL);
     CREATE TABLE actors (id TEXT PRIMARY KEY, kind TEXT NOT NULL, room_id TEXT, external_user_id TEXT);
@@ -359,7 +359,7 @@ test('多库联调验证所有 7 个只读 API、HTML 安全头与 XSS 转义、
 
   // 2. /api/overview
   const overview = await (await fetch(`${server.url}/api/overview`)).json();
-  assert.equal(overview.schemaVersion, 33);
+  assert.equal(overview.schemaVersion, 34);
   assert.equal(overview.databases.length, 6);
   assert.ok(overview.databases.every(d => d.exists && d.bytes > 0));
   assert.deepEqual(overview.counts, {
@@ -474,4 +474,47 @@ test('console-cli 参数解析校验端口与选项', () => {
   assert.equal(parseConsoleCliArgs(['--help']).help, true);
   assert.throws(() => parseConsoleCliArgs(['--port', '70000']), /--port/);
   assert.throws(() => parseConsoleCliArgs(['--unknown']), /未知参数/);
+});
+
+test('getTokenMetrics 通过 SQLite json_extract 跳过大 blocks 与损坏行并保持统计一致', t => {
+  const dataDir = makeTempDir(t, 'pa-console-json-extract-');
+  mkdirSync(join(dataDir, 'diagnostics'), { recursive: true });
+  const diagDb = new DatabaseSync(join(dataDir, 'diagnostics', 'index.sqlite'));
+  t.after(() => {
+    try { diagDb.close(); } catch {}
+  });
+  diagDb.exec(`
+    PRAGMA user_version = 1;
+    CREATE TABLE calls (call_id TEXT PRIMARY KEY, job_id TEXT, task_id TEXT, trace_id TEXT NOT NULL, record_json TEXT NOT NULL);
+  `);
+  const largeBlocks = Array.from({ length: 200 }, (_, i) => ({
+    hash: String(i).padStart(64, 'a'),
+    bytes: 8192,
+    count: 1,
+  }));
+  diagDb.prepare('INSERT INTO calls VALUES (?,?,?,?,?)').run(
+    'call-big', null, null, 'trace-big',
+    JSON.stringify({
+      callId: 'call-big',
+      createdAt: '2026-12-09T02:00:00Z',
+      model: 'deepseek-chat',
+      phase: 'response',
+      billedUsage: null,
+      usage: { input: 300, cacheRead: 700, cacheWrite: 0, output: 120, totalTokens: 1120 },
+      contextCalibration: { version: 2, key: 'b'.repeat(64), footprint: { bytes: 1638400, blocks: largeBlocks } },
+    }),
+  );
+  // Malformed JSON row and array row must be safely skipped by json_valid/json_type.
+  diagDb.prepare('INSERT INTO calls VALUES (?,?,?,?,?)').run('call-bad', null, null, 'trace-bad', '{broken');
+  diagDb.prepare('INSERT INTO calls VALUES (?,?,?,?,?)').run('call-arr', null, null, 'trace-arr', '[1,2,3]');
+  diagDb.close();
+
+  const metrics = getTokenMetrics(dataDir, 14);
+  assert.equal(metrics.days.length, 1);
+  assert.equal(metrics.days[0].date, '2026-12-09');
+  assert.equal(metrics.days[0].calls, 1);
+  assert.equal(metrics.days[0].inputTokens, 1000);
+  assert.equal(metrics.days[0].outputTokens, 120);
+  assert.equal(metrics.days[0].cacheReadTokens, 700);
+  assert.equal(metrics.totals.cacheHitRate, 0.7);
 });

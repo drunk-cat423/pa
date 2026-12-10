@@ -9,7 +9,8 @@ import test from 'node:test';
 import { openRecordedConversation } from '../dist/conversation.js';
 import { ConversationStore } from '../dist/store.js';
 import { SessionIntegrity } from '../dist/session-integrity.js';
-import {DiagnosticLog} from '../dist/diagnostics.js';
+import { DiagnosticLog } from '../dist/diagnostics.js';
+import { validateResearchRetentionContract } from '../scripts/deployment/research-retention-contract.mjs';
 
 async function fixture(t) {
   const directory = await fs.mkdtemp(join(tmpdir(),'pa-session-integrity-'));
@@ -99,4 +100,54 @@ test('真实模型回复已返回但SQLite完成失败时，重启只恢复最�
   const committed=new DatabaseSync(join(config.dataDir,'pa.sqlite'),{readOnly:true});
   try{assert.equal(committed.prepare('SELECT m.text FROM agent_runs r JOIN messages m ON m.id=r.response_message_id WHERE r.id=?').get(longReply.runId).text,modelAnswer);}
   finally{committed.close();}
+});
+
+test('schema v34 卸载 6 个 session_integrity 死触发器并完整保留历史账本表与记录', async t => {
+  const f = await fixture(t);
+  await f.seed(1, true);
+  assert.equal(f.db.prepare('PRAGMA user_version').get().user_version, 34);
+  assert.deepEqual(
+    f.db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'session_integrity_%'").all(),
+    [],
+    'fresh v34 database must not install session_integrity triggers',
+  );
+
+  // Simulate a v33 database that still has all 6 legacy triggers + historical ledger rows.
+  f.store.close();
+  const raw = new DatabaseSync(join(f.config.dataDir, 'pa.sqlite'));
+  try {
+    raw.exec(`
+      INSERT INTO session_integrity_sweeps(conversation_id, last_id, updated_at)
+        VALUES ('conv-legacy', 7, '2026-12-01T00:00:00.000Z');
+      INSERT INTO session_integrity(conversation_id, file, run_id, input_message_id, status, revision, changed_at)
+        VALUES ('conv-legacy', 'legacy.jsonl', 'run-legacy', 'msg-legacy', 'verified', 1, '2026-12-01T00:00:00.000Z');
+      INSERT INTO session_integrity_canonical_messages(message_id, conversation_id, message_rowid)
+        VALUES ('msg-legacy', 'conv-legacy', 42);
+      CREATE TRIGGER session_integrity_runs_insert AFTER INSERT ON agent_runs BEGIN SELECT 1; END;
+      CREATE TRIGGER session_integrity_runs_update AFTER UPDATE ON agent_runs BEGIN SELECT 1; END;
+      CREATE TRIGGER session_integrity_runs_delete BEFORE DELETE ON agent_runs BEGIN SELECT 1; END;
+      CREATE TRIGGER session_integrity_messages_insert AFTER INSERT ON messages BEGIN SELECT 1; END;
+      CREATE TRIGGER session_integrity_messages_update AFTER UPDATE ON messages BEGIN SELECT 1; END;
+      CREATE TRIGGER session_integrity_messages_delete BEFORE DELETE ON messages BEGIN SELECT 1; END;
+      PRAGMA user_version = 33;
+    `);
+  } finally {
+    raw.close();
+  }
+
+  const upgraded = new ConversationStore(join(f.config.dataDir, 'pa.sqlite'));
+  try {
+    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 34);
+    assert.deepEqual(
+      upgraded.db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'session_integrity_%'").all(),
+      [],
+      'v33 -> v34 upgrade must drop all 6 session_integrity triggers',
+    );
+    assert.equal(upgraded.db.prepare("SELECT last_id FROM session_integrity_sweeps WHERE conversation_id='conv-legacy'").get().last_id, 7);
+    assert.equal(upgraded.db.prepare("SELECT file FROM session_integrity WHERE run_id='run-legacy'").get().file, 'legacy.jsonl');
+    assert.equal(upgraded.db.prepare("SELECT message_rowid FROM session_integrity_canonical_messages WHERE message_id='msg-legacy'").get().message_rowid, 42);
+    assert.deepEqual({ ...validateResearchRetentionContract(upgraded.db) }, { domain: 'research-retention', version: 1 });
+  } finally {
+    upgraded.close();
+  }
 });

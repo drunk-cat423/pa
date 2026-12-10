@@ -23,7 +23,8 @@ test('schema33升级保留schema31原文与schema32已有提醒，备份及清�
   const tables=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name<>'maintenance_contracts' ORDER BY name").all();
   const before=new Map(tables.map(({name})=>[name,hash(db.prepare(`SELECT * FROM "${name}"`).all())]));
   db.close();store=new ConversationStore(path);
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,33);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,34);
+  assert.deepEqual(store.db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'session_integrity_%'").all(),[]);
   for(const [name,value] of before)assert.equal(hash(store.db.prepare(`SELECT * FROM "${name}"`).all()),value,name);
   assert.equal(store.db.prepare('SELECT count(*) n FROM work_items').get().n,0);
   assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(),[]);
@@ -46,4 +47,5 @@ test('schema33升级保留schema31原文与schema32已有提醒，备份及清�
   for(const [name,value]of oldWork)assert.equal(hash(store.db.prepare(`SELECT * FROM ${name}`).all()),value);
   assert.equal(store.workLedger.getReminder(room.id,source.id,work.id).status,'scheduled');
   assert.equal(readdirSync(dir).filter(name=>name.includes('.v32.')&&name.endsWith('.bak')).length,1);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,34);
 });

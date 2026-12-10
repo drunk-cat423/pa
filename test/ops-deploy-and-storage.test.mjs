@@ -48,7 +48,7 @@ function createOpsFixture(t, { codexReadRaw = null } = {}) {
   writeFileSync(join(dir, 'qq-service/status.json'), JSON.stringify(status));
 
   const db = new DatabaseSync(join(dir, 'pa.sqlite'));
-  db.exec(`PRAGMA user_version=33;
+  db.exec(`PRAGMA user_version=34;
     CREATE TABLE channel_tasks(id,status,created_at,updated_at);
     CREATE TABLE deliveries(status,created_at);
     CREATE TABLE research_tasks(id,status,created_at,updated_at);
