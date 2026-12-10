@@ -1067,9 +1067,44 @@ export class ConversationStore {
   recordControlRun(conversationId: string, text: string, external: ExternalRunInput,
     operation: (source: { id: string; actorId: string; senderId: string; text: string }) => string): { text: string; runId: string; deliveryId: string } {
     return this.memoryTransaction(() => {
-      const result = this.beginControlRun(conversationId, text, external, operation);
-      const delivery = this.completeRun(result.runId, result.text, undefined, undefined);
-      return { ...result, deliveryId: delivery.deliveryId };
+      const room = this.db.prepare(`SELECT c.room_id, r.channel FROM conversations c
+        JOIN rooms r ON r.id = c.room_id WHERE c.id = ?`).get(conversationId) as Record<string, unknown> | undefined;
+      if (!room) throw new Error('会话不存在。');
+      const runId = randomUUID();
+      const inputMessageId = external.existingMessageId ?? randomUUID();
+      const createdAt = now();
+      if (external.existingMessageId !== undefined) {
+        const sourceCheck = this.externalMessage(conversationId, external.eventId);
+        if (!sourceCheck || sourceCheck.id !== external.existingMessageId || sourceCheck.senderId !== external.senderId
+          || sourceCheck.text !== text || this.db.prepare('SELECT id FROM agent_runs WHERE input_message_id=?').get(sourceCheck.id)) {
+          throw new DuplicateMessageError();
+        }
+        this.db.prepare("UPDATE messages SET message_kind='memory' WHERE id=?").run(inputMessageId);
+      } else {
+        if (this.hasExternalMessage(conversationId, external.eventId)) throw new DuplicateMessageError();
+        this.insertInbound(conversationId, inputMessageId, text, createdAt, { ...external, messageKind: 'memory' });
+      }
+      if (external.modelInputText !== undefined) {
+        this.db.prepare('UPDATE messages SET model_input_text=? WHERE id=?').run(external.modelInputText, inputMessageId);
+      }
+      this.db.prepare("UPDATE channel_tasks SET status='running',updated_at=? WHERE message_id=? AND conversation_id=? AND status='queued'")
+        .run(createdAt, inputMessageId, conversationId);
+      const source = this.externalMessage(conversationId, external.eventId);
+      if (!source) throw new Error('渠道管理消息来源不存在。');
+      const response = operation(source);
+      if (typeof response !== 'string') throw new Error('管理操作回复无效。');
+      const responseMessageId = randomUUID();
+      const deliveryId = randomUUID();
+      const finishedAt = now();
+      this.db.prepare(`INSERT INTO messages (id, conversation_id, actor_id, role, text, pi_entry_id, created_at, message_kind)
+        VALUES (?, ?, NULL, 'assistant', ?, NULL, ?, 'memory')`).run(responseMessageId, conversationId, response, finishedAt);
+      this.db.prepare(`INSERT INTO agent_runs (id, conversation_id, input_message_id, status, response_message_id, provider, model, recovered, started_at, finished_at, pi_session_file)
+        VALUES (?, ?, ?, 'completed', ?, 'local', 'memory-control', 0, ?, ?, NULL)`)
+        .run(runId, conversationId, inputMessageId, responseMessageId, createdAt, finishedAt);
+      this.db.prepare(`INSERT INTO deliveries (id, conversation_id, run_id, message_id, channel, status, created_at, updated_at, room_id)
+        VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`)
+        .run(deliveryId, conversationId, runId, responseMessageId, String(room.channel), finishedAt, finishedAt, String(room.room_id));
+      return { text: response, runId, deliveryId };
     });
   }
 

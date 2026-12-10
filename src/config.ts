@@ -23,7 +23,6 @@ export interface PaConfig {
   research?: { enabled: boolean; maxModelCalls: number; maxToolCalls: number; maxSearchCalls: number };
   trending?: { enabled: boolean; groupIds: string[] };
   briefing?: { enabled: boolean; time: string; userIds: string[]; includeTrending: boolean };
-  codex?: { socketPath: string };
   codexRead?: { socketPath: string; projects: Readonly<Record<string, string>> };
   taskCoordinator?: { enabled: boolean };
 }
@@ -123,13 +122,9 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
   }
   if (timeoutMs > 2147483647) throw new Error('PA_TIMEOUT_MS 超出 Node 定时器范围。');
   const baseUrl = env.PA_BASE_URL?.trim();
-  const codexSocket = env.PA_CODEX_SOCKET?.trim();
   const codexRead = readCodexRead(env);
   const taskCoordinatorFlag = env.PA_TASK_COORDINATOR_ENABLED?.trim() || 'false';
   if (!['true', 'false'].includes(taskCoordinatorFlag)) throw new Error('PA_TASK_COORDINATOR_ENABLED 必须为 true 或 false。');
-  if (codexSocket && (!codexSocket.startsWith('/') || codexSocket.length > 100 || codexSocket.includes('\0'))) {
-    throw new Error('PA_CODEX_SOCKET 必须是长度不超过100的本机绝对Unix socket路径。');
-  }
   // Pi treats these Vertex values as ADC selectors, rather than explicit API keys.
   if (!baseUrl && provider === 'google-vertex'
     && (apiKey === 'gcp-vertex-credentials' || /^<[^>]+>$/.test(apiKey!))) {
@@ -159,7 +154,6 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
     trending: readTrendingConfig(env),
     briefing: readBriefingConfig(env),
     ...(codexRead ? { codexRead } : {}),
-    ...(codexSocket ? { codex: { socketPath: codexSocket } } : {}),
     ...(taskCoordinatorFlag === 'true' ? { taskCoordinator: { enabled: true } } : {}),
     memory: readAutoMemoryConfig(env),
     search: readWebSearchConfig(env, provider!, baseUrl),
@@ -180,9 +174,9 @@ export function readTrendingConfig(env:NodeJS.ProcessEnv):NonNullable<PaConfig['
 export function readBriefingConfig(env: NodeJS.ProcessEnv): NonNullable<PaConfig['briefing']> {
   const flag = env.PA_BRIEFING_ENABLED?.trim() || 'false';
   if (!['true', 'false'].includes(flag)) throw new Error('PA_BRIEFING_ENABLED 必须为 true 或 false。');
-  const time = env.PA_BRIEFING_TIME?.trim() || '08:30';
+  const time = env.PA_BRIEFING_TIME?.trim() || '09:00';
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) {
-    throw new Error('PA_BRIEFING_TIME 必须是 24 小时制 HH:mm 格式（例如 08:30）。');
+    throw new Error('PA_BRIEFING_TIME 必须是 24 小时制 HH:mm 格式（例如 09:00）。');
   }
   const userIds = [...new Set((env.PA_BRIEFING_USER_IDS ?? '').split(',').map(id => id.trim()).filter(Boolean))];
   if (flag === 'true' && userIds.length && env.PA_QQ_ALLOWED_USERS !== undefined) {

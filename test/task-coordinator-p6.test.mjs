@@ -234,12 +234,11 @@ test('V11 QQ task entry preserves authorized versioned delivery across cutover a
   assert.equal(renderText(userReply('old-publish')?.body), '普通聊天回复。');
   assert.equal(modelRequests.length, callCount + 1);
   assert.equal(await receive('guest-legacy', '/task 历史 OLD-42', otherMember), 'sent');
-  assert.match(renderText(userReply('guest-legacy')?.body), /仅对已配置的本人 QQ 私聊开放/);
+  assert.equal(renderText(userReply('guest-legacy')?.body), '普通聊天回复。');
   assert.equal(await receive('owner-history', '/task 历史 OLD-42'), 'sent');
-  assert.match(renderText(userReply('owner-history')?.body), /\/task 列表/);
-  assert.doesNotMatch(renderText(userReply('owner-history')?.body), /\/task 历史/);
+  assert.equal(renderText(userReply('owner-history')?.body), '普通聊天回复。');
   assert.deepEqual(legacyReads, []);
-  assert.equal(modelRequests.length, callCount + 1);
+  assert.equal(modelRequests.length, callCount + 3);
   assert.equal(legacyWrites.length, 0);
   assert.equal(existsSync(tasksDb), false);
   assert.equal(existsSync(join(dataDir, 'codex-publication.sqlite')), false);

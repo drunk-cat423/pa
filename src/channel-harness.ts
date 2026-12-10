@@ -14,11 +14,11 @@ import { appendReferenceUrls, splitReply, QQ_PASSIVE_REPLY_LIMIT } from './reply
 import { splitMarkdown } from './markdown-chunks.js';
 import { ImageAssets, ImageAssetError } from './image-assets.js';
 import { DocumentAssets, DocumentAssetError, type PreparedDocument, type SavedDocument } from './document-assets.js';
-import { ResearchService } from './research-service.js';
+import { ResearchService, type ResearchSender } from './research-service.js';
 import {ReminderService} from './reminder-service.js';
 import {TrendingService} from './trending-service.js';
 import { BriefingService } from './briefing-service.js';
-import { codexOwnerKey, codexPrivateOwner, findTaskPrivateOwner, readLegacyCodexHistory } from './codex-service.js';
+import { codexPrivateOwner, findTaskPrivateOwner } from './codex-service.js';
 import { hasQQCoordinatorCutover, QQTaskRouter } from './task-coordinator/qq-router.js';
 import type { TaskTextGenerator } from './task-coordinator/execution-host.js';
 
@@ -35,10 +35,18 @@ export function channelConversationKey(route: ChannelRoute): string {
 export type HarnessResult = 'ignored' | 'observed' | 'duplicate' | 'budget_exhausted'
   | 'accepted' | 'sent' | 'uncertain' | 'rejected' | 'failed';
 
-const RESULT_COMMAND = /^\/result(?:\s+([0-9a-f-]+))?\s*$/i;
+const HELP_COMMAND = /^\/(?:help|帮助)\s*$/i;
+const RESEARCH_COMMAND = /^\/(?:research|研究)(?:\s|$)/iu;
+const RESULT_COMMAND = /^\/result(?:\s+([0-9a-f-]+))?(?:\s+(\d+))?\s*$/i;
 const DOC_COMMAND = /^\/doc(?:\s+(.*))?$/i;
+const DOC_PAGE_CHARS = 2000;
 const MAX_DOCUMENT_EXCERPT_CHARS = 8000;
 const BRIEFING_COMMAND = /^\/(?:briefing|晨报)\s*$/i;
+const FAST_TASK_COMMAND = /^\/task(?:\s+(?:列表|查询|历史))?(?:\s|$)/u;
+
+function normalizeCommandText(text: string): string {
+  return text.normalize('NFKC').trim();
+}
 
 // Policy and budget live here, independent of the transport's platform protocol.
 export class ChannelHarness {
@@ -65,6 +73,7 @@ export class ChannelHarness {
   private readonly imageAssets: ImageAssets;
   private readonly documentAssets: DocumentAssets;
   private readonly admissions = new Map<string, Promise<unknown>>();
+  private readonly conversationIds = new Map<string, string>();
   private readonly admissionAbort = new AbortController();
   private readonly research?: ResearchService;
   private readonly reminders: ReminderService;
@@ -89,17 +98,16 @@ export class ChannelHarness {
     this.documentAssets = new DocumentAssets(config, startup.documentFetch ? { fetch: startup.documentFetch } : {});
     const coordinatorEnabled = config.taskCoordinator?.enabled === true;
     const owner = coordinatorEnabled ? codexPrivateOwner(this.policy, routes)
-      : config.codex || hasQQCoordinatorCutover(config.dataDir) ? findTaskPrivateOwner(this.policy, routes) : undefined;
+      : hasQQCoordinatorCutover(config.dataDir) ? findTaskPrivateOwner(this.policy, routes) : undefined;
     if (owner) {
       const key = channelConversationKey(owner.route);
       const available = () => {
         return this.started && this.runAllowed() && !this.closed && !this.fatal
           && this.conversations.get(key)?.persistenceStatus().status === 'ready';
       };
-      const socket = config.codex?.socketPath;
       this.coordinator = new QQTaskRouter(config, owner, available, (message, signal) => this.transport.send(message, signal),
         operation => this.output(owner.route, operation), startup.taskDeliveryAvailable ?? (() => true), startup.taskGenerator,
-        socket ? id => readLegacyCodexHistory(socket, codexOwnerKey(owner), id) : undefined, startup.onCoordinatorFailure);
+        undefined, startup.onCoordinatorFailure);
     }
     this.reminders=new ReminderService(config,
       ()=>this.routes.filter(route=>{
@@ -211,9 +219,10 @@ export class ChannelHarness {
   handle(message: InboundMessage, options: { waitForResult?: boolean } = {}): Promise<HarnessResult> {
     if (!this.started || !this.runAllowed()) return Promise.reject(new Error('发布检查期间不能直接接纳消息，必须保存在发布收件箱。'));
     const key = channelConversationKey(message.route);
-    const hasDocuments = message.route.roomType === 'private' && Boolean(message.documentSources?.length);
+    const hasDocuments = Boolean(message.documentSources?.length);
+    const hasQuote = Boolean(message.quote);
     if (this.closed || !this.allowed.has(key) || !message.eventId || !message.senderId
-      || (!message.text.trim() && !message.imageSources?.length && !message.images?.length && !hasDocuments) || message.text.length > 4000
+      || (!message.text.trim() && !message.imageSources?.length && !message.images?.length && !hasDocuments && !hasQuote)
       || !Number.isFinite(Date.parse(message.sentAt))) return Promise.resolve('ignored');
     const input = { ...message, route: { ...message.route },
       ...(message.imageSources ? { imageSources: message.imageSources.map(source=>({...source})) } : {}),
@@ -292,10 +301,11 @@ export class ChannelHarness {
       const excerpt = doc.previewText.slice(0, budget);
       remainingBudget = Math.max(0, remainingBudget - excerpt.length);
       const truncated = doc.totalChars > excerpt.length;
+      const nextPage = Math.floor(excerpt.length / DOC_PAGE_CHARS) + 1;
       return [
         `文件名：${doc.fileName}（docId：${doc.docId}，共 ${doc.totalChars} 字）`,
         excerpt,
-        ...(truncated ? [`正文较长（共 ${doc.totalChars} 字），可发送 /doc ${doc.docId} 2 查看后续内容。`] : []),
+        ...(truncated ? [`正文较长（共 ${doc.totalChars} 字），可发送 /doc ${doc.docId} ${nextPage} 查看后续内容。`] : []),
       ].join('\n');
     });
     const prompt = userText.trim() ? userText : '请阅读并整理我发送的附件。';
@@ -336,7 +346,7 @@ export class ChannelHarness {
     if (!Number.isSafeInteger(page) || page < 1) {
       return '页码必须是大于等于 1 的整数。';
     }
-    const result = this.documentAssets.readPage(key, docId, page, 2000);
+    const result = this.documentAssets.readPage(key, docId, page, DOC_PAGE_CHARS);
     if (!result) {
       return `未找到编号为 ${docId} 的文档（仅可查看当前私聊保存的文档）。`;
     }
@@ -349,11 +359,109 @@ export class ChannelHarness {
     return `文档：${result.fileName}（docId：${result.docId}，第 ${result.page}/${result.totalPages} 页，共 ${result.totalChars} 字）\n\n${result.text}${footer}`;
   }
 
+  private buildHelpText(route: ChannelRoute): string {
+    const isPrivate = route.roomType === 'private';
+    const lines = [
+      `# 可用快捷指令（${isPrivate ? '私聊' : '群聊'}）`,
+      '',
+      '- `/help` 或 `/帮助`：查看当前可用快捷指令',
+      '- `/result [任务编号] [批次]`：查看或续看已保存的完整回复',
+      '- `/research`（`list` / `<编号>` / `file <编号>` / `cancel <编号>`）：查看、领取或取消深度研究任务',
+      '- `/memory query [关键词]`：查询当前房间记忆（`/memory remember room <内容>`、`/memory correct <ID> <新内容>` 仅限管理员）',
+    ];
+    if (isPrivate) {
+      lines.push('- `/briefing` 或 `/晨报`：生成今日晨报汇总（含提醒、任务与精选）');
+      lines.push('- `/doc`（`列表` / `查 <关键词>` / `<docId> [页码]`）：查看、检索与分页阅读私聊文档');
+      if (this.coordinator?.enabled) {
+        lines.push('- `/task`（`列表` / `新建 <要求>` / `查询 <编号>` / `续办 <编号> <要求>` / `取消 <编号>` / `重领 <编号>`）：管理后台任务');
+      }
+    } else {
+      lines.push('');
+      lines.push('提示：群聊请 `@机器人` 后再发送指令或问题；`/briefing`（`/晨报`）和 `/doc` 文档收件箱仅支持在私聊中使用。');
+    }
+    return lines.join('\n');
+  }
+
+  private handleResultCommand(
+    conversation: RecordedConversation,
+    senderId: string,
+    arg1: string | undefined,
+    arg2: string | undefined,
+    isQQ: boolean,
+  ): string {
+    const isBarePage = Boolean(arg1 && !arg2 && /^\d{1,7}$/.test(arg1));
+    const targetTaskId = isBarePage ? undefined : arg1;
+    const page = isBarePage ? Number(arg1) : (arg2 ? Number(arg2) : 1);
+    if (!Number.isSafeInteger(page) || page < 1) {
+      return '批次页码必须是大于等于 1 的整数。';
+    }
+    const result = conversation.taskResult(senderId, targetTaskId);
+    if (!result) return '没有找到你在本会话中已完成的结果。';
+    if (!isQQ) return result.text;
+
+    const chunks = splitMarkdown(result.text);
+    if (chunks.length <= QQ_PASSIVE_REPLY_LIMIT && !arg2 && !isBarePage) {
+      return result.text;
+    }
+    const shortId = result.taskId.slice(0, 8);
+    const pages: string[] = [];
+    let cursor = 0;
+    while (cursor < chunks.length) {
+      let take = Math.min(QQ_PASSIVE_REPLY_LIMIT - 1, chunks.length - cursor);
+      while (take > 1) {
+        const candidate = chunks.slice(cursor, cursor + take).join('')
+          + `\n\n第 ${pages.length + 1} 批 · 请回复 /result ${shortId} ${pages.length + 2} 查看下一批。`;
+        if (splitMarkdown(candidate).length <= QQ_PASSIVE_REPLY_LIMIT) break;
+        take--;
+      }
+      pages.push(chunks.slice(cursor, cursor + take).join(''));
+      cursor += take;
+    }
+    if (page > pages.length) {
+      return `任务 ${shortId} 的结果共 ${pages.length} 批，第 ${page} 批超出范围。`;
+    }
+    const footer = page < pages.length
+      ? `\n\n第 ${page}/${pages.length} 批 · 请回复 /result ${shortId} ${page + 1} 查看下一批。`
+      : (pages.length > 1 ? `\n\n（第 ${page}/${pages.length} 批，已全部展示）` : '');
+    return `${pages[page - 1]!}${footer}`;
+  }
+
   private async accept(key: string, message: InboundMessage, waitForResult: boolean): Promise<HarnessResult | (() => Promise<HarnessResult>)> {
     if (this.fatal) throw this.fatal;
     const conversation = await this.open(key,message.route);
     if (this.closed) return 'ignored';
     if (conversation.hasInbound(message.eventId)) return 'duplicate';
+    const rejectWithNotice = async (storedText: string, noticeText: string): Promise<HarnessResult> => {
+      if (message.route.roomType !== 'private' && !message.mentioned) return 'ignored';
+      const source = conversation.ingest(storedText, {
+        eventId: message.eventId, senderId: message.senderId,
+        modelInputText: storedText, sentAt: message.sentAt,
+        ...(message.mentionedSenderIds ? { mentionedSenderIds: message.mentionedSenderIds } : {}),
+        ...(message.senderName ? { senderName: message.senderName.slice(0, 100) } : {}),
+      });
+      if (!source) return 'duplicate';
+      if (!this.closed) {
+        await this.output(message.route, async () => {
+          try {
+            await this.transport.send({
+              route: message.route, replyToMessageId: message.eventId,
+              text: noticeText, deliveryMode: 'passive', plainText: true,
+            });
+          } catch {}
+        });
+      }
+      return 'rejected';
+    };
+    if (message.text.length > 4000) {
+      return rejectWithNotice([...message.text].slice(0, 4000).join(''), '消息内容超过 4000 字符限制，请精简或分段后再发送。');
+    }
+    if (message.route.roomType !== 'private' && message.documentSources?.length) {
+      const { documentSources: _ignored, ...safe } = message;
+      message = safe;
+      if (!message.text.trim() && !message.imageSources?.length && !message.images?.length && !message.quote) {
+        return rejectWithNotice('[群聊文档附件]', '文档附件目前仅支持在 QQ 私聊中发送和处理。');
+      }
+    }
     if (message.imageSources?.length) {
       try {
         const images = await this.prepareImages(message.imageSources);
@@ -383,7 +491,7 @@ export class ChannelHarness {
           if (this.closed) return 'ignored';
           const savedDocs = prepared.map(doc => this.documentAssets.saveForConversation(key, message.senderId, doc));
           const { documentSources: _docSources, ...safe } = message;
-          const combinedText = DOC_COMMAND.test(safe.text.trim())
+          const combinedText = DOC_COMMAND.test(normalizeCommandText(safe.text))
             ? safe.text
             : this.formatDocumentAttachments(safe.text, savedDocs);
           message = { ...safe, text: combinedText };
@@ -416,8 +524,14 @@ export class ChannelHarness {
       }
     }
     if (this.closed) return 'ignored';
-    const memoryRequest = parseMemoryRequest(message.text);
-    const admission = conversation.admit(message, memoryRequest || RESULT_COMMAND.test(message.text) || DOC_COMMAND.test(message.text) || BRIEFING_COMMAND.test(message.text) ? 'memory' : 'chat');
+    if (!message.text.trim() && message.quote && (message.route.roomType === 'private' || message.mentioned)) {
+      message = { ...message, text: '请结合我引用的消息内容进行回复。' };
+    }
+    const normalizedText = normalizeCommandText(message.text);
+    const memoryRequest = parseMemoryRequest(normalizedText);
+    const isControl = Boolean(memoryRequest || HELP_COMMAND.test(normalizedText) || RESEARCH_COMMAND.test(normalizedText)
+      || RESULT_COMMAND.test(normalizedText) || DOC_COMMAND.test(normalizedText) || BRIEFING_COMMAND.test(normalizedText));
+    const admission = conversation.admit(message, isControl ? 'memory' : 'chat');
     if (!admission) return 'duplicate';
     const {task} = admission;
     if (!task) return 'observed';
@@ -430,11 +544,31 @@ export class ChannelHarness {
   }
 
   private isLocalControlTask(input: InboundMessage): boolean {
-    return Boolean(parseMemoryRequest(input.text)
-      || RESULT_COMMAND.test(input.text)
-      || (input.route.roomType === 'private' && DOC_COMMAND.test(input.text))
-      || BRIEFING_COMMAND.test(input.text)
+    const text = normalizeCommandText(input.text);
+    return Boolean(parseMemoryRequest(text)
+      || HELP_COMMAND.test(text)
+      || RESEARCH_COMMAND.test(text)
+      || RESULT_COMMAND.test(text)
+      || DOC_COMMAND.test(text)
+      || BRIEFING_COMMAND.test(text)
       || this.coordinator?.isCommand(input));
+  }
+
+  private isFastControlTask(input: InboundMessage): boolean {
+    const text = normalizeCommandText(input.text);
+    const memoryRequest = parseMemoryRequest(text);
+    if (memoryRequest) {
+      return memoryRequest.type === 'unsupported_delete'
+        || /^\/(?:memory\s+query|memories)(?:\s|$)/i.test(memoryRequest.text);
+    }
+    if (HELP_COMMAND.test(text) || RESEARCH_COMMAND.test(text) || RESULT_COMMAND.test(text)
+      || DOC_COMMAND.test(text) || BRIEFING_COMMAND.test(text)) {
+      return true;
+    }
+    if (this.coordinator?.isCommand(input)) {
+      return FAST_TASK_COMMAND.test(text);
+    }
+    return false;
   }
 
   private failPump(error: unknown): void {
@@ -481,8 +615,10 @@ export class ChannelHarness {
       for (const route of this.routes) {
         const key = channelConversationKey(route);
         const conversation = this.conversations.get(key);
-        if (!conversation || this.busyControls.has(key) || this.runningLlmRooms.has(key)) continue;
-        const controlTask = conversation.tasks('queued').find(task => this.isLocalControlTask(task.input));
+        if (!conversation || this.busyControls.has(key)) continue;
+        const roomRunningLlm = this.runningLlmRooms.has(key);
+        const controlTask = conversation.tasks('queued').find(task =>
+          this.isLocalControlTask(task.input) && (!roomRunningLlm || this.isFastControlTask(task.input)));
         if (!controlTask || !conversation.claimTask(controlTask.id)) continue;
         this.busyControls.set(key, controlTask.id);
         this.launchTask(key, conversation, controlTask, false);
@@ -534,6 +670,25 @@ export class ChannelHarness {
     return offset < QQ_PASSIVE_REPLY_LIMIT && (message.route.channel !== 'qq' || Date.now() - Date.parse(message.sentAt) < 300_000);
   }
 
+  private createResearchSender(message: InboundMessage, claimSlot: () => { mode: 'passive' | 'active'; partIndex: number }): ResearchSender {
+    return fileMessage => this.output(message.route, async () => {
+      if (this.closed) return { status: 'rejected' };
+      const { mode, partIndex } = claimSlot();
+      try {
+        return await this.transport.send({
+          ...fileMessage,
+          route: message.route,
+          deliveryMode: mode,
+          partIndex,
+          ...(mode === 'passive' ? { replyToMessageId: message.eventId } : {}),
+          plainText: true,
+        });
+      } catch {
+        return { status: 'uncertain' };
+      }
+    });
+  }
+
   private async process(conversation: RecordedConversation, message: InboundMessage, source: MemorySource,
     taskId: string, release: () => void): Promise<HarnessResult> {
     if (this.closed) {conversation.releaseUnstartedTask(taskId);return 'ignored';}
@@ -545,15 +700,50 @@ export class ChannelHarness {
       ...(message.images?.length ? { images: message.images } : {}),
       ...(message.route.channel === 'qq' ? { responseFormat: 'markdown' as const } : {}),
     };
-    const memoryRequest = parseMemoryRequest(message.text);
-    const resultRequest = RESULT_COMMAND.exec(message.text);
-    const docRequest = DOC_COMMAND.exec(message.text);
+    const normalizedText = normalizeCommandText(message.text);
+    const memoryRequest = parseMemoryRequest(normalizedText);
+    const resultRequest = RESULT_COMMAND.exec(normalizedText);
+    const docRequest = DOC_COMMAND.exec(normalizedText);
     const taskReply = await this.coordinator?.command(message, source.id);
     if (taskReply !== undefined) {
       const control = conversation.control(message.text, { ...sender, modelInputText: message.text }, () => taskReply);
       conversation.finishTask(taskId, 'completed', control.deliveryId);
       release();
       return this.deliver(conversation, message, control, 0, taskId);
+    }
+    if (HELP_COMMAND.test(normalizedText)) {
+      const control = conversation.control(message.text, { ...sender, modelInputText: message.text },
+        () => this.buildHelpText(message.route));
+      conversation.finishTask(taskId, 'completed', control.deliveryId);
+      release();
+      return this.deliver(conversation, message, control, 0, taskId);
+    }
+    if (RESEARCH_COMMAND.test(normalizedText)) {
+      let researchOffset = 0;
+      let researchReplyText: string;
+      if (!this.research) {
+        researchReplyText = '研究服务当前未启用。';
+      } else {
+        const roomKey = channelConversationKey(message.route);
+        let conversationId = this.conversationIds.get(roomKey);
+        if (!conversationId) {
+          conversationId = conversation.history(1)[0]?.conversationId;
+          if (conversationId) this.conversationIds.set(roomKey, conversationId);
+        }
+        const sendResearchFile = this.createResearchSender(message, () => {
+          const mode = this.passiveAvailable(message, researchOffset) ? 'passive' : 'active';
+          return { mode, partIndex: mode === 'passive' ? researchOffset++ : 0 };
+        });
+        const reply = conversationId
+          ? await this.research.handleCommand(conversationId, source.id, normalizedText, sendResearchFile)
+          : undefined;
+        researchReplyText = reply?.text ?? '研究服务尚未就绪或已停止。';
+      }
+      const control = conversation.control(message.text, { ...sender, modelInputText: message.text },
+        () => researchReplyText);
+      conversation.finishTask(taskId, 'completed', control.deliveryId);
+      release();
+      return this.deliver(conversation, message, control, researchOffset, taskId);
     }
     if (docRequest) {
       const control = conversation.control(message.text, { ...sender, modelInputText: message.text },
@@ -563,13 +753,13 @@ export class ChannelHarness {
       return this.deliver(conversation, message, control, 0, taskId);
     }
     if (resultRequest) {
-      const result = conversation.taskResult(message.senderId, resultRequest[1]);
-      const control = conversation.control(message.text, { ...sender, modelInputText: message.text }, () => result?.text ?? '没有找到你在本会话中已完成的结果。');
+      const control = conversation.control(message.text, { ...sender, modelInputText: message.text },
+        () => this.handleResultCommand(conversation, message.senderId, resultRequest[1], resultRequest[2], message.route.channel === 'qq'));
       conversation.finishTask(taskId, 'completed', control.deliveryId);
       release();
       return this.deliver(conversation, message, control, 0, taskId);
     }
-    if (BRIEFING_COMMAND.test(message.text)) {
+    if (BRIEFING_COMMAND.test(normalizedText)) {
       if (message.route.roomType !== 'private') {
         const control = conversation.control(message.text, { ...sender, modelInputText: message.text },
           () => '晨报汇总仅支持在 QQ 私聊查看。');
@@ -628,13 +818,9 @@ export class ChannelHarness {
           catch { return { status: 'uncertain' }; }
         });
       }, () => !this.closed && this.passiveAvailable(message, replyOffset)
-        && !this.outputs.has(channelConversationKey(message.route)), fileMessage => this.output(message.route, async () => {
-          if (this.closed) return { status: 'rejected' };
+        && !this.outputs.has(channelConversationKey(message.route)), this.createResearchSender(message, () => {
           const mode = this.passiveAvailable(message, replyOffset) ? 'passive' : 'active';
-          const partIndex = mode === 'passive' ? replyOffset++ : 0;
-          try { return await this.transport.send({ ...fileMessage, route: message.route, deliveryMode: mode, partIndex,
-            ...(mode === 'passive' ? { replyToMessageId: message.eventId } : {}), plainText: true }); }
-          catch { return { status: 'uncertain' }; }
+          return { mode, partIndex: mode === 'passive' ? replyOffset++ : 0 };
         }));
     } catch (error) {
       if (error instanceof DuplicateMessageError) { this.calls--; conversation.finishTask(taskId, 'interrupted'); return 'duplicate'; }
@@ -675,37 +861,86 @@ export class ChannelHarness {
     return this.output(message.route, async () => {
     const qq = message.route.channel === 'qq';
     const renderedBody = appendReferenceUrls(reply.text, reply.referenceUrls);
-    let parts = qq ? splitMarkdown(renderedBody) : splitReply(renderedBody);
-    let activeStart = parts.length;
-    if (qq) {
-      const remainingPassive = this.passiveAvailable(message, replyOffset)
-        ? Math.max(0, QQ_PASSIVE_REPLY_LIMIT - replyOffset)
-        : 0;
-      if (parts.length > remainingPassive) {
-        activeStart = remainingPassive;
-        const header = `回复 ${toPlainText(message.senderName ?? '提问者').slice(0, 50)} · ${taskId?.slice(0, 8) ?? ''}\n问题：${[...toPlainText(message.text)].slice(0, 80).join('')}`;
-        const firstActive = parts[activeStart];
-        if (firstActive !== undefined) {
-          parts = [
-            ...parts.slice(0, activeStart),
-            ...splitMarkdown(`${header}\n\n${firstActive}`),
-            ...parts.slice(activeStart + 1),
-          ];
-        }
-      }
-    }
+    const parts = qq ? splitMarkdown(renderedBody) : splitReply(renderedBody);
     if (!parts.length) {
       conversation.acknowledge(reply.deliveryId, 'uncertain');
       return 'rejected';
     }
     if (qq) conversation.prepareMarkdownDelivery(reply.deliveryId, renderedBody, parts);
     else conversation.prepareDeliveryParts(reply.deliveryId, parts);
+
+    const remainingPassiveSlots = () => (qq && this.passiveAvailable(message, replyOffset))
+      ? Math.max(0, QQ_PASSIVE_REPLY_LIMIT - replyOffset)
+      : 0;
+    const shortTaskId = taskId?.slice(0, 8) ?? '';
+    const resultCmd = shortTaskId ? `/result ${shortTaskId}` : '/result';
+    const activeHeader = () => `回复 ${toPlainText(message.senderName ?? '提问者').slice(0, 50)}${shortTaskId ? ` · ${shortTaskId}` : ''}\n问题：${[...toPlainText(message.text)].slice(0, 80).join('')}`;
+    const sendActiveGuide = async (sentParts: number): Promise<HarnessResult> => {
+      const remaining = parts.length - sentParts;
+      const nextHint = sentParts >= 4 && shortTaskId ? `${resultCmd} 2` : resultCmd;
+      const body = sentParts === 0
+        ? `${activeHeader()}\n\n完整回答已保存（共 ${parts.length} 段），请回复 ${resultCmd} 查看。`
+        : `${activeHeader()}\n\n后续还有 ${remaining} 段内容已保存，请回复 ${nextHint} 查看。`;
+      let delivery: DeliveryResult;
+      try {
+        delivery = await this.transport.send({
+          route: message.route,
+          deliveryMode: 'active',
+          text: body,
+          partIndex: 0,
+          plainText: true,
+        });
+      } catch {
+        delivery = { status: 'uncertain' };
+      }
+      if (delivery.status !== 'sent') {
+        conversation.acknowledge(reply.deliveryId, 'uncertain');
+        return delivery.status;
+      }
+      return 'sent';
+    };
+
+    if (qq && remainingPassiveSlots() === 0) {
+      return sendActiveGuide(0);
+    }
+
     for (const [partIndex, part] of parts.entries()) {
       if (this.closed) {
         conversation.acknowledge(reply.deliveryId, 'uncertain');
         return 'uncertain';
       }
-      const mode = partIndex >= activeStart || !this.passiveAvailable(message, replyOffset) ? 'active' : 'passive';
+      if (qq) {
+        const slotsLeft = remainingPassiveSlots();
+        if (slotsLeft === 0) {
+          return sendActiveGuide(partIndex);
+        }
+        if (slotsLeft === 1 && partIndex < parts.length - 1) {
+          const slot = replyOffset++;
+          const remaining = parts.length - partIndex;
+          const nextHint = partIndex >= 4 && shortTaskId ? `${resultCmd} 2` : resultCmd;
+          const notice = `后续还有 ${remaining} 段内容，完整正文已保存。\n请回复 ${nextHint} 继续查看。`;
+          let delivery: DeliveryResult;
+          try {
+            delivery = await this.transport.send({
+              route: message.route,
+              deliveryMode: 'passive',
+              replyToMessageId: message.eventId,
+              text: notice,
+              partIndex: slot,
+              plainText: true,
+            });
+          } catch {
+            delivery = { status: 'uncertain' };
+          }
+          if (delivery.status !== 'sent') {
+            conversation.acknowledge(reply.deliveryId, 'uncertain');
+            return delivery.status;
+          }
+          return 'sent';
+        }
+      }
+
+      const mode = qq ? 'passive' : (this.passiveAvailable(message, replyOffset) ? 'passive' : 'active');
       const slot = mode === 'passive' ? replyOffset++ : undefined;
       conversation.beginDeliveryPart(reply.deliveryId, partIndex, mode, slot === undefined ? undefined : slot + 1);
       let delivery: DeliveryResult;
@@ -715,10 +950,15 @@ export class ChannelHarness {
           text: part, partIndex: slot ?? partIndex, ...(qq ? { markdown: true } : {}) });
       } catch { delivery = { status: 'uncertain' }; }
       if (qq && delivery.status === 'rejected' && !this.closed) {
+        const plain = toPlainText(part);
+        const fallbackText = plain.trim() ? plain : part;
+        const canUseNextPassive = this.passiveAvailable(message, replyOffset);
+        const fallbackMode = canUseNextPassive ? 'passive' : 'active';
+        const fallbackSlot = canUseNextPassive ? replyOffset++ : (slot ?? partIndex);
         try {
-          delivery = await this.transport.send({ route: message.route, deliveryMode: mode,
-            ...(mode === 'passive' ? { replyToMessageId: message.eventId } : {}),
-            text: part, partIndex: slot ?? partIndex, plainText: true });
+          delivery = await this.transport.send({ route: message.route, deliveryMode: fallbackMode,
+            ...(fallbackMode === 'passive' ? { replyToMessageId: message.eventId } : {}),
+            text: fallbackText, partIndex: fallbackSlot, plainText: true });
         } catch { delivery = { status: 'uncertain' }; }
       }
       conversation.acknowledgePart(reply.deliveryId, partIndex, delivery.status,

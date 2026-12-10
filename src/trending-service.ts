@@ -5,6 +5,7 @@ import {DiagnosticPersistenceError} from './diagnostics.js';
 import {collectTrending,generateTrendingDigest,formatTrendingParts,type TrendingDigest,type TrendingSnapshot,type TrendingGenerateDeps} from './trending-content.js';
 import {TrendingStore,TrendingPersistenceError,routeKey,type TrendingEdition,type TrendingCode} from './trending-store.js';
 import {trendingDueAt as dueAt,TRENDING_CATCHUP_MS} from './trending-schedule.js';
+import {toPlainText} from './plain-text.js';
 
 const DAY=86_400_000,OFFSET=8*60*60_000;
 const dayAt=(at:number)=>new Date(at+OFFSET).toISOString().slice(0,10);
@@ -205,9 +206,16 @@ export class TrendingService {
             store.update(edition.id,e=>{e.code='route_unavailable';e.nextAttemptAt=this.now()+60_000;e.updatedAt=this.now();});return;
           }
           if(!store.beginPart(edition.id,route,part.index))continue;
+          const markdownText=edition.parts![part.index]!;
           let result:DeliveryResult;
-          try{result=await this.send({route,text:edition.parts![part.index]!,deliveryMode:'active',markdown:true,partIndex:part.index});}
+          try{result=await this.send({route,text:markdownText,deliveryMode:'active',markdown:true,partIndex:part.index});}
           catch(error){if(this.persistenceFailure(error))throw error;result={status:'uncertain'};}
+          if(result.status==='rejected'&&this.enabled()){
+            const plain=toPlainText(markdownText);
+            const fallbackText=plain.trim()?plain:markdownText;
+            try{result=await this.send({route,text:fallbackText,deliveryMode:'active',plainText:true,partIndex:part.index});}
+            catch(error){if(this.persistenceFailure(error))throw error;result={status:'uncertain'};}
+          }
           const status=result.status==='sent'&&(!result.externalMessageId||!result.externalMessageId.trim())?'uncertain':result.status;
           store.ackPart(edition.id,route,part.index,status,result.status==='sent'&&status==='sent'?result.externalMessageId:undefined);
           if(status!=='sent'){store.update(edition.id,e=>{e.code=status==='uncertain'?'delivery_uncertain':'delivery_rejected';e.updatedAt=this.now();});return;}

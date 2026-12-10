@@ -174,6 +174,7 @@ export function normalizeQQMessage(event: unknown, accountId: string, botId: str
   const quote = normalizeQuote(data);
   const imageSources: InboundImage[] = [];
   const documentSources: InboundDocument[] = [];
+  const groupIgnoredDocuments: InboundDocument[] = [];
   const rootQuoted = data.message_type === 103;
   const referenceHash = quote ? createHash('sha256').update(JSON.stringify([quote.messageId, quote.referenceIndex])).digest('hex') : undefined;
   function collectAttachments(node: JsonObject, quoted: boolean, depth: number): void {
@@ -194,19 +195,27 @@ export function normalizeQQMessage(event: unknown, accountId: string, botId: str
           ...(sourceSenderId ? { sourceSenderId } : {}) });
         continue;
       }
+      const filename = nonEmptyString(attachment.filename) && attachment.filename.length <= 512
+        ? attachment.filename
+        : (nonEmptyString(attachment.file_name) && attachment.file_name.length <= 512 ? attachment.file_name : undefined);
+      const docCandidate = {
+        url: normalizedUrl,
+        ...(filename ? { filename } : {}),
+        ...(contentType ? { contentType } : {}),
+      };
       if (privateMessage && documentSources.length < 3) {
-        const filename = nonEmptyString(attachment.filename) && attachment.filename.length <= 512
-          ? attachment.filename
-          : (nonEmptyString(attachment.file_name) && attachment.file_name.length <= 512 ? attachment.file_name : undefined);
-        const docCandidate = {
-          url: normalizedUrl,
-          ...(filename ? { filename } : {}),
-          ...(contentType ? { contentType } : {}),
-        };
         if (isSupportedDocumentSource(docCandidate)) {
           documentSources.push({
             ...docCandidate,
             ...(typeof attachment.size === 'number' ? { size: attachment.size } : {}),
+          });
+        }
+      } else if (!privateMessage && mentioned && !groupIgnoredDocuments.length) {
+        if (isSupportedDocumentSource(docCandidate) || filename || (contentType && !contentType.startsWith('image/'))) {
+          groupIgnoredDocuments.push({
+            url: 'group-unsupported://ignored',
+            ...(filename ? { filename } : {}),
+            ...(contentType ? { contentType } : {}),
           });
         }
       }
@@ -218,7 +227,10 @@ export function normalizeQQMessage(event: unknown, accountId: string, botId: str
     }
   }
   collectAttachments(data, false, 0);
-  if (!text.trim() && !imageSources.length && !documentSources.length && !quote) return undefined;
+  const effectiveDocuments = privateMessage
+    ? documentSources
+    : (!text.trim() && !imageSources.length && !quote ? groupIgnoredDocuments : []);
+  if (!text.trim() && !imageSources.length && !effectiveDocuments.length && !quote) return undefined;
   return {
     route: { channel: 'qq', accountId, roomId, roomType: privateMessage ? 'private' : 'group' },
     eventId: data.id,
@@ -230,7 +242,7 @@ export function normalizeQQMessage(event: unknown, accountId: string, botId: str
     ...(mentionedSenderIds.length ? { mentionedSenderIds } : {}),
     ...(quote ? { quote } : {}),
     ...(imageSources.length ? { imageSources } : {}),
-    ...(documentSources.length ? { documentSources } : {}),
+    ...(effectiveDocuments.length ? { documentSources: effectiveDocuments } : {}),
   };
 }
 

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 export const scopeFiles = {
   'codex-read': ['codex-read-e2e.test.mjs', 'codex-read-route.test.mjs', 'codex-read-adapter.test.mjs', 'codex-read-service.test.mjs'],
   coordinator: ['task-coordinator-p1.test.mjs', 'task-coordinator-p2.test.mjs', 'task-coordinator-p3.test.mjs', 'task-coordinator-p4.test.mjs', 'task-coordinator-p5.test.mjs', 'task-coordinator-p6.test.mjs', 'task-coordinator-operations.test.mjs', 'task-coordinator-upgrade.test.mjs'],
-  delegation: ['codex-service.test.mjs', 'delegation-diagnostics.test.mjs', 'publish-inbox.test.mjs', 'publisher-controller.test.mjs'],
+  delegation: ['delegation-diagnostics.test.mjs', 'publish-inbox.test.mjs', 'publisher-controller.test.mjs'],
   efficiency: ['search-concurrency.test.mjs', 'storage-efficiency.test.mjs'],
   trending: ['trending-content.test.mjs', 'trending-service.test.mjs'],
   ops: ['ops-status.test.mjs'],
