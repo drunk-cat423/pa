@@ -214,3 +214,34 @@ test('真实故障3条有效7条错参经Pi校验仅修复缺项，全量AI总�
   await tick(service);assert.equal(requests.length-callOffset,3);assert.equal(f.messages.length,finalCount);
   store=f.inspect();try{assert.equal(store.get(activeId).state,'failed');}finally{store.close();}
 });
+
+test('TrendingService Markdown 投递被拒绝时降级为纯文本重发并完成投递，uncertain 不重发',async t=>{
+  const attempts=[];
+  let mode='reject-md';
+  let beforeUncertain=0;
+  const f=fixture(t,{clock:at('08:51:00'),send:async message=>{
+    attempts.push(message);
+    if(mode==='reject-md'&&message.markdown)return {status:'rejected'};
+    if(mode==='uncertain'&&message.markdown&&attempts.length-beforeUncertain===1)return {status:'uncertain'};
+    return {status:'sent',externalMessageId:`trend-${attempts.length}`};
+  }});
+  const service=f.create();
+  await tick(service);
+  const mdCount=attempts.filter(m=>m.markdown===true).length;
+  const plainAttempts=attempts.filter(m=>m.plainText===true);
+  assert.ok(mdCount>=1);
+  assert.equal(plainAttempts.length,mdCount);
+  assert.doesNotMatch(plainAttempts.map(m=>m.text).join('\n'),/^#{1,6}\s/m);
+  const store=f.inspect();
+  try{assert.equal(store.get('2026-10-30').state,'delivered');}finally{store.close();}
+
+  // uncertain must not retry as plainText
+  beforeUncertain=attempts.length;
+  mode='uncertain';
+  f.clock=Date.parse('2026-10-31T08:51:00+08:00');
+  await tick(service);
+  assert.equal(attempts.length-beforeUncertain,1);
+  assert.equal(attempts.at(-1).markdown,true);
+  const store2=f.inspect();
+  try{assert.equal(store2.get('2026-10-31').state,'uncertain');}finally{store2.close();}
+});

@@ -49,7 +49,7 @@ test('readBriefingConfig 校验默认值、时间格式、用户白名单和 Tre
   const defaults = readConfig(baseEnv);
   assert.deepEqual(defaults.briefing, {
     enabled: false,
-    time: '08:30',
+    time: '09:00',
     userIds: [],
     includeTrending: true,
   });
@@ -422,7 +422,8 @@ test('BriefingService 定时投递、2小时补发窗口、空闲零写事务与
   assert.equal(sentMessages.length, 1);
   assert.equal(sentMessages[0].route.roomId, 'user-1');
   assert.equal(sentMessages[0].deliveryMode, 'active');
-  assert.equal(sentMessages[0].plainText, true);
+  assert.equal(sentMessages[0].markdown, true);
+  assert.equal(sentMessages[0].partIndex, 0);
   assert.equal(deliveredCallbacks.length, 1);
   assert.equal(deliveredCallbacks[0].externalId, 'msg-1');
   assert.equal(deliveredCallbacks[0].referenceIndex, 'ref-1');
@@ -682,4 +683,65 @@ test('BriefingService 优雅跳过缺失列与空表，且 ChannelHarness 定时
   const convRow = reader.db.prepare("SELECT c.id FROM conversations c JOIN rooms r ON r.id=c.room_id WHERE r.room_type='private' AND r.external_chat_id=?").get(dmRoute.roomId);
   const ctx = reader.autoMemory.conversationContext(String(convRow.id));
   assert.ok(ctx.messages.some(m => m.role === 'assistant' && m.text.startsWith('[每日晨报摘要]')));
+});
+
+test('BriefingService 定时推送复用分段 Markdown 与纯文本降级逻辑，不发送裸源码且不重试 uncertain', async t => {
+  const f = makeTempFixture(t);
+  const futureBase = Date.now() + 7 * 86_400_000;
+  const futureDay = new Date(futureBase + 8 * 3_600_000).toISOString().slice(0, 10);
+  const clock = bjMs(futureDay, '09:05:00');
+  const convStore = new ConversationStore(join(f.dir, 'pa.sqlite'));
+  f.track(() => convStore.close());
+  const dmConv = convStore.ensureConversation(channelConversationKey(dmRoute), '/dm.jsonl', dmRoute);
+  convStore.recordInbound(dmConv.id, '记录提醒', { eventId: 'ev-rem', senderId: dmRoute.roomId, modelInputText: '记录提醒' });
+  const dmMsg = convStore.externalMessage(dmConv.id, 'ev-rem');
+  for (let i = 0; i < 16; i++) {
+    convStore.workLedger.createReminder(dmConv.id, dmMsg.id, {
+      key: `rem-${i}`,
+      goal: `第${i + 1}项长提醒事项：` + '重要事项内容'.repeat(12),
+      remindAt: `${futureDay}T${String(9 + Math.floor(i / 2)).padStart(2, '0')}:30:00+08:00`,
+      timezone: 'Asia/Shanghai',
+    });
+  }
+
+  const attempts = [];
+  const config = {
+    cwd: f.dir,
+    dataDir: f.dir,
+    provider: 'offline',
+    model: 'offline',
+    apiKey: 'offline',
+    contextWindow: 32768,
+    maxOutputTokens: 2048,
+    timeoutMs: 2000,
+    briefing: { enabled: true, time: '09:00', userIds: ['user-1'], includeTrending: false },
+  };
+  const service = new BriefingService(
+    config,
+    [dmRoute],
+    () => [dmRoute],
+    async (_route, op) => op(),
+    async message => {
+      attempts.push(message);
+      if (message.markdown) return { status: 'rejected' };
+      return { status: 'sent', externalMessageId: `plain-${attempts.length}` };
+    },
+    error => { throw error; },
+    { now: () => clock },
+    () => true,
+  );
+  f.track(() => service.close());
+  service.prepare();
+  service.poll();
+  await service.wait();
+
+  const mdAttempts = attempts.filter(m => m.markdown === true);
+  const plainAttempts = attempts.filter(m => m.plainText === true);
+  assert.ok(mdAttempts.length >= 2, 'long briefing splits into multiple Markdown chunks');
+  assert.equal(plainAttempts.length, mdAttempts.length, 'each rejected Markdown part falls back once to plainText');
+  assert.ok(plainAttempts.every(m => Buffer.byteLength(m.text) <= 1500));
+  assert.doesNotMatch(plainAttempts.map(m => m.text).join('\n'), /^#{1,6}\s/m);
+  const store = new BriefingStore(join(f.dir, 'briefing.sqlite'));
+  f.track(() => store.close());
+  assert.equal(store.getScheduled(futureDay, briefingRouteKey(dmRoute))?.status, 'sent');
 });

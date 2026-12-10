@@ -85,12 +85,6 @@
       "reason": "web_search 本身不附搜索网址，但实际调用 web_fetch 抓取的网页即使同轮用过 web_search 也保留实际抓取来源及真实工具过程。"
     },
     {
-      "file": "test/codex-service.test.mjs",
-      "name": "旧 Codex 历史按本人读取封存状态，隐藏原命令输出和补丁",
-      "basis": "critical",
-      "reason": "避免原始命令或补丁被披露至 QQ，且不将历史状态当成继续执行的依据。"
-    },
-    {
       "file": "test/context-people.test.mjs",
       "name": "speaker swap incident keeps source speaker, original AI reply target, quote identities, and history labels",
       "basis": "incident",
@@ -602,9 +596,9 @@
     },
     {
       "file": "test/channel-async.test.mjs",
-      "name": "QQ 长回复先用满被动额度再转主动、Markdown 拒绝单段回退纯文本而不重试 uncertain、中途失败提示 /result",
+      "name": "QQ 长回复用满被动槽位后在末槽截断导流 /result、窗口过期最多1条 active、Markdown 拒绝清洗纯文本并用递增序号重发",
       "basis": "incident",
-      "reason": "避免超 5 段回复整批切换主动消息浪费被动额度，支持 Markdown rejected 单段回退纯文本并禁止重试 uncertain，中途失败提示 /result。"
+      "reason": "保护 QQ 月度 active 主动推送配额：末槽截断导流 /result、窗口过期最多发1条 active 引导，同时修复 Markdown 拒绝回退时反发裸源码且需递增 msg_seq 重试并禁止重试 uncertain。"
     },
     {
       "file": "test/channel-async.test.mjs",
@@ -827,6 +821,30 @@
       "name": "零待办时事件驱动休眠不空查，有回执仅按1小时清理，超长定时分段唤醒且kick立即调度",
       "basis": "critical",
       "reason": "消除提醒服务无待办时的每 30 秒空轮询空查 SQLite，并保障有回执时 1 小时间隔清理、超长提醒分段定时与写路径 kick 立即生效。"
+    },
+    {
+      "file": "test/channel-async.test.mjs",
+      "name": "ChannelHarness /help、NFKC空格容错、空正文@引用入队、超4000字提示、配置宽容与默认0步",
+      "basis": "user_issue",
+      "reason": "补齐私聊/群聊 /help 快捷指令、消除群聊空正文@引用及超4000字/误发文档静默吞消息、容错 NFKC 前导空格，并保持 PA_CODEX_SOCKET 宽容忽略与 PA_QQ_MAX_MODEL_CALLS=0 默认不限。"
+    },
+    {
+      "file": "test/briefing-service.test.mjs",
+      "name": "BriefingService 定时推送复用分段 Markdown 与纯文本降级逻辑，不发送裸源码且不重试 uncertain",
+      "basis": "incident",
+      "reason": "避免定时晨报单条超长裸 #/## 被平台拒绝，复用 splitMarkdown 分段与 toPlainText 降级重发，同时将默认晨报时间延后至 09:00 晚于 Trending。"
+    },
+    {
+      "file": "test/trending-service.test.mjs",
+      "name": "TrendingService Markdown 投递被拒绝时降级为纯文本重发并完成投递，uncertain 不重发",
+      "basis": "incident",
+      "reason": "防止 GitHub Trending 日报在平台拒绝 Markdown 格式时直接永久失败，自动降级为 toPlainText 纯文本补发，并严守 uncertain 不重试契约。"
+    },
+    {
+      "file": "test/channel-async.test.mjs",
+      "name": "ChannelHarness 接入 /research 与 /研究 快捷指令（零 LLM、#1 摘要与 file 报告投递）且不误伤 /researcher",
+      "basis": "user_issue",
+      "reason": "验证 ChannelHarness 接入 ResearchService.handleCommand 后支持零 LLM 查询/领文件且按被动序号有序发送、不误伤 /researcher。"
     }
   ]
 }

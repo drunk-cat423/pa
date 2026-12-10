@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { ChannelHarness, channelConversationKey } from '../dist/channel-harness.js';
+import { readConfig } from '../dist/config.js';
+import { readQQSettings } from '../dist/qq-config.js';
 import { ImageAssetError, ImageAssets } from '../dist/image-assets.js';
 import { MARKDOWN_CHUNK_BYTES, splitMarkdown } from '../dist/markdown-chunks.js';
 import { QQChannel } from '../dist/qq-channel.js';
@@ -296,34 +298,64 @@ test('splitMarkdown 保留 URL 完整性、优先按句末和空白断行并保�
   assert.ok(codeChunks[1].startsWith('```ts\n'));
 });
 
-test('QQ 长回复先用满被动额度再转主动、Markdown 拒绝单段回退纯文本而不重试 uncertain、中途失败提示 /result', async t => {
+test('QQ 长回复用满被动槽位后在末槽截断导流 /result、窗口过期最多1条 active、Markdown 拒绝清洗纯文本并用递增序号重发', async t => {
   const f = await fixture(t);
   f.config.contextWindow = 131072;
   const h = f.harness();
   const longAnswer = Array.from({ length: 7 }, (_, i) => `第${i + 1}段：` + '甲'.repeat(420)).join('\n');
   f.plans.set('split-quota', [{ answer: longAnswer }]);
   assert.equal(await h.handle(f.message('split-quota', '长回复测试')), 'sent');
-  assert.ok(f.sent.length >= 7);
-  const passiveParts = f.sent.slice(0, 5);
-  const activeParts = f.sent.slice(5);
-  assert.ok(passiveParts.every((part, idx) => part.deliveryMode === 'passive' && part.partIndex === idx && part.replyToMessageId === 'split-quota'));
-  assert.ok(activeParts.every(part => part.deliveryMode === 'active' && part.replyToMessageId === undefined));
-  assert.match(activeParts[0].text, /^回复 甲 · /);
-  assert.doesNotMatch(activeParts[1].text, /^回复 甲 · /);
+  assert.equal(f.sent.length, 5, 'must cap at 5 passive slots without spilling to active');
+  const passiveParts = f.sent.slice(0, 4);
+  const truncationNotice = f.sent[4];
+  assert.ok(passiveParts.every((part, idx) => part.deliveryMode === 'passive' && part.partIndex === idx && part.replyToMessageId === 'split-quota' && part.markdown === true));
+  assert.equal(truncationNotice.deliveryMode, 'passive');
+  assert.equal(truncationNotice.partIndex, 4);
+  assert.equal(truncationNotice.plainText, true);
+  assert.equal(truncationNotice.replyToMessageId, 'split-quota');
+  const resultCmdMatch = /\/result ([0-9a-f]{8}) 2/.exec(truncationNotice.text);
+  assert.ok(resultCmdMatch, `expected /result <id> 2 guide, got: ${truncationNotice.text}`);
+  assert.ok(f.sent.every(part => part.deliveryMode === 'passive'), 'no active quota consumed');
+
+  // Retrieve remaining chunks via /result <id> 2 (0 LLM calls, fits within passive slots)
+  const sentBeforeResult = f.sent.length;
+  const callsBeforeResult = f.totalCalls();
+  assert.equal(await h.handle(f.message('fetch-page-2', `  /result ${resultCmdMatch[1]} 2 `)), 'sent');
+  assert.equal(f.totalCalls(), callsBeforeResult);
+  const page2Sent = f.sent.slice(sentBeforeResult);
+  assert.ok(page2Sent.length >= 1 && page2Sent.length <= 5);
+  assert.ok(page2Sent.every(part => part.deliveryMode === 'passive'));
+  assert.match(page2Sent.map(p => p.text).join(''), /第5段[\s\S]*第7段/);
+
+  // Expired passive window (>300s) sends at most 1 short active guide with question summary + /result
+  const sentBeforeExpired = f.sent.length;
+  f.plans.set('expired-passive', [{ answer: '过期长回答：' + '乙'.repeat(1200) }]);
+  assert.equal(await h.handle(f.message('expired-passive', '这是超过300秒的问题摘要测试', {
+    sentAt: new Date(Date.now() - 310_000).toISOString(),
+  })), 'sent');
+  const expiredSent = f.sent.slice(sentBeforeExpired);
+  assert.equal(expiredSent.length, 1, 'expired passive window sends at most 1 active guide');
+  assert.equal(expiredSent[0].deliveryMode, 'active');
+  assert.equal(expiredSent[0].plainText, true);
+  assert.match(expiredSent[0].text, /^回复 甲 · /);
+  assert.match(expiredSent[0].text, /问题：这是超过300秒的问题摘要测试/);
+  assert.match(expiredSent[0].text, /\/result [0-9a-f]{8}/);
 
   const mdFallbackAttempts = [];
-  f.plans.set('md-reject', [{ answer: '**加粗回复**' }]);
+  f.plans.set('md-reject', [{ answer: '## 标题\n**加粗回复**' }]);
   f.send(async message => {
-    mdFallbackAttempts.push({ markdown: message.markdown, plainText: message.plainText, text: message.text });
+    mdFallbackAttempts.push({ markdown: message.markdown, plainText: message.plainText, text: message.text, partIndex: message.partIndex, deliveryMode: message.deliveryMode });
     if (message.markdown) return { status: 'rejected' };
     return { status: 'sent', externalMessageId: 'plain-ok' };
   });
   assert.equal(await h.handle(f.message('md-reject', 'Markdown回退测试')), 'sent');
   assert.equal(mdFallbackAttempts.length, 2);
   assert.equal(mdFallbackAttempts[0].markdown, true);
+  assert.equal(mdFallbackAttempts[0].partIndex, 0);
   assert.equal(mdFallbackAttempts[1].markdown, undefined);
   assert.equal(mdFallbackAttempts[1].plainText, true);
-  assert.equal(mdFallbackAttempts[1].text, '**加粗回复**');
+  assert.equal(mdFallbackAttempts[1].partIndex, 1, 'fallback uses incremented passive slot / msg_seq');
+  assert.equal(mdFallbackAttempts[1].text, '标题\n加粗回复', 'fallback must strip Markdown syntax via toPlainText');
 
   const uncertainAttempts = [];
   f.plans.set('mid-uncertain', [{ answer: '甲'.repeat(480) + '乙'.repeat(480) }]);
@@ -411,21 +443,28 @@ test('纯图消息图片失败仍发送错误回执，多图按最大3并发保�
     text: '/memory query', mentioned: false, sentAt: new Date().toISOString() }), 'sent');
   assert.equal(f.sent.length, sentBeforeControl + 1);
   assert.equal(f.sent.at(-1).replyToMessageId, 'fast-memory-other');
-  // Same-room control command waits cleanly for initializing/active LLM run without racing, then executes promptly once LLM ends (even during slow output).
-  const sameRoomControl = h.handle(f.message('fast-memory-same', '/memory query'));
-  // Also race a second control command immediately while slow-llm is still initializing/running, and verify strict per-room order.
-  slowGate.release();
-  assert.deepEqual(await Promise.all([slowPromise, sameRoomControl]), ['sent', 'sent']);
-  assert.equal(f.sent.at(-2).replyToMessageId, 'slow-llm');
+  // Same-room read-only control commands (/help, /memory query, /result) execute immediately WITHOUT waiting behind active LLM run!
+  assert.equal(await h.handle(f.message('fast-help-same', '  /help ')), 'sent');
+  assert.match(f.sent.at(-1).text, /可用快捷指令（群聊）/);
+  assert.equal(await h.handle(f.message('fast-memory-same', '/memory query')), 'sent');
   assert.equal(f.sent.at(-1).replyToMessageId, 'fast-memory-same');
 
-  // Fire slow chat and fast control back-to-back so the control task lands during the chat task's initialization window.
+  // Same-room mutating control command (/memory remember) still waits for active LLM run to finish.
+  const sameRoomWrite = h.handle(f.message('write-memory-same', '/memory remember room 群规第一条'));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(f.sent.some(item => item.replyToMessageId === 'write-memory-same'), false, 'mutating memory command waits for running LLM');
+  slowGate.release();
+  assert.deepEqual(await Promise.all([slowPromise, sameRoomWrite]), ['sent', 'sent']);
+  assert.equal(f.sent.at(-2).replyToMessageId, 'slow-llm');
+  assert.equal(f.sent.at(-1).replyToMessageId, 'write-memory-same');
+
+  // Fire slow chat and mutating control back-to-back so the control task lands during the chat task's initialization window.
   f.plans.set('race-slow', [{ answer: '先发慢回复' }]);
   const raceSlow = h.handle(f.message('race-slow', '竞态慢请求'));
-  const raceFast = h.handle(f.message('race-fast', '/memory query'));
-  assert.deepEqual(await Promise.all([raceSlow, raceFast]), ['sent', 'sent']);
+  const raceWrite = h.handle(f.message('race-write', '/memory remember room 竞态记忆'));
+  assert.deepEqual(await Promise.all([raceSlow, raceWrite]), ['sent', 'sent']);
   assert.equal(f.sent.at(-2).replyToMessageId, 'race-slow');
-  assert.equal(f.sent.at(-1).replyToMessageId, 'race-fast');
+  assert.equal(f.sent.at(-1).replyToMessageId, 'race-write');
 
   outputGate = slowOutputGate;
   f.plans.set('slow-output', [{ answer: '慢投递回复' }]);
@@ -441,6 +480,128 @@ test('纯图消息图片失败仍发送错误回执，多图按最大3并发保�
   } finally {
     slowGate.release();
     slowOutputGate.release();
+    await h.close();
+  }
+});
+
+test('ChannelHarness /help、NFKC空格容错、空正文@引用入队、超4000字提示、配置宽容与默认0步', async t => {
+  // 1. Config & QQ settings defaults
+  const qq = readQQSettings({ PA_QQ_APP_ID: '12345', PA_QQ_APP_SECRET: 'secret', PA_QQ_ALLOWED_USERS: 'u1' });
+  assert.equal(qq.maxCalls, 0);
+  const cfgWithLegacySocket = readConfig({
+    PA_PROVIDER: 'fixture',
+    PA_MODEL: 'fixture',
+    PA_API_KEY: 'k',
+    PA_CODEX_SOCKET: 'invalid-legacy-path-should-not-throw',
+  });
+  assert.equal(cfgWithLegacySocket.briefing.time, '09:00');
+  assert.equal('codex' in cfgWithLegacySocket, false);
+
+  const f = await fixture(t);
+  const privRoute = { channel: 'qq', accountId: 'bot', roomType: 'private', roomId: 'alice' };
+  const h = new ChannelHarness(f.config, [f.route, privRoute], {
+    send: async message => {
+      f.sent.push(message);
+      return { status: 'sent', externalMessageId: `ux-${f.sent.length}` };
+    },
+  }, 0);
+  try {
+  await h.start();
+  assert.equal(h.info().taskCoordinator, undefined, 'PA_TASK_COORDINATOR_ENABLED=false must not start coordinator');
+
+  // 2. /help & /帮助 distinguish private vs group and tolerate leading whitespace / NFKC
+  assert.equal(await h.handle({ route: privRoute, eventId: 'dm-help', senderId: 'alice', text: '　／help ', mentioned: false, sentAt: new Date().toISOString() }), 'sent');
+  assert.match(f.sent.at(-1).text, /可用快捷指令（私聊）/);
+  assert.match(f.sent.at(-1).text, /\/doc/);
+  assert.match(f.sent.at(-1).text, /\/briefing/);
+  assert.match(f.sent.at(-1).text, /\/research/);
+  assert.equal(await h.handle(f.message('grp-help', '  /帮助 ')), 'sent');
+  assert.match(f.sent.at(-1).text, /可用快捷指令（群聊）/);
+  assert.equal(f.totalCalls(), 0);
+
+  // 3. Group @Bot + quote with empty text is NOT ignored and enters LLM with quote context
+  f.plans.set('quote-only-at', [{ answer: '已结合引用消息回复。' }]);
+  assert.equal(await h.handle(f.message('quote-only-at', '   ', {
+    mentioned: true,
+    quote: { messageId: 'prev-1', inlineMessages: [{ text: '被群友引用的原始问题' }] },
+  })), 'sent');
+  assert.equal(f.totalCalls(), 1);
+  assert.match(JSON.stringify(f.requests[0].body), /被群友引用的原始问题/);
+
+  // 4. Over-4000-char text receives clear passive notice when mentioned/private, stays silent when unmentioned in group
+  assert.equal(await h.handle(f.message('too-long-unmentioned', '超'.repeat(4001), { mentioned: false })), 'ignored');
+  const sentBeforeTooLong = f.sent.length;
+  assert.equal(await h.handle(f.message('too-long-at', '超'.repeat(4001), { mentioned: true })), 'rejected');
+  assert.equal(f.sent.length, sentBeforeTooLong + 1);
+  assert.match(f.sent.at(-1).text, /超过 4000 字符限制/);
+  assert.equal(await h.handle(f.message('too-long-at', '超'.repeat(4001), { mentioned: true })), 'duplicate');
+  assert.equal(f.totalCalls(), 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test('ChannelHarness 接入 /research 与 /研究 快捷指令（零 LLM、#1 摘要与 file 报告投递）且不误伤 /researcher', async t => {
+  const f = await fixture(t);
+  f.config.research = { enabled: true, maxModelCalls: 4, maxToolCalls: 6, maxSearchCalls: 2 };
+  const privRoute = { channel: 'qq', accountId: 'bot', roomType: 'private', roomId: 'alice' };
+  const h = new ChannelHarness(f.config, [f.route, privRoute], {
+    send: async message => {
+      f.sent.push(message);
+      return { status: 'sent', externalMessageId: `res-${f.sent.length}` };
+    },
+  }, 0);
+  try {
+    await h.start();
+    // Seed a completed research task via ConversationStore for alice in privRoute
+    assert.equal(await h.handle({ route: privRoute, eventId: 'seed-msg', senderId: 'alice', text: '准备环境', mentioned: false, sentAt: new Date().toISOString() }), 'sent');
+    assert.equal(f.totalCalls(), 1);
+    const seedStore = new ConversationStore(join(f.config.dataDir, 'pa.sqlite'));
+    try {
+      const convId = seedStore.db.prepare("SELECT c.id FROM conversations c JOIN rooms r ON r.id=c.room_id WHERE r.room_type='private' AND r.external_chat_id='alice'").get().id;
+      const msgId = seedStore.externalMessage(String(convId), 'seed-msg').id;
+      const task = seedStore.research.create(String(convId), msgId, {
+        key: 'res-harness-1',
+        title: 'ChannelHarness 研究指令联调',
+        goal: '验证零 LLM 快捷指令联调',
+        urls: [],
+        requiresOriginal: false,
+      });
+      const claimed = seedStore.research.claim(task.id, f.config.research);
+      assert.ok(claimed);
+      seedStore.research.finish(task.id, claimed.attempt, {
+        status: 'completed',
+        title: 'ChannelHarness 研究指令联调',
+        abstract: '端到端联调摘要内容。',
+        keywords: ['research'],
+        markdown: '# 研究报告\n\n完整正文内容。',
+        plainText: '研究报告\n\n完整正文内容。',
+      });
+    } finally {
+      seedStore.close();
+    }
+
+    const callsBefore = f.totalCalls();
+    assert.equal(await h.handle({ route: privRoute, eventId: 'cmd-res-list', senderId: 'alice', text: '  /research list ', mentioned: false, sentAt: new Date().toISOString() }), 'sent');
+    assert.match(f.sent.at(-1).text, /#1 \[R[0-9a-f]{6}\].*ChannelHarness 研究指令联调/);
+
+    assert.equal(await h.handle({ route: privRoute, eventId: 'cmd-res-1', senderId: 'alice', text: '/研究 #1', mentioned: false, sentAt: new Date().toISOString() }), 'sent');
+    assert.match(f.sent.at(-1).text, /端到端联调摘要内容/);
+
+    const sentBeforeFile = f.sent.length;
+    assert.equal(await h.handle({ route: privRoute, eventId: 'cmd-res-file', senderId: 'alice', text: '/research file #1 md', mentioned: false, sentAt: new Date().toISOString() }), 'sent');
+    const fileBatch = f.sent.slice(sentBeforeFile);
+    assert.equal(fileBatch.length, 2, 'file upload + confirmation text sent in order without duplicate');
+    assert.equal(fileBatch[0].partIndex, 0);
+    assert.ok(fileBatch[0].file?.name.endsWith('.md'));
+    assert.equal(fileBatch[1].partIndex, 1);
+    assert.match(fileBatch[1].text, /已发送研究报告/);
+    assert.equal(f.totalCalls(), callsBefore, '/research commands must use 0 LLM calls');
+
+    // /researcher must NOT be intercepted as /research command
+    assert.equal(await h.handle({ route: privRoute, eventId: 'not-res-cmd', senderId: 'alice', text: '/researcher hello', mentioned: false, sentAt: new Date().toISOString() }), 'sent');
+    assert.equal(f.totalCalls(), callsBefore + 1);
+  } finally {
     await h.close();
   }
 });

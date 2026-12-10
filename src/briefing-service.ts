@@ -11,6 +11,8 @@ import {
   type BriefingStatus,
 } from './briefing-store.js';
 import { beijingDate, routeKey, safeMentionText } from './channel-utils.js';
+import { splitMarkdown } from './markdown-chunks.js';
+import { toPlainText } from './plain-text.js';
 import { tableColumns, tableExists, withReadOnlyDatabase } from './sqlite-utils.js';
 
 const DAY = 86_400_000;
@@ -602,7 +604,7 @@ export class BriefingService {
     private readonly mayRun: () => boolean = () => true,
   ) {
     this.now = deps.now ?? Date.now;
-    this.time = config.briefing?.time ?? '08:30';
+    this.time = config.briefing?.time ?? '09:00';
     this.userIds = config.briefing?.userIds ?? [];
     this.includeTrending = config.briefing?.includeTrending ?? true;
   }
@@ -765,25 +767,60 @@ export class BriefingService {
           }
           if (!this.allowedRoutes().some(allowed => routeKey(allowed) === key)) return;
           if (!store.beginSend(edition.id, sendAt)) return;
-          let result: DeliveryResult;
-          try {
-            result = await this.send({
-              route,
-              deliveryMode: 'active',
-              text: edition.text,
-              plainText: true,
-            });
-          } catch (error) {
-            if (this.persistenceFailure(error)) throw error;
-            result = { status: 'uncertain' };
+          const parts = splitMarkdown(edition.text);
+          let finalStatus: 'sent' | 'uncertain' | 'rejected' = parts.length ? 'sent' : 'rejected';
+          let externalId: string | undefined;
+          let referenceIndex: string | undefined;
+          for (const [partIndex, partText] of parts.entries()) {
+            if (!this.enabled()) {
+              finalStatus = 'uncertain';
+              break;
+            }
+            let result: DeliveryResult;
+            try {
+              result = await this.send({
+                route,
+                deliveryMode: 'active',
+                text: partText,
+                markdown: true,
+                partIndex,
+              });
+            } catch (error) {
+              if (this.persistenceFailure(error)) throw error;
+              result = { status: 'uncertain' };
+            }
+            if (result.status === 'rejected' && this.enabled()) {
+              const plain = toPlainText(partText);
+              const fallbackText = plain.trim() ? plain : partText;
+              try {
+                result = await this.send({
+                  route,
+                  deliveryMode: 'active',
+                  text: fallbackText,
+                  plainText: true,
+                  partIndex,
+                });
+              } catch (error) {
+                if (this.persistenceFailure(error)) throw error;
+                result = { status: 'uncertain' };
+              }
+            }
+            const partStatus = result.status === 'sent' && (!result.externalMessageId || !result.externalMessageId.trim())
+              ? 'uncertain'
+              : result.status;
+            if (partStatus !== 'sent') {
+              finalStatus = partStatus;
+              externalId = undefined;
+              referenceIndex = undefined;
+              break;
+            }
+            if (result.status === 'sent') {
+              externalId = result.externalMessageId;
+              referenceIndex = result.referenceIndex;
+            }
           }
-          const status = result.status === 'sent' && (!result.externalMessageId || !result.externalMessageId.trim())
-            ? 'uncertain'
-            : result.status;
-          const externalId = status === 'sent' && result.status === 'sent' ? result.externalMessageId : undefined;
-          const referenceIndex = status === 'sent' && result.status === 'sent' ? result.referenceIndex : undefined;
-          store.ackSend(edition.id, status, this.now(), externalId);
-          if (status === 'sent') {
+          store.ackSend(edition.id, finalStatus, this.now(), externalId);
+          if (finalStatus === 'sent') {
             try {
               await this.deps.onDelivered?.(route, edition.summaryText, externalId, referenceIndex);
             } catch {}

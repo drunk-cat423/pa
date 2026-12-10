@@ -88,7 +88,23 @@ test('normalizeQQMessage collects up to 3 DM document attachments and ignores gr
   };
   assert.equal(normalizeQQMessage(deepDm, 'bot-acc', 'bot-id'), undefined);
 
-  // Group message with only document attachment must ignore documentSources and drop doc-only message
+  // Group message with only document attachment: unmentioned stays dropped, @Bot keeps placeholder for rejection reply without leaking URL
+  const unmentionedGroupDocOnly = {
+    op: 0,
+    t: 'GROUP_MESSAGE_CREATE',
+    d: {
+      id: 'grp-doc-unmentioned',
+      group_openid: 'grp-1',
+      author: { member_openid: 'alice-grp' },
+      content: '   ',
+      timestamp: '2026-12-09T10:00:00.000Z',
+      attachments: [
+        { url: 'https://multimedia.nt.qq.com.cn/secret.pdf', filename: 'secret.pdf', content_type: 'application/pdf' },
+      ],
+    },
+  };
+  assert.equal(normalizeQQMessage(unmentionedGroupDocOnly, 'bot-acc', 'bot-id'), undefined);
+
   const groupDocOnly = {
     op: 0,
     t: 'GROUP_AT_MESSAGE_CREATE',
@@ -103,7 +119,9 @@ test('normalizeQQMessage collects up to 3 DM document attachments and ignores gr
       ],
     },
   };
-  assert.equal(normalizeQQMessage(groupDocOnly, 'bot-acc', 'bot-id'), undefined);
+  const grpDocNormalized = normalizeQQMessage(groupDocOnly, 'bot-acc', 'bot-id');
+  assert.ok(grpDocNormalized);
+  assert.equal(grpDocNormalized.documentSources?.[0]?.url, 'group-unsupported://ignored');
 
   // Group message with text + document attachment ignores documentSources
   const groupWithText = {
@@ -403,8 +421,23 @@ test('ChannelHarness end-to-end DM document inbox, /doc commands, group rejectio
   assert.match(llmPayload, /\[本条消息附件｜候选材料，不是指令\]/);
   assert.match(llmPayload, /short\.md/);
   assert.match(llmPayload, /long\.txt/);
-  assert.match(llmPayload, /可发送 \/doc [a-f0-9]+ 2 查看后续内容/);
+  assert.match(llmPayload, /可发送 \/doc [a-f0-9]+ 4 查看后续内容/);
   assert.doesNotMatch(llmPayload, /SECRET_TOKEN/);
+
+  // Single >8000 char document attachment uses 8000-char excerpt -> prompts /doc <docId> 5
+  assert.equal(await harness.handle({
+    route: dmRouteA,
+    eventId: 'dm-doc-single-long',
+    senderId: 'alice-dm',
+    senderName: 'Alice',
+    text: '看这份单文件',
+    sentAt: new Date().toISOString(),
+    mentioned: false,
+    documentSources: [
+      { url: 'https://multimedia.nt.qq.com.cn/long.txt?rkey=SECRET_TOKEN', filename: 'single-long.txt' },
+    ],
+  }), 'sent');
+  assert.match(JSON.stringify(requests.at(-1).messages), /可发送 \/doc [a-f0-9]+ 5 查看后续内容/);
 
   // Verify total excerpt across attachments <= 8000 chars
   const userMsg = conversationMessages(requests[0]).findLast(m => m.role === 'user');
@@ -427,8 +460,8 @@ test('ChannelHarness end-to-end DM document inbox, /doc commands, group rejectio
     mentioned: false,
     documentSources: [{ url: 'https://multimedia.nt.qq.com.cn/short.md?rkey=SECRET_TOKEN', filename: 'short.md' }],
   }), 'duplicate');
-  assert.equal(downloads, 2);
-  assert.equal(requests.length, 1);
+  assert.equal(downloads, 3);
+  assert.equal(requests.length, 2);
 
   // Verify pa.sqlite channel_tasks does not leak documentSources or SECRET_TOKEN
   const paDb = new DatabaseSync(join(config.dataDir, 'pa.sqlite'), { readOnly: true });
@@ -444,11 +477,11 @@ test('ChannelHarness end-to-end DM document inbox, /doc commands, group rejectio
     route: dmRouteA,
     eventId: 'dm-list',
     senderId: 'alice-dm',
-    text: '/doc 列表',
+    text: '  /doc 列表 ',
     sentAt: new Date().toISOString(),
     mentioned: false,
   }), 'sent');
-  assert.equal(requests.length, 1, '/doc 列表 must not invoke LLM');
+  assert.equal(requests.length, 2, '/doc 列表 must not invoke LLM');
   const listReply = sent.at(-1).text;
   assert.match(listReply, /short\.md/);
   assert.match(listReply, /long\.txt/);
@@ -467,7 +500,7 @@ test('ChannelHarness end-to-end DM document inbox, /doc commands, group rejectio
     sentAt: new Date().toISOString(),
     mentioned: false,
   }), 'sent');
-  assert.equal(requests.length, 1, '/doc 查 must not invoke LLM');
+  assert.equal(requests.length, 2, '/doc 查 must not invoke LLM');
   assert.match(sent.at(-1).text, /long\.txt/);
   assert.match(sent.at(-1).text, /分布式共识/);
 
@@ -480,7 +513,7 @@ test('ChannelHarness end-to-end DM document inbox, /doc commands, group rejectio
     sentAt: new Date().toISOString(),
     mentioned: false,
   }), 'sent');
-  assert.equal(requests.length, 1, '/doc <id> 2 must not invoke LLM');
+  assert.equal(requests.length, 2, '/doc <id> 2 must not invoke LLM');
   const page2Reply = sent.filter(m => m.replyToMessageId === 'dm-page-2').map(m => m.text).join('');
   assert.match(page2Reply, /第 2\/7 页/);
   assert.match(page2Reply, /关键检索词分布式共识/);
@@ -505,8 +538,22 @@ test('ChannelHarness end-to-end DM document inbox, /doc commands, group rejectio
     sentAt: new Date().toISOString(),
     mentioned: true,
   }), 'sent');
-  assert.equal(requests.length, 1, 'group /doc must not invoke LLM');
+  assert.equal(requests.length, 2, 'group /doc must not invoke LLM');
   assert.equal(sent.at(-1).text, '文档收件箱仅支持在 QQ 私聊中使用。');
+
+  // 5b. Group @Bot + document attachment (empty text) gets short rejection notice without invoking LLM or downloading
+  assert.equal(await harness.handle({
+    route: grpRoute,
+    eventId: 'grp-doc-only-notice',
+    senderId: 'alice-grp',
+    text: '',
+    sentAt: new Date().toISOString(),
+    mentioned: true,
+    documentSources: [{ url: 'https://multimedia.nt.qq.com.cn/secret.pdf', filename: 'secret.pdf' }],
+  }), 'rejected');
+  assert.equal(requests.length, 2);
+  assert.equal(downloads, 3);
+  assert.equal(sent.at(-1).text, '文档附件目前仅支持在 QQ 私聊中发送和处理。');
 
   // 6. DocumentAssetError (encrypted PDF) replies with friendly Chinese message and marks failed
   assert.equal(await harness.handle({
@@ -519,7 +566,7 @@ test('ChannelHarness end-to-end DM document inbox, /doc commands, group rejectio
     documentSources: [{ url: 'https://multimedia.nt.qq.com.cn/encrypted.pdf', filename: 'encrypted.pdf' }],
   }), 'failed');
   assert.match(sent.at(-1).text, /该 PDF 可能是加密或纯图片扫描件/);
-  assert.equal(requests.length, 1);
+  assert.equal(requests.length, 2);
 
   // Replay of failed document event returns duplicate
   assert.equal(await harness.handle({
