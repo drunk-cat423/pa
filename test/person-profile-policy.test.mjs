@@ -243,8 +243,8 @@ test('本地审阅去除已确认任务问句污染，旧画像与原文保留�
     assert.equal(f.inspect(db=>db.prepare('SELECT count(*) n FROM person_profile_revision_sources WHERE person_id=? AND revision=? AND fact_index=1 AND message_id=?')
       .get(personId,before.baseVersion+1,confirmation.existingMessageId)).n,1,'rewording keeps supplementary confirmation chronology');
     assert.throws(() => f.store.autoMemory.reviewProfile(personId, before.baseVersion, [0]), /版本冲突/);
-    f.store.autoMemory.reserveMaterialsIfDue(f.room.id, 1000);
-    assert.ok(f.store.autoMemory.reserveMaterialsIfDue(f.room.id, 601000));
+    f.store.autoMemory.reserveMaterialsIfDue(f.room.id, 1000, { minMessages: 1 });
+    assert.ok(f.store.autoMemory.reserveMaterialsIfDue(f.room.id, 601000, { minMessages: 1 }));
     assert.throws(() => f.store.autoMemory.reviewProfile(personId, before.baseVersion + 1, [0]), /资料任务/);
     const queued = f.store.autoMemory.claimNext(f.room.id, { owner: 'review-recovery', leaseMs: 60000, pipeline: 'materials' });
     f.store.autoMemory.fail(queued.id, queued.leaseToken, 'model_request test failure');

@@ -21,7 +21,7 @@ function fixture(t) {
   t.after(async()=>{await Promise.all(workers.map(worker=>worker.close()));store.close();rmSync(dir,{recursive:true,force:true});});
   return {a,b,path,get store(){return store;},
     inbound(room,text){const eventId=String(++sequence);store.recordInbound(room.id,text,{eventId,senderId:'alice',modelInputText:text});return store.externalMessage(room.id,eventId).id;},
-    reserve(room){const now=Date.now();store.autoMemory.reserveMaterialsIfDue(room.id,now);return store.autoMemory.reserveMaterialsIfDue(room.id,now+600001);},
+    reserve(room){const now=Date.now();const policy={minMessages:1};store.autoMemory.reserveMaterialsIfDue(room.id,now,policy);return store.autoMemory.reserveMaterialsIfDue(room.id,now+600001,policy);},
     claim(room,pipeline){return store.autoMemory.claimNext(room.id,{owner:'fixture',leaseMs:60000,pipeline});},
     restart(){store.close();store=new ConversationStore(path);},
     inspect(fn){const db=new DatabaseSync(path);try{return fn(db);}finally{db.close();}},

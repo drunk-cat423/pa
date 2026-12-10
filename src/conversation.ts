@@ -89,11 +89,15 @@ const MEMORY_PREFIX = '以下 JSON 是已保存的候选背景数据：\n';
 const SELF_PREFIX = '以下 JSON 是全局AI交流设定：\n';
 const PLAIN_TEXT_GUIDANCE = '输出格式要求：plain_text。用可直接阅读的纯文本回复，不使用 Markdown 标题、加粗、斜体、链接标记、表格或代码围栏；可使用自然段、编号和换行。代码内容、URL、数学符号和标识符需完整保留。';
 
-function memoryContext(memories: MemoryRecord[], channel = false): { content?: string; refs: MemoryRef[] } {
+export function memoryInjectionBudget(contextWindow: number): number {
+  return Math.min(Math.floor(contextWindow * 0.25), Math.min(64000, Math.max(10000, Math.floor(contextWindow * 0.08))));
+}
+
+function memoryContext(memories: MemoryRecord[], channel = false, maxBytes = 8000): { content?: string; refs: MemoryRef[] } {
   const selected: Pick<MemoryRecord, 'id' | 'revision' | 'kind' | 'content'>[] = [];
   for (const memory of memories.slice(0, 8)) {
     const item = { id: memory.id, revision: memory.revision, kind: memory.kind, content: memory.content };
-    if ((MEMORY_PREFIX + JSON.stringify([...selected, item])).length <= 8000) selected.push(item);
+    if (Buffer.byteLength(MEMORY_PREFIX + JSON.stringify([...selected, item]), 'utf8') <= maxBytes) selected.push(item);
   }
   // Internal IDs, profile inventories and revisions are management data only.
   const visible = channel ? selected.map(({ kind, content }) => ({ kind, content })) : selected;
@@ -150,18 +154,6 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
     // No recovered reply has confirmed delivery. Never resend it on restart.
     persist(() => openedStore.markPendingUncertain(conversation.id));
     persist(() => openedStore.recoverChannelTasks(conversation.id));
-    function applyContextReset(): void {
-      const state = persist(() => openedStore.contextState(conversation.id));
-      if (!state.required) return;
-      // The current in-memory projection can be rebuilt from the SQLite state.
-      persist(() => runtime.resetContext());
-      persist(() => openedStore.ackContextReset(conversation.id, state.generation));
-      if (persist(() => openedStore.contextState(conversation.id)).required) {
-        broken = true;
-        throw new PersistenceError('记忆在上下文重置期间发生变化，请关闭并重新打开会话。');
-      }
-    }
-    applyContextReset();
     const background = new BackgroundMemory(config, openedStore.autoMemory, conversation.id, options.memoryProvider, undefined, options.backgroundAllowed);
     const imageAssets = new ImageAssets(config);
     background.start();
@@ -188,7 +180,6 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
       },
       contextHistory(limit = 30, senderId, beforeMessageId) {
         usable();
-        persist(() => openedStore.refreshExpiredContext(conversation.id));
         return persist(() => openedStore.contextMessages(conversation.id, limit, senderId, beforeMessageId));
       },
       findActor(senderId) {
@@ -291,8 +282,6 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
             external = { ...external, existingMessageId: source.id };
             background.start();
           }
-          persist(() => openedStore.refreshExpiredContext(conversation.id));
-          applyContextReset();
           if (external) {
             isolated = await openConversation(config, `${conversationKey}:task:${external.existingMessageId}`, { enableSearch: true, enableTaskCoordinator: Boolean(options.taskToolContext), contextCalibrationScope: conversationKey });
             taskRuntimes.add(isolated);
@@ -350,7 +339,8 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
           let recalled: { content?: string; refs: MemoryRef[] };
           let conversationContext: string | undefined;
           let imageProjections: ImageProjection[] = [];
-          let topics = await abortable(background.retrieve(text, controller.signal), controller.signal);
+          const activeContextIds = () => persist(() => openedStore.autoMemory.activeContextMessageIds(conversation.id, inputExternal?.existingMessageId));
+          let topics = await abortable(background.retrieve(text, controller.signal, { excludeMessageIds: activeContextIds() }), controller.signal);
           const buildMemories = () => {
             const mentions = (inputExternal?.mentionedSenderIds ?? []).flatMap(sender => {
               const id = openedStore.findActor(conversation.id, sender);
@@ -367,7 +357,7 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
                 sourceRange?: { startOrdinal: number; endOrdinal: number };
                 facts?: {personId:string;content:string;sourceType:string;messageIds:string[]}[] }[] } = {
               roomMemories: [], profiles: [], topicRetrieval: topics.status, topics: [] };
-            const cap = Math.max(0, Math.min(10000, Math.floor(runtime.contextWindow * 0.25)) - Buffer.byteLength(MEMORY_PREFIX));
+            const cap = Math.max(0, memoryInjectionBudget(runtime.contextWindow) - Buffer.byteLength(MEMORY_PREFIX));
             const fits = () => Buffer.byteLength(JSON.stringify(payload), 'utf8') <= cap;
             const labeledFact = (record: SharedFactContext) => ({...record,
               sourceSpeaker:record.sourceSpeaker?labeledPerson(record.sourceSpeaker):null,
@@ -403,13 +393,15 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
               payload.roomMemories.push(labeledFact(record));
               if (!fits()) payload.roomMemories.pop(); else usedRoom.push(record);
             }
+            const snapshot = persist(() => openedStore.autoMemory.conversationContext(conversation.id, inputExternal?.existingMessageId));
+            const activeTopicSources = new Set(snapshot.messages.map(message => message.id));
             for (const topic of topics.topics) {
+              if (openedStore.autoMemory.topicInActiveContext(topic, activeTopicSources)) continue;
               payload.topics.push({ summary: topic.summary, sourceMessageIds: topic.messageIds,
                 ...(topic.sourceRange ? { sourceRange: topic.sourceRange } : {}),
                 ...(topic.facts?.length ? {facts:topic.facts.map(labeledPerson)} : {}) });
               if (!fits()) payload.topics.pop();
             }
-            const snapshot = persist(() => openedStore.autoMemory.conversationContext(conversation.id, inputExternal?.existingMessageId));
             imageProjections = [];
             const seenImages = new Set<string>();
             const addImages = (images: import('./image-context.js').MessageImage[], content: ImageContent[]) => {
@@ -466,7 +458,7 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
               const query = [...text].length <= 1000 ? text : undefined;
               let memories = persist(() => openedStore.queryMemories(conversation.id, query, 8), text);
               if (!memories.length) memories = persist(() => openedStore.queryMemories(conversation.id, undefined, 8));
-              return memoryContext(memories);
+              return memoryContext(memories, false, memoryInjectionBudget(runtime.contextWindow));
             }
             return { content: MEMORY_PREFIX + JSON.stringify(payload), refs: usedRoom.map(record => ({ id: record.id, revision: record.revision })) };
           };
@@ -501,7 +493,7 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
               background.start('capacity', inputExternal?.existingMessageId);
               try { await abortable(background.wait(completed, Math.max(1, deadline - Date.now()), 'compression'), controller.signal); }
               catch { throw new RequestError('上下文已满且后台整理未完成，请检查记忆任务状态。', 'error'); }
-              topics = await abortable(background.retrieve(text, controller.signal), controller.signal);
+              topics = await abortable(background.retrieve(text, controller.signal, { excludeMessageIds: activeContextIds() }), controller.signal);
               recalled = build();
               estimate = runtime.estimate(modelInput, recalled.content, { channel: Boolean(inputExternal),
                 imageProjections,

@@ -767,6 +767,30 @@
       "name": "无上限搜索并发仍受4并发槽排队和取消控制，且跳过账本目录与锁写入",
       "basis": "critical",
       "reason": "线上默认无限额搜索跳过冗余文件锁与预算账本后仍须维持4并发槽限流与取消语义，避免并发失控或产生冗余锁争用。"
+    },
+    {
+      "file": "test/memory-1m-and-profile-dedup.test.mjs",
+      "name": "writeProfile 零变更跳过：materialsProtocol=3 无实质变更且无归档/丢弃 pending 时不新增版本或来源行",
+      "basis": "incident",
+      "reason": "线上出现 6 人画像写出 537 版本与 32,782 条来源行的二次方膨胀，零实质变更且无待归档/丢弃 pending 时必须跳过版本写入与来源复制。"
+    },
+    {
+      "file": "test/memory-1m-and-profile-dedup.test.mjs",
+      "name": "后台资料整理门槛：单条短消息不触发10m/30m批处理，达4条/200字/pending/4h兜底或自定义策略才触发",
+      "basis": "incident",
+      "reason": "避免单条无 pending 的短闲聊在 10 分钟空闲后触发高开销 LLM 资料批处理，保持 pending 与 4h 兜底正常触发并支持测试注入自定义策略。"
+    },
+    {
+      "file": "test/memory-1m-and-profile-dedup.test.mjs",
+      "name": "AI自我画像调度与提示词一致性：messages模式不附带selfProfile且不诱导闲聊提取updates",
+      "basis": "critical",
+      "reason": "消除后台消息提取指令与 self 组件仅按 pending 调度的契约冲突，保证 AI 设定统一通过前台 save_memory 入队后后台归档。"
+    },
+    {
+      "file": "test/memory-1m-and-profile-dedup.test.mjs",
+      "name": "1M 64KB记忆注入预算、活跃历史Topic去重与searchTopics噪声收口",
+      "basis": "incident",
+      "reason": "适配 1M 大窗口放宽 10KB 记忆上限至自适应 64KB，排除已完整存在于未压缩活跃上下文中的重复 Topic，并对无意义噪声查询做合理收口。"
     }
   ]
 }

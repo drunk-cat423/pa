@@ -116,8 +116,8 @@ test('真实@从渠道首次入库保留到重启后的资料快照，文本伪@
   const store=new ConversationStore(join(f.config.dataDir,'pa.sqlite'));
   try {
     const room=f.inspect(db=>db.prepare('SELECT conversation_id FROM messages WHERE external_event_id=?').get('real-mention').conversation_id);
-    const now=Date.now();store.autoMemory.reserveMaterialsIfDue(room,now);
-    assert.ok(store.autoMemory.reserveMaterialsIfDue(room,now+600001));
+    const now=Date.now();store.autoMemory.reserveMaterialsIfDue(room,now,{minMessages:1});
+    assert.ok(store.autoMemory.reserveMaterialsIfDue(room,now+600001,{minMessages:1}));
     const job=store.autoMemory.claimNext(room,{pipeline:'materials',owner:'mention-check',leaseMs:30000});
     const input=store.autoMemory.taskInput(job);
     const source=store.externalMessage(room,'real-mention').id,plain=store.externalMessage(room,'text-mention').id;

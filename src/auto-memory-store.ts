@@ -3,11 +3,11 @@ import type { DatabaseSync } from 'node:sqlite';
 import { MemoryError, type PrimaryPerson } from './memory-types.js';
 import type { AutoMemoryJob, AutoMemoryMessage, AutoMemoryPipeline, AutoMemoryReason, AutoMemoryTaskInput, MaterialBackfillBatch, MaterialBackfillLimits, MaterialBackfillPlan, MaterialBackfillRun, PersonProfile, PersonProfilePending, ProfileFact, SummaryCorrections, TopicRecord, ValidatedExtract } from './auto-memory-types.js';
 import { SelfProfileStore } from './self-profile-store.js';
-import { memoryWords } from './memory-text.js';
+import { memoryWords, rawMemoryWords, STOP_WORDS } from './memory-text.js';
 import { assertProfileCapacity, profileCapacity } from './profile-limits.js';
 import { assertProfileEvidenceStrength, assertLiveProfileProtocol, assertProfileProtocol, validateProfilePendingResults } from './profile-pending.js';
 import { assertMemorySourceRange, assertProcessedRanges, COMPACT_TOPIC_LIMITS } from './memory-work.js';
-import { MEMORY_IDLE_MS, MEMORY_MAX_WAIT_MS, memoryScheduleDue, noteMemoryContent } from './memory-schedule.js';
+import { memoryScheduleDue, memoryScheduleNextAt, noteMemoryContent, type MemoryScheduleActivity, type MemorySchedulePolicy } from './memory-schedule.js';
 import { inferPersonProfileEvidence, resolveProfileSubject, type ProfileSubjectCandidate, type ProfileSubjectEvidence } from './profile-attribution.js';
 import { validateProfileUpdates } from './profile-updates.js';
 import { materialProfileSources } from './material-profile-wire.js';
@@ -447,7 +447,32 @@ export class AutoMemoryStore {
       AND NOT EXISTS(SELECT 1 FROM auto_memory_job_retirements r WHERE r.job_id=j.id)
       AND NOT EXISTS(SELECT 1 FROM auto_memory_legacy_isolations i WHERE i.job_id=j.id) LIMIT 1`).get(conversationId));
   }
-  nextWakeDelayMs(conversationId: string, now = Date.now()): number {
+  private materialActivity(conversationId: string): MemoryScheduleActivity {
+    const hasPending = Boolean(
+      this.db.prepare(`SELECT 1 FROM person_profile_pending p JOIN messages m ON m.id=p.source_message_id
+        LEFT JOIN auto_memory_material_observed_pending o ON o.kind='person' AND o.pending_id=p.id
+        LEFT JOIN auto_memory_material_legacy_messages l ON l.message_id=p.source_message_id AND l.disposition='isolated'
+        WHERE m.conversation_id=? AND p.archived_revision IS NULL AND p.purpose='profile'
+          AND l.message_id IS NULL AND COALESCE(o.blocked,0)=0
+          AND (o.assigned_job_id IS NULL OR EXISTS(SELECT 1 FROM auto_memory_jobs j WHERE j.id=o.assigned_job_id AND j.status='done'))
+        LIMIT 1`).get(conversationId)
+      || this.db.prepare(`SELECT 1 FROM self_profile_pending p JOIN messages m ON m.id=p.source_message_id
+        LEFT JOIN auto_memory_material_observed_pending o ON o.kind='self' AND o.pending_id=p.id
+        LEFT JOIN auto_memory_material_legacy_messages l ON l.message_id=p.source_message_id AND l.disposition='isolated'
+        WHERE m.conversation_id=? AND p.archived_revision IS NULL
+          AND NOT EXISTS(SELECT 1 FROM self_profile_reclassifications r WHERE r.pending_id=p.id)
+          AND l.message_id IS NULL AND COALESCE(o.blocked,0)=0
+          AND (o.assigned_job_id IS NULL OR EXISTS(SELECT 1 FROM auto_memory_jobs j WHERE j.id=o.assigned_job_id AND j.status='done'))
+        LIMIT 1`).get(conversationId),
+    );
+    if (hasPending) return { hasPending: true, messageCount: 0, charCount: 0 };
+    const stats = this.db.prepare(`SELECT COUNT(*) AS msg_count, COALESCE(SUM(length(m.text)),0) AS char_count
+      FROM messages m WHERE m.conversation_id=? AND m.role='user' AND m.message_kind='chat'
+      AND NOT EXISTS(SELECT 1 FROM auto_memory_material_legacy_messages l WHERE l.message_id=m.id)
+      AND NOT EXISTS(SELECT 1 FROM auto_memory_material_job_messages jm WHERE jm.message_id=m.id)`).get(conversationId);
+    return { hasPending: false, messageCount: Number(stats?.msg_count ?? 0), charCount: Number(stats?.char_count ?? 0) };
+  }
+  nextWakeDelayMs(conversationId: string, now = Date.now(), schedule?: MemorySchedulePolicy): number {
     let earliest: number | undefined;
     const consider = (candidate: unknown) => {
       if (candidate == null) return;
@@ -456,7 +481,8 @@ export class AutoMemoryStore {
     };
     const mat = this.db.prepare('SELECT first_content_at,last_content_at FROM auto_memory_material_state WHERE conversation_id=?').get(conversationId);
     if (mat?.first_content_at != null && mat.last_content_at != null) {
-      consider(Math.min(Number(mat.last_content_at) + MEMORY_IDLE_MS, Number(mat.first_content_at) + MEMORY_MAX_WAIT_MS));
+      const window = { firstContentAt: Number(mat.first_content_at), lastContentAt: Number(mat.last_content_at) };
+      consider(memoryScheduleNextAt(window, this.materialActivity(conversationId), schedule));
     }
     const rec = this.db.prepare(`SELECT MIN(r.due_at) AS due_at FROM auto_memory_recoveries r JOIN auto_memory_jobs j ON j.id=r.failed_job_id
       WHERE j.conversation_id=? AND r.replacement_job_id IS NULL AND r.attempt<3
@@ -470,14 +496,15 @@ export class AutoMemoryStore {
     consider(run?.lease_until);
     return earliest === undefined ? 30_000 : Math.max(50, Math.min(30_000, earliest - now));
   }
-  reserveMaterialsIfDue(conversationId:string,now=Date.now()): AutoMemoryJob | undefined {
+  reserveMaterialsIfDue(conversationId:string,now=Date.now(),schedule?:MemorySchedulePolicy): AutoMemoryJob | undefined {
     // Validate even empty polls; invalid clocks cannot become persisted schedule state.
     noteMemoryContent(undefined,now);
     const existingState=this.db.prepare('SELECT observed_seq,first_content_at,last_content_at FROM auto_memory_material_state WHERE conversation_id=?').get(conversationId);
     if(existingState) {
       const highest=Number(this.db.prepare('SELECT COALESCE(MAX(ingest_seq),0) AS seq FROM messages WHERE conversation_id=?').get(conversationId)!.seq);
       const window=existingState.first_content_at==null?undefined:{firstContentAt:Number(existingState.first_content_at),lastContentAt:Number(existingState.last_content_at)};
-      const reason=memoryScheduleDue(window,now);
+      const idleReady=Boolean(window&&memoryScheduleDue(window,now,undefined,schedule));
+      const reason=idleReady?memoryScheduleDue(window,now,this.materialActivity(conversationId),schedule):undefined;
       if(highest===Number(existingState.observed_seq)&&!reason&&!this.hasUnobservedMaterialPending(conversationId)) return undefined;
     }
     return this.atomic(()=>{
@@ -502,7 +529,7 @@ export class AutoMemoryStore {
         this.db.prepare('UPDATE auto_memory_material_state SET observed_seq=?,first_content_at=?,last_content_at=? WHERE conversation_id=?')
           .run(highest,window?.firstContentAt??null,window?.lastContentAt??null,conversationId);
       }
-      const reason=memoryScheduleDue(window,now);
+      const reason=memoryScheduleDue(window,now,this.materialActivity(conversationId),schedule);
       if(!reason) return undefined;
       // Membership, rather than a max end_seq, owns coverage. Late delivered AI messages
       // therefore remain eligible even when their ingest sequence is below reserved_seq.
@@ -1095,6 +1122,14 @@ export class AutoMemoryStore {
         // Validate the deduplicated final result, not just each model chunk.
         const normalizedFacts=mergeProfileFacts(profile.facts);
         assertProfileCapacity({...profile,facts:normalizedFacts});
+        const previousRow=this.db.prepare('SELECT facts_json FROM person_profile_revisions WHERE person_id=? AND revision=?')
+          .get(profile.personId,profile.baseVersion);
+        const previousFacts=previousRow?mergeProfileFacts(parseFrozen<ProfileFact[]>(previousRow.facts_json)):[];
+        const hasFactChanges=normalizedFacts.length!==previousFacts.length
+          ||normalizedFacts.some((fact,index)=>!sameFact(fact,previousFacts[index]!)||(fact.field??null)!==(previousFacts[index]!.field??null));
+        const hasPendingMutation=pendingResults.some(result=>result.status!=='deferred');
+        const hasSubjectUpdates=(profile.updates??[]).some(update=>update.evidence.length>0);
+        if(!hasFactChanges&&!hasPendingMutation&&!hasSubjectUpdates) continue;
         this.writeProfile(profile,jobId);
         if(input.materialsProtocol===3) {
           // Pure baseline consolidation changes wording, but keeps the baseline's
@@ -1517,25 +1552,29 @@ export class AutoMemoryStore {
   contextAfterCheckpoint(conversationId:string,excludeMessageId?:string): AutoMemoryMessage[] {
     return this.conversationContext(conversationId,excludeMessageId).messages;
   }
+  private activeContextRows(conversationId: string, beforeMessageId?: string) {
+    const state=this.contextState(conversationId),boundary=this.contextBoundary(conversationId,beforeMessageId);
+    // If a caller asks for an older boundary than the committed summary, the
+    // complete raw prefix is the only valid projection for that boundary.
+    const canUseSummary=boundary===undefined||Number(state.cursor)<boundary;
+    const cursor=canUseSummary?Number(state.cursor):0;
+    const deferred=this.deferredContextIds(conversationId);
+    const rows=this.db.prepare(`SELECT message_id,seq FROM conversation_context_messages WHERE conversation_id=?
+      AND seq>? AND seq<? ORDER BY seq`).all(conversationId,cursor,boundary??Number.MAX_SAFE_INTEGER);
+    // Query deferred old sources by primary key, rather than scanning the
+    // already summarized prefix. Newer deferred sources are already in rows.
+    if(deferred.size&&cursor>0) rows.push(...this.db.prepare(`SELECT message_id,seq FROM conversation_context_messages
+      WHERE message_id IN (SELECT value FROM json_each(?)) AND conversation_id=? AND seq<=? AND seq<?`)
+      .all(JSON.stringify([...deferred]),conversationId,cursor,boundary??Number.MAX_SAFE_INTEGER));
+    rows.sort((a,b)=>Number(a.seq)-Number(b.seq));
+    return {state,canUseSummary,cursor,rows};
+  }
   conversationContext(conversationId:string,beforeMessageId?:string): {
     summary?:string; checkpoint:number; summaryCursor:number; summaryVersion:number;
     messages:AutoMemoryMessage[]; deferredRanges?:{startSeq:number;endSeq:number}[];
   } {
     return this.atomic(()=>{
-      const state=this.contextState(conversationId),boundary=this.contextBoundary(conversationId,beforeMessageId);
-      // If a caller asks for an older boundary than the committed summary, the
-      // complete raw prefix is the only valid projection for that boundary.
-      const canUseSummary=boundary===undefined||Number(state.cursor)<boundary;
-      const cursor=canUseSummary?Number(state.cursor):0;
-      const deferred=this.deferredContextIds(conversationId);
-      const rows=this.db.prepare(`SELECT message_id,seq FROM conversation_context_messages WHERE conversation_id=?
-        AND seq>? AND seq<? ORDER BY seq`).all(conversationId,cursor,boundary??Number.MAX_SAFE_INTEGER);
-      // Query deferred old sources by primary key, rather than scanning the
-      // already summarized prefix. Newer deferred sources are already in rows.
-      if(deferred.size&&cursor>0) rows.push(...this.db.prepare(`SELECT message_id,seq FROM conversation_context_messages
-        WHERE message_id IN (SELECT value FROM json_each(?)) AND conversation_id=? AND seq<=? AND seq<?`)
-        .all(JSON.stringify([...deferred]),conversationId,cursor,boundary??Number.MAX_SAFE_INTEGER));
-      rows.sort((a,b)=>Number(a.seq)-Number(b.seq));
+      const {state,canUseSummary,cursor,rows}=this.activeContextRows(conversationId,beforeMessageId);
       const ranges=this.deferredRanges(conversationId);
       return {checkpoint:canUseSummary?Number(state.completed_seq):0,summaryCursor:cursor,summaryVersion:canUseSummary?Number(state.revision):0,
         ...(canUseSummary&&state.summary!=null?{summary:String(state.summary)}:{}),
@@ -1556,18 +1595,55 @@ export class AutoMemoryStore {
       WHERE jm.job_id=? AND jm.ordinal BETWEEN ? AND ? AND jm.message_id IN (SELECT value FROM json_each(?)) LIMIT 1`)
       .get(topic.jobId, topic.sourceRange.startOrdinal, topic.sourceRange.endOrdinal, JSON.stringify(messageIds)));
   }
-  searchTopics(conversationId: string, query: { text: string; limit?: number }):
+  activeContextMessageIds(conversationId: string, beforeMessageId?: string): string[] {
+    return this.atomic(() => this.activeContextRows(conversationId, beforeMessageId).rows.map(row => String(row.message_id)));
+  }
+  topicInActiveContext(topic: Pick<TopicRecord, 'jobId' | 'sourceRange' | 'messageIds'>, activeMessageIds: ReadonlySet<string>): boolean {
+    if (!activeMessageIds.size) return false;
+    if (!topic.sourceRange) {
+      return topic.messageIds.length > 0 && topic.messageIds.every(id => activeMessageIds.has(id));
+    }
+    const rows = this.db.prepare(`SELECT jm.message_id FROM (
+      SELECT job_id, message_id, ordinal FROM auto_memory_context_job_messages
+      UNION ALL
+      SELECT job_id, message_id, ordinal FROM auto_memory_material_job_messages
+    ) jm WHERE jm.job_id=? AND jm.ordinal BETWEEN ? AND ?`)
+      .all(topic.jobId, topic.sourceRange.startOrdinal, topic.sourceRange.endOrdinal);
+    return rows.length > 0 && rows.every(row => activeMessageIds.has(String(row.message_id)));
+  }
+  searchTopics(conversationId: string, query: { text: string; limit?: number; excludeActiveContextMessageIds?: readonly string[] }):
     { status: 'ready'; topics: (TopicRecord & { score: number })[] } {
     const limit = query.limit ?? 5;
     if (typeof query.text !== 'string' || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('Topic查询参数无效。');
-    const words = [...new Set(memoryWords(query.text.slice(0, 8000)))].slice(0, 64);
+    const raw = rawMemoryWords(query.text.slice(0, 8000));
+    const nonStop = [...new Set(raw.filter(word => !STOP_WORDS.has(word)))];
+    if (!nonStop.length) return { status: 'ready', topics: [] };
+    const significant = nonStop.filter(word => [...word].length >= 2);
+    const words = (significant.length ? significant : nonStop).slice(0, 24);
     const match = words.map(word => `"${word.replaceAll('"', '""')}"`).join(' OR ');
+    const candidateLimit = Math.min(100, Math.max(limit * 4, 20));
+    const activeSet = query.excludeActiveContextMessageIds?.length ? new Set(query.excludeActiveContextMessageIds) : undefined;
     // Scope candidates before ranking and limiting; Topic facts retain only evidence from this room.
-    const lexical = match ? this.db.prepare(`SELECT t.*,bm25(memory_topic_fts) AS lexical_score
+    const rawCandidates = this.db.prepare(`SELECT t.*,bm25(memory_topic_fts) AS lexical_score
       FROM memory_topic_fts JOIN memory_topics t ON t.id=memory_topic_fts.topic_id
       WHERE t.conversation_id=? AND memory_topic_fts MATCH ?
-      ORDER BY lexical_score,t.id LIMIT ?`).all(conversationId,match,limit)
-      .map(row => ({ ...this.topic(row), score: -Number(row.lexical_score) })) : [];
+      ORDER BY lexical_score,t.id LIMIT ?`).all(conversationId, match, candidateLimit)
+      .map(row => ({ ...this.topic(row), score: -Number(row.lexical_score) }));
+    const candidates = activeSet
+      ? rawCandidates.filter(topic => !this.topicInActiveContext(topic, activeSet))
+      : rawCandidates;
+    if (!candidates.length) return { status: 'ready', topics: [] };
+    const topicCount = words.length >= 5
+      ? Number(this.db.prepare('SELECT COUNT(*) AS count FROM memory_topics WHERE conversation_id=?').get(conversationId)?.count ?? 0)
+      : 0;
+    const topScore = candidates[0]!.score;
+    const lexical = candidates.filter(topic => {
+      const tokens = new Set(memoryWords(topic.summary));
+      const matched = words.filter(word => tokens.has(word)).length;
+      if (topScore > 0.05 && topic.score < topScore * 0.25 && matched < 2) return false;
+      if (words.length >= 5 && topicCount >= 4 && matched < 2 && topic.score < 1.0) return false;
+      return true;
+    }).slice(0, limit);
     const topics = lexical.map(topic => {
       if (topic.sourceRange) return { ...topic, facts: [] };
       const facts = this.db.prepare(`SELECT DISTINCT f.id,f.person_id,f.content,f.source_type FROM person_fragments f
