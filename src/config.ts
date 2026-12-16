@@ -256,11 +256,15 @@ export function readWebSearchConfig(env: NodeJS.ProcessEnv, provider: string, ba
 export function readAutoMemoryConfig(env: NodeJS.ProcessEnv): AutoMemoryConfig {
   const flag = env.PA_MEMORY_ENABLED?.trim() || 'false';
   if (!['true', 'false'].includes(flag)) throw new Error('PA_MEMORY_ENABLED 必须为 true 或 false。');
+  const compressionIntervalDays = nonNegativeInteger(env, 'PA_MEMORY_COMPRESSION_INTERVAL_DAYS', 7);
+  if (compressionIntervalDays > 365) {
+    throw new Error('PA_MEMORY_COMPRESSION_INTERVAL_DAYS 后台记忆周期压缩天数不能超过365天。');
+  }
   const result: AutoMemoryConfig = { enabled: flag === 'true',
     maxCalls: memoryCallLimit(env),
     timeoutMs: positiveInteger(env, 'PA_MEMORY_TIMEOUT_MS', 120000),
     maxOutputTokens: positiveInteger(env, 'PA_MEMORY_MAX_OUTPUT_TOKENS', 8192),
-    compressionIntervalDays: nonNegativeInteger(env, 'PA_MEMORY_COMPRESSION_INTERVAL_DAYS', 7) };
+    compressionIntervalDays };
   if (result.timeoutMs > 2147483647) throw new Error('后台记忆超时配置超出范围。');
   return result;
 }

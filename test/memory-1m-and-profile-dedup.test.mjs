@@ -119,7 +119,7 @@ test('writeProfile 零变更跳过：materialsProtocol=3 无实质变更且无�
   assert.equal(f.store.autoMemory.profile('p4').pending.length, 0);
 });
 
-test('后台资料整理门槛：单条短消息不触发10m/30m批处理，达4条/200字/pending/4h兜底或自定义策略才触发', t => {
+test('后台资料整理门槛：不足30条消息（含单条长消息）不触发10m/30m批处理，达30条/pending/4h兜底或自定义策略才触发', t => {
   const f = makeStoreFixture(t);
   const t0 = 1_700_000_000_000;
   f.add('alice', '哈哈');
@@ -143,21 +143,28 @@ test('后台资料整理门槛：单条短消息不触发10m/30m批处理，达4
   assert.ok(fallbackJob);
   assert.equal(fallbackJob.reason, 'interval');
 
-  // >= 4 user messages meets threshold and triggers 10m idle.
+  // 29 messages stays below 30-message threshold; adding the 30th triggers 10m idle.
   const f2 = makeStoreFixture(t);
-  for (let i = 0; i < 4; i++) f2.add('alice', `短消息${i}`);
+  for (let i = 0; i < 29; i++) f2.add('alice', `短消息${i}`);
   assert.equal(f2.store.autoMemory.reserveMaterialsIfDue(f2.room.id, t0), undefined);
-  const fourMsgJob = f2.store.autoMemory.reserveMaterialsIfDue(f2.room.id, t0 + 600_001);
-  assert.ok(fourMsgJob);
-  assert.equal(fourMsgJob.reason, 'idle');
+  assert.equal(f2.store.autoMemory.reserveMaterialsIfDue(f2.room.id, t0 + 600_001), undefined);
+  f2.add('alice', '第30条消息');
+  assert.equal(f2.store.autoMemory.reserveMaterialsIfDue(f2.room.id, t0 + 1000), undefined);
+  const thirtyMsgJob = f2.store.autoMemory.reserveMaterialsIfDue(f2.room.id, t0 + 601_001);
+  assert.ok(thirtyMsgJob);
+  assert.equal(thirtyMsgJob.reason, 'idle');
 
-  // >= 200 chars in 1 message meets threshold and triggers 10m idle.
+  // A single long message (>=200 chars) no longer triggers 10m/30m; 4h fallback still applies.
   const f3 = makeStoreFixture(t);
   f3.add('alice', '长文本讨论'.repeat(45));
   assert.equal(f3.store.autoMemory.reserveMaterialsIfDue(f3.room.id, t0), undefined);
-  assert.ok(f3.store.autoMemory.reserveMaterialsIfDue(f3.room.id, t0 + 600_001));
+  assert.equal(f3.store.autoMemory.reserveMaterialsIfDue(f3.room.id, t0 + 600_001), undefined);
+  assert.equal(f3.store.autoMemory.reserveMaterialsIfDue(f3.room.id, t0 + 1_800_001), undefined);
+  const longFallback = f3.store.autoMemory.reserveMaterialsIfDue(f3.room.id, t0 + 14_400_001);
+  assert.ok(longFallback);
+  assert.equal(longFallback.reason, 'interval');
 
-  // Explicit pending bypasses message/char threshold and triggers on 10m idle.
+  // Explicit pending bypasses message threshold and triggers on 10m idle.
   const f4 = makeStoreFixture(t);
   f4.store.autoMemory.configurePersons([{ id: 'alice', bindings: [{ route: f4.route, senderId: 'alice' }] }]);
   const pMsg = f4.add('alice', '记下');

@@ -26,7 +26,6 @@ import { RESEARCH_TOOL_SPECS, RESEARCH_USAGE_PROMPT, RESEARCH_WORKER_PROMPT, RES
 import { REMINDER_TOOL_SPECS, REMINDER_USAGE_PROMPT, type ReminderToolContext, type ReminderToolName } from './reminder-tools.js';
 import { CODEX_READ_TOOL, COORDINATOR_TOOL_SPECS, COORDINATOR_USAGE_PROMPT,
   type TaskToolContext, type TaskToolName } from './codex-tools.js';
-import { outputLengthGuidance } from './output-length.js';
 import { compactResearchContext, researchContextReference, type ResearchContextReference } from './research-context.js';
 import { RESEARCH_MATERIAL_PREFIX, type MaterialReadParams } from './research-material-reader.js';
 import { DiagnosticLog, DiagnosticPersistenceError, type DiagnosticContext } from './diagnostics.js';
@@ -569,7 +568,7 @@ export async function openConversation(config: PaConfig, conversationId: string,
     ({ session } = await createAgentSession({
       cwd: config.cwd, agentDir: directory, modelRuntime, model, thinkingLevel: effectiveThinkingLevel,
       tools: customTools.map(tool => tool.name), noTools: 'builtin', customTools,
-      resourceLoader: emptyResources(systemPrompt + (options.research ? '' : outputLengthGuidance(model.maxTokens))),
+      resourceLoader: emptyResources(systemPrompt),
       sessionManager: manager, settingsManager: settings,
     }));
     agentSession = session;
@@ -685,8 +684,13 @@ export async function openConversation(config: PaConfig, conversationId: string,
     }
     function requestControls(payload: Record<string, unknown>, noTools: boolean, preserveChannelTools = false) {
       const tools = Array.isArray(payload.tools) ? payload.tools : [];
-      const controlled = applyModelPayload(config, { ...payload }, { thinking: thinkingEnabled, maxTokens: outputReserve,
+      const controlled = applyModelPayload(config, { ...payload }, { thinking: thinkingEnabled,
+        ...(options.research ? { maxTokens: outputReserve } : {}),
         ...(chatThinking ? { reasoningEffort: chatThinking } : {}) });
+      if (!options.research) {
+        delete controlled.max_tokens;
+        delete controlled.max_completion_tokens;
+      }
       if (thinkingEnabled && !isBailianDeepSeek(config)) {
         if (options.research) { delete controlled.max_tokens; delete controlled.max_completion_tokens; }
         controlled.thinking = { type: 'enabled' };
@@ -935,6 +939,9 @@ export async function openConversation(config: PaConfig, conversationId: string,
             if (turn.collectionToolFailed) throw new RequestError('采集工具执行失败，已保存工具结果，未继续追加模型请求。', 'error');
             if (assistant.stopReason === 'toolUse' && !turn.collectionBudgetEnded) throw new RequestError('本轮没有形成完整回答，未继续追加模型请求。', 'error');
             const assistantText = assistant.content.filter((part) => part.type === 'text').map((part) => part.text).join('');
+            if (assistant.stopReason === 'length' && !assistantText.trim()) {
+              throw new RequestError('模型输出达到上限且未生成回复正文，请重试。', 'error');
+            }
             // Collection notes are small; full evidence is retained by record().
             let answer = assistantText;
             if (researchCollects && Buffer.byteLength(answer, 'utf8') > 8000) {

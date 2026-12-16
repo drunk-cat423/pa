@@ -38,6 +38,7 @@
 | GitHub Trending 群日报、定时生成与投递 | `trending-*.ts`、`channel-harness.ts` | [Trending日报](trending.md) | `trending`；改网页下载时加`web`，改输出队列时加`delivery` |
 | 诊断与离线解析重放 | `diagnostics.ts`、`logs.ts`、`logs-cli.ts` | [统一日志](logging.md) | 对应业务范围；整理诊断用 `memory` |
 | 幂等发布、备份、轮换、回退 | `scripts/ops/deploy-release.mjs`、`scripts/deployment/` | [部署](deployment.md)、[同步与巡检](operations.md#幂等发布编排deploy-releasemjs) | `ops`；生产操作按本次授权执行 |
+| 核心链路端到端离线验证（思考/输出/周期压缩/部署回滚/harness） | `runtime.ts`、`memory-schedule.ts`、`scripts/ops/deploy-release.mjs` | [端到端验证Skill](../.agents/skills/verify-pa/SKILL.md) | `node .agents/skills/verify-pa/scripts/verify-pa.mjs`（先 `doctor` 再 `drive all`） |
 
 代码路径相对于 `src/`，明确以 `scripts/` 开头的除外。新增/修改验收也可使用 `node scripts/repo-check.mjs --changed src/文件.ts test/新增.test.mjs --list`；它合并相关分组和本次新增/修改测试，未知源码选全量。scope 是已有回归文件的集合，可重叠；文件分组与实际执行清单由 [repo-check.mjs](../scripts/repo-check.mjs) 统一维护。它们用于选择检查，不承诺该功能已全面覆盖。
 

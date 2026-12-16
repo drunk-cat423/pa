@@ -516,12 +516,12 @@ export class AutoMemoryStore {
           AND (o.assigned_job_id IS NULL OR EXISTS(SELECT 1 FROM auto_memory_jobs j WHERE j.id=o.assigned_job_id AND j.status='done'))
         LIMIT 1`).get(conversationId),
     );
-    if (hasPending) return { hasPending: true, messageCount: 0, charCount: 0 };
-    const stats = this.db.prepare(`SELECT COUNT(*) AS msg_count, COALESCE(SUM(length(m.text)),0) AS char_count
+    if (hasPending) return { hasPending: true, messageCount: 0 };
+    const stats = this.db.prepare(`SELECT COUNT(*) AS msg_count
       FROM messages m WHERE m.conversation_id=? AND m.role='user' AND m.message_kind='chat'
       AND NOT EXISTS(SELECT 1 FROM auto_memory_material_legacy_messages l WHERE l.message_id=m.id)
       AND NOT EXISTS(SELECT 1 FROM auto_memory_material_job_messages jm WHERE jm.message_id=m.id)`).get(conversationId);
-    return { hasPending: false, messageCount: Number(stats?.msg_count ?? 0), charCount: Number(stats?.char_count ?? 0) };
+    return { hasPending: false, messageCount: Number(stats?.msg_count ?? 0) };
   }
   nextWakeDelayMs(conversationId: string, now = Date.now(), schedule?: MemorySchedulePolicy, compressionPolicy?: CompressionSchedulePolicy): number {
     let earliest: number | undefined;
