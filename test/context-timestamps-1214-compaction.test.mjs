@@ -322,7 +322,7 @@ test('compression 输出预算与软目标提示及发布切换等待就绪校�
     memory: { enabled: true, maxCalls: 0, timeoutMs: 120000, maxOutputTokens: 8192 },
   };
   const budget = memoryOutputBudget(cfg, 'compression');
-  assert.equal(budget.summaryCharacters, 2867);
+  assert.equal(budget.summaryCharacters, 4000);
   assert.equal(budget.topicTotalCharacters, 0);
 
   const wireInput = {
@@ -338,7 +338,8 @@ test('compression 输出预算与软目标提示及发布切换等待就绪校�
   };
   assertMemoryOutputFits(wireInput, cfg);
   const prepared = prepareMemoryWireExtraction(wireInput, cfg.contextWindow);
-  assert.match(prepared.systemPrompt, /建议控制在2293字以内、绝对不超过2867个Unicode字符/);
+  assert.match(prepared.systemPrompt, /正文精简控制在2000字以内/);
+  assert.doesNotMatch(prepared.systemPrompt, /4000/);
 
   const switchScript = buildRemoteSwitchScript({ sha: 'a'.repeat(40) });
   assert.match(switchScript, /qq-service\/status\.json/);
