@@ -1,0 +1,307 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { readConfig } from '../dist/config.js';
+import { openRecordedConversation } from '../dist/conversation.js';
+import { memoryWords } from '../dist/memory-text.js';
+import { applyModelPayload, isBailianDeepSeek, supportsImageInput } from '../dist/model-capabilities.js';
+import { openConversation } from '../dist/runtime.js';
+import { bailianSearchEndpoint } from '../dist/web-search.js';
+import { ConversationStore } from '../dist/store.js';
+import { conversationContext } from './fixtures/conversation-context.mjs';
+
+function sseReply(res, delta, finishReason, usage) {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  res.write(`data: ${JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'deepseek-v4.1-flash-1214', choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`);
+  res.write(`data: ${JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'deepseek-v4.1-flash-1214', choices: [{ index: 0, delta: {}, finish_reason: finishReason }] })}\n\n`);
+  if (usage) {
+    res.write(`data: ${JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'deepseek-v4.1-flash-1214', choices: [], usage })}\n\n`);
+  }
+  res.end('data: [DONE]\n\n');
+}
+
+test('Bailian 1214 模型识别、DashScope 搜索端点与 config 校验', () => {
+  assert.equal(isBailianDeepSeek({ provider: 'bailian', model: 'deepseek-v4.1-flash-1214' }), true);
+  assert.equal(isBailianDeepSeek({ provider: 'bailian', model: 'deepseek-v4.1-flash-1017' }), true);
+  assert.equal(isBailianDeepSeek({ provider: 'bailian', model: 'deepseek-v4.1-flash' }), true);
+  assert.equal(isBailianDeepSeek({ provider: 'bailian', model: 'deepseek-v4-pro' }), true);
+  assert.equal(isBailianDeepSeek({ provider: 'bailian', model: 'qwen-max' }), false);
+  assert.equal(supportsImageInput({ provider: 'bailian', model: 'deepseek-v4.1-flash-1214' }), true);
+
+  const lowPayload = applyModelPayload(
+    { provider: 'bailian', model: 'deepseek-v4.1-flash-1214' },
+    { model: 'deepseek-v4.1-flash-1214', thinking: { type: 'disabled' } },
+    { thinking: true, maxTokens: 2048, reasoningEffort: 'low' },
+  );
+  assert.equal(lowPayload.enable_thinking, true);
+  assert.equal(lowPayload.reasoning_effort, 'low');
+  assert.equal('thinking' in lowPayload, false);
+
+  const offPayload = applyModelPayload(
+    { provider: 'bailian', model: 'deepseek-v4.1-flash-1214' },
+    { model: 'deepseek-v4.1-flash-1214', reasoning_effort: 'low' },
+    { thinking: false, maxTokens: 2048 },
+  );
+  assert.equal(offPayload.enable_thinking, false);
+  assert.equal('reasoning_effort' in offPayload, false);
+
+  assert.equal(
+    bailianSearchEndpoint('https://dashscope.aliyuncs.com/compatible-mode/v1'),
+    'https://dashscope.aliyuncs.com/apps/anthropic/v1/messages',
+  );
+  assert.equal(
+    bailianSearchEndpoint('https://ws-abc123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/'),
+    'https://ws-abc123.cn-beijing.maas.aliyuncs.com/apps/anthropic/v1/messages',
+  );
+  assert.equal(bailianSearchEndpoint('https://evil.example.com/compatible-mode/v1'), undefined);
+
+  const baseEnv = {
+    PA_PROVIDER: 'bailian',
+    PA_MODEL: 'deepseek-v4.1-flash-1214',
+    PA_API_KEY: 'test-key',
+    PA_BASE_URL: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    PA_SEARCH_ENABLED: 'true',
+    PA_SEARCH_BUDGET_ID: 'bailian-check',
+  };
+  const cfg = readConfig({ ...baseEnv, PA_CHAT_THINKING: 'low' });
+  assert.equal(cfg.chatThinking, 'low');
+  assert.equal(cfg.memory?.compressionIntervalDays, 7);
+  assert.equal(cfg.search?.model, 'deepseek-v4.1-flash-1214');
+
+  const disabledPeriodic = readConfig({ ...baseEnv, PA_MEMORY_COMPRESSION_INTERVAL_DAYS: '0' });
+  assert.equal(disabledPeriodic.memory?.compressionIntervalDays, 0);
+
+  assert.throws(() => readConfig({ ...baseEnv, PA_CHAT_THINKING: 'ultra' }), /PA_CHAT_THINKING/);
+  assert.throws(() => readConfig({ ...baseEnv, PA_MEMORY_COMPRESSION_INTERVAL_DAYS: '-1' }), /PA_MEMORY_COMPRESSION_INTERVAL_DAYS/);
+});
+
+test('历史消息输出北京时间 sentAt 与跨天/间隔 time_gap，追加消息保持 KV 前缀完全稳定，Topic 带 createdAt', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'pa-time-gap-'));
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    requests.push(body);
+    sseReply(res, { role: 'assistant', content: '收到。' }, 'stop');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+
+  const config = {
+    cwd: directory,
+    dataDir: join(directory, 'data'),
+    provider: 'bailian',
+    model: 'deepseek-v4.1-flash-1214',
+    apiKey: 'test-key',
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    contextWindow: 1000000,
+    maxOutputTokens: 512,
+    timeoutMs: 5000,
+    memory: { enabled: true, maxCalls: 0, timeoutMs: 5000 },
+  };
+  const route = { channel: 'qq', accountId: 'bot', roomType: 'group', roomId: 'gap-room' };
+  const conv = await openRecordedConversation(config, 'gap-room', route);
+  t.after(async () => {
+    await conv.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  // Record historical messages across multiple days.
+  conv.ingest('12月10日的话题', { eventId: 'e1', senderId: 'u1', senderName: '巧克力', sentAt: '2026-12-10T01:40:00Z', modelInputText: '12月10日的话题' });
+  conv.ingest('12月12日的6.3发了', { eventId: 'e2', senderId: 'u2', senderName: '佑', sentAt: '2026-12-12T00:52:00Z', modelInputText: '12月12日的6.3发了' });
+  conv.ingest('同日五分钟后补充', { eventId: 'e3', senderId: 'u2', senderName: '佑', sentAt: '2026-12-12T00:57:00Z', modelInputText: '同日五分钟后补充' });
+
+  const r1 = await conv.prompt('ds发新版本了吗', {
+    eventId: 'e4',
+    senderId: 'u2',
+    senderName: '佑',
+    sentAt: '2026-12-14T12:19:00Z',
+    modelInputText: 'ds发新版本了吗',
+  });
+  conv.acknowledge(r1.deliveryId, 'sent', 'out-1');
+
+  const ctx1 = conversationContext(requests[0]);
+  assert.equal(ctx1.messages.length, 3);
+  assert.equal(ctx1.messages[0].sentAt, '2026-12-10 09:40');
+  assert.equal(ctx1.messages[1].sentAt, '2026-12-12 08:52');
+  assert.equal(ctx1.messages[2].sentAt, '2026-12-12 08:57');
+  // Only one time_gap between Dec 10 and Dec 12; none between 08:52 and 08:57.
+  const gaps1 = ctx1.entries.filter(item => item.type === 'time_gap');
+  assert.equal(gaps1.length, 1);
+  assert.equal(gaps1[0].from, '2026-12-10 09:40');
+  assert.equal(gaps1[0].to, '2026-12-12 08:52');
+  assert.match(gaps1[0].gap, /约2天/);
+
+  const r2 = await conv.prompt('再问一句', {
+    eventId: 'e5',
+    senderId: 'u2',
+    senderName: '佑',
+    sentAt: '2026-12-14T12:20:00Z',
+    modelInputText: '再问一句',
+  });
+  conv.acknowledge(r2.deliveryId, 'sent', 'out-2');
+
+  const ctx2 = conversationContext(requests[1]);
+  assert.ok(ctx2.historyRaw.startsWith(ctx1.historyRaw), 'appending new messages must strictly preserve earlier history bytes');
+  const gaps2 = ctx2.entries.filter(item => item.type === 'time_gap');
+  assert.ok(gaps2.length >= 2, `expected at least 2 time_gap separators, got ${gaps2.length}`);
+  assert.equal(gaps2[1].from, '2026-12-12 08:57');
+  assert.equal(gaps2[1].to, '2026-12-14 20:19');
+  assert.match(gaps2[1].gap, /约2天/);
+
+  // Verify TopicRecord exposes createdAt and conversation injects createdAt into payload.topics.
+  const store = new ConversationStore(join(config.dataDir, 'pa.sqlite'));
+  const topicDb = new DatabaseSync(join(config.dataDir, 'pa.sqlite'));
+  topicDb.function('history_tokens', { deterministic: true }, value => memoryWords(String(value ?? '')).join(' '));
+  try {
+    const convRow = topicDb.prepare('SELECT id FROM conversations LIMIT 1').get();
+    topicDb.prepare(`INSERT INTO auto_memory_jobs(id,conversation_id,reason,status,start_seq,end_seq,created_at,pipeline)
+      VALUES ('job-topic-1',?,'idle','done',1,1,'2026-11-10T03:15:00.000Z','materials')`).run(convRow.id);
+    topicDb.prepare(`INSERT INTO memory_topics(id,conversation_id,job_id,summary,version,content_hash,created_at)
+      VALUES ('topic-1',?,'job-topic-1','DeepSeek 新版本与路线图讨论',1,'hash-1','2026-11-10T03:15:00.000Z')`).run(convRow.id);
+    const searchRes = store.autoMemory.searchTopics(String(convRow.id), { text: 'DeepSeek 新版本' });
+    assert.equal(searchRes.topics.length, 1);
+    assert.equal(searchRes.topics[0].createdAt, '2026-11-10T03:15:00.000Z');
+  } finally {
+    topicDb.close();
+    store.close();
+  }
+
+  const r3 = await conv.prompt('DeepSeek 新版本有什么消息', {
+    eventId: 'e6',
+    senderId: 'u2',
+    senderName: '佑',
+    sentAt: '2026-12-14T12:21:00Z',
+    modelInputText: 'DeepSeek 新版本有什么消息',
+  });
+  conv.acknowledge(r3.deliveryId, 'sent', 'out-3');
+  const memoryMsg = requests[2].messages.find(m => JSON.stringify(m.content).includes('检索话题'));
+  const memStr = typeof memoryMsg.content === 'string' ? memoryMsg.content : memoryMsg.content.map(p => p.text).join('');
+  assert.match(memStr, /"createdAt":"2026-11-10 11:15"/);
+});
+
+test('PA_CHAT_THINKING=low 在普通聊天开启轻量思考并在工具续轮保留 reasoning_content', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'pa-chat-thinking-'));
+  const requests = [];
+  let callIndex = 0;
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    requests.push(body);
+    callIndex++;
+    if (callIndex === 1) {
+      sseReply(res, {
+        role: 'assistant',
+        reasoning_content: '需要先查一下历史记录',
+        tool_calls: [{ index: 0, id: 'call_h_1', type: 'function', function: { name: 'read_history', arguments: '{"query":"test"}' } }],
+      }, 'tool_calls');
+    } else {
+      sseReply(res, { role: 'assistant', reasoning_content: '查完直接回答', content: '已完成核对。' }, 'stop');
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+
+  const config = {
+    cwd: directory,
+    dataDir: join(directory, 'data'),
+    provider: 'bailian',
+    model: 'deepseek-v4.1-flash-1214',
+    chatThinking: 'low',
+    apiKey: 'test-key',
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    contextWindow: 1000000,
+    maxOutputTokens: 2048,
+    timeoutMs: 5000,
+  };
+  const runtime = await openConversation(config, 'chat-thinking');
+  t.after(async () => {
+    await runtime.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const answer = await runtime.prompt('帮我查一下', {
+    runId: 'think-1',
+    companionTools: {
+      prepareTurn: plan => ({ prepared: true, mode: plan.mode, saved: [] }),
+      readHistory: () => ({ messages: [] }),
+    },
+  });
+  assert.equal(answer, '已完成核对。');
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].enable_thinking, true);
+  assert.equal(requests[0].reasoning_effort, 'low');
+  assert.equal(requests[1].enable_thinking, true);
+  assert.equal(requests[1].reasoning_effort, 'low');
+  const assistantTurn = requests[1].messages.find(m => m.role === 'assistant');
+  assert.equal(assistantTurn.reasoning_content, '需要先查一下历史记录');
+  assert.deepEqual(requests[0].tools, requests[1].tools);
+});
+
+test('7天周期自动压缩：满足7天且空闲10分钟触发 interval 压缩，未满周期或活跃期不触发，完成后不重复循环，且与85%容量压缩并行', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'pa-periodic-compact-'));
+  const dbPath = join(directory, 'data', 'pa.sqlite');
+  const store = new ConversationStore(dbPath);
+  let db;
+  t.after(async () => {
+    db?.close();
+    store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const route = { channel: 'qq', accountId: 'bot', roomType: 'group', roomId: 'periodic-room' };
+  const conv = store.ensureConversation('periodic-room', 'unused', route);
+  db = new DatabaseSync(dbPath, { readOnly: true });
+
+  const t0 = Date.parse('2026-12-01T00:00:00.000Z');
+  const tOld = Date.parse('2026-12-08T00:00:00.000Z');
+  const policy7d = { intervalMs: 7 * 86_400_000, idleMs: 600_000 };
+
+  store.recordInbound(conv.id, '第一条旧消息', { eventId: 'm1', senderId: 'u1', sentAt: new Date(t0).toISOString(), modelInputText: '第一条旧消息' });
+  store.recordInbound(conv.id, '六天后消息', { eventId: 'm2', senderId: 'u1', sentAt: new Date(tOld - 86_400_000).toISOString(), modelInputText: '六天后消息' });
+
+  // Before 7 days: should not trigger.
+  assert.equal(store.autoMemory.reserveCompressionIfDue(conv.id, tOld - 1000, policy7d), undefined);
+
+  // At 7 days, if latest message was only 2 minutes ago (<10 min idle), wait for idle.
+  store.recordInbound(conv.id, '刚刚活跃消息', { eventId: 'm3', senderId: 'u1', sentAt: new Date(tOld - 120_000).toISOString(), modelInputText: '刚刚活跃消息' });
+  assert.equal(store.autoMemory.reserveCompressionIfDue(conv.id, tOld, policy7d), undefined);
+  assert.equal(store.autoMemory.nextPeriodicCompressionAt(conv.id, policy7d), tOld - 120_000 + 600_000);
+
+  // Once 10 min idle has elapsed, periodic interval compression is reserved.
+  const dueNow = tOld - 120_000 + 600_000;
+  const job = store.autoMemory.reserveCompressionIfDue(conv.id, dueNow, policy7d);
+  assert.ok(job);
+  assert.equal(job.pipeline, 'compression');
+  assert.equal(job.reason, 'interval');
+  assert.equal(job.messageIds.length, 3);
+
+  // While job is queued/running, duplicate call returns undefined.
+  assert.equal(store.autoMemory.reserveCompressionIfDue(conv.id, dueNow + 60_000, policy7d), undefined);
+
+  // Complete the compression job and confirm nextPeriodicCompressionAt becomes undefined (no loop).
+  const claimed = store.autoMemory.claimNext(conv.id, { owner: 'worker', leaseMs: 60_000, now: Date.now(), pipeline: 'compression' });
+  assert.equal(claimed?.id, job.id);
+  store.autoMemory.commit(claimed.id, claimed.leaseToken, {
+    ignoredMessageIds: [], topics: [], fragments: [], profiles: [], continuationSummary: '7天周期压缩摘要',
+    processedRanges: [{ startOrdinal: 0, endOrdinal: claimed.messageIds.length - 1 }],
+  });
+  assert.equal(store.autoMemory.nextPeriodicCompressionAt(conv.id, policy7d), undefined);
+
+  // Disabled policy (0) never triggers periodic compression, but capacity compression works in parallel.
+  const tNew = dueNow + 30 * 86_400_000;
+  store.recordInbound(conv.id, '新消息等待容量或禁用测试', { eventId: 'm4', senderId: 'u1', sentAt: new Date(dueNow + 60_000).toISOString(), modelInputText: '新消息等待容量或禁用测试' });
+  assert.equal(store.autoMemory.reserveCompressionIfDue(conv.id, tNew, { intervalMs: 0, idleMs: 600_000 }), undefined);
+  const capacityJob = store.autoMemory.reserveCompressionBatch(conv.id);
+  assert.ok(capacityJob);
+  assert.equal(capacityJob.reason, 'capacity');
+  assert.equal(db.prepare("SELECT COUNT(*) AS c FROM auto_memory_jobs WHERE conversation_id=? AND reason='interval'").get(conv.id).c, 1);
+});

@@ -4,12 +4,15 @@ import { bailianSearchEndpoint, type WebSearchConfig } from './web-search.js';
 import type { WebFetchConfig } from './web-fetch.js';
 import { parseWebFetchProxyUrl } from './web-fetch-proxy.js';
 
+export type ChatThinkingLevel = 'off' | 'low' | 'medium' | 'high';
+
 export interface PaConfig {
   cwd: string;
   dataDir: string;
   provider: string;
   model: string;
   prepareModel?: string;
+  chatThinking?: ChatThinkingLevel;
   apiKey: string;
   baseUrl?: string;
   contextWindow: number;
@@ -33,6 +36,8 @@ export interface AutoMemoryConfig {
   maxCalls: number;
   timeoutMs: number;
   maxOutputTokens?: number;
+  /** Days before uncompacted conversation context triggers periodic compression; 0 disables it. */
+  compressionIntervalDays?: number;
 }
 
 export function readDataDir(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): string {
@@ -102,6 +107,11 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
     throw new Error('PA_PREPARE_MODEL 格式无效，仅允许 1 到 120 位字母、数字或 _ . : / - 字符。');
   }
   const prepareModel = rawPrepareModel && rawPrepareModel !== model ? rawPrepareModel : undefined;
+  const rawChatThinking = env.PA_CHAT_THINKING?.trim() || 'off';
+  if (!['off', 'low', 'medium', 'high'].includes(rawChatThinking)) {
+    throw new Error('PA_CHAT_THINKING 必须为 off、low、medium 或 high。');
+  }
+  const chatThinking = rawChatThinking as ChatThinkingLevel;
   const contextWindow = positiveInteger(env, 'PA_CONTEXT_WINDOW', 32768);
   const maxOutputTokens = positiveInteger(env, 'PA_MAX_OUTPUT_TOKENS', 2048);
   const timeoutMs = positiveInteger(env, 'PA_TIMEOUT_MS', 60000);
@@ -143,6 +153,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
     provider: provider!,
     model: model!,
     ...(prepareModel ? { prepareModel } : {}),
+    ...(chatThinking !== 'off' ? { chatThinking } : {}),
     apiKey: apiKey!,
     ...(baseUrl ? { baseUrl } : {}),
     contextWindow,
@@ -226,10 +237,10 @@ export function readWebSearchConfig(env: NodeJS.ProcessEnv, provider: string, ba
   if (flag === 'true' && (!/^[a-zA-Z0-9_-]{1,80}$/.test(budgetId)
     || !(provider === 'bailian' ? bailianSearchEndpoint(baseUrl)
       : provider === 'deepseek' && (!baseUrl || /^https:\/\/api\.deepseek\.com\/?(?:v1\/?)?$/.test(baseUrl))))) {
-    throw new Error('搜索需官方 DeepSeek 或已支持的百炼北京工作空间地址及明确的 PA_SEARCH_BUDGET_ID；密钥不会跨供应商发送。');
+    throw new Error('搜索需官方 DeepSeek 或已支持的百炼地址（dashscope.aliyuncs.com / 北京工作空间）及明确的 PA_SEARCH_BUDGET_ID；密钥不会跨供应商发送。');
   }
   const result: WebSearchConfig = { enabled: flag === 'true', budgetId,
-    model: env.PA_SEARCH_MODEL?.trim() || (provider === 'bailian' ? 'deepseek-v4.1-flash-1017' : 'deepseek-flash'),
+    model: env.PA_SEARCH_MODEL?.trim() || (provider === 'bailian' ? 'deepseek-v4.1-flash-1214' : 'deepseek-flash'),
     maxRequests: nonNegativeInteger(env, 'PA_SEARCH_MAX_REQUESTS', 0),
     maxUses: nonNegativeInteger(env, 'PA_SEARCH_MAX_USES', 0),
     maxTokens: positiveInteger(env, 'PA_SEARCH_MAX_TOKENS', 2048),
@@ -248,7 +259,8 @@ export function readAutoMemoryConfig(env: NodeJS.ProcessEnv): AutoMemoryConfig {
   const result: AutoMemoryConfig = { enabled: flag === 'true',
     maxCalls: memoryCallLimit(env),
     timeoutMs: positiveInteger(env, 'PA_MEMORY_TIMEOUT_MS', 120000),
-    maxOutputTokens: positiveInteger(env, 'PA_MEMORY_MAX_OUTPUT_TOKENS', 8192) };
+    maxOutputTokens: positiveInteger(env, 'PA_MEMORY_MAX_OUTPUT_TOKENS', 8192),
+    compressionIntervalDays: nonNegativeInteger(env, 'PA_MEMORY_COMPRESSION_INTERVAL_DAYS', 7) };
   if (result.timeoutMs > 2147483647) throw new Error('后台记忆超时配置超出范围。');
   return result;
 }

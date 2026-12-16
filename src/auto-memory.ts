@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import type { PaConfig } from './config.js';
-import { ObsoletePersonalMemoryError, assertCurrentMemoryProtocol, mergeProfileFacts, sameFact, sameFactContent, type AutoMemoryStore } from './auto-memory-store.js';
+import { ObsoletePersonalMemoryError, assertCurrentMemoryProtocol, mergeProfileFacts, sameFact, sameFactContent, type AutoMemoryStore, type CompressionSchedulePolicy } from './auto-memory-store.js';
 import type { AutoMemoryJob, AutoMemoryTaskInput, AutoMemoryPipeline, ValidatedExtract, PersonProfile, ProfileFact } from './auto-memory-types.js';
 import { createMemoryProvider, MemoryInputTooLargeError, type MemoryProvider } from './memory-provider.js';
 import { selfProfileBudget, validateSelfProfileProposal } from './self-profile-store.js';
@@ -333,6 +333,11 @@ export class BackgroundMemory {
     if (config.memory?.enabled && !scope) this.scheduleNext();
   }
 
+  private compressionPolicy(): CompressionSchedulePolicy {
+    const days = this.config.memory?.compressionIntervalDays ?? 7;
+    return { intervalMs: days * 86_400_000, idleMs: 600_000 };
+  }
+
   private scheduleNext(overrideDelayMs?: number): void {
     clearTimeout(this.timer);
     this.timer = undefined;
@@ -343,7 +348,8 @@ export class BackgroundMemory {
         delay = 30_000;
       } else {
         try {
-          delay = typeof this.store.nextWakeDelayMs === 'function' ? this.store.nextWakeDelayMs(this.conversationId) : 30_000;
+          delay = typeof this.store.nextWakeDelayMs === 'function'
+            ? this.store.nextWakeDelayMs(this.conversationId, Date.now(), undefined, this.compressionPolicy()) : 30_000;
         } catch (error) {
           if (isSqliteBusy(error)) delay = 1_000;
           else {
@@ -391,6 +397,9 @@ export class BackgroundMemory {
       try {
         this.store.reserveRecoveryJobs(this.conversationId);
         if (reason === 'capacity') this.store.reserveCompressionBatch(this.conversationId, excludeMessageId);
+        if (typeof this.store.reserveCompressionIfDue === 'function') {
+          this.store.reserveCompressionIfDue(this.conversationId, Date.now(), this.compressionPolicy());
+        }
         this.store.reserveMaterialsIfDue(this.conversationId);
       } catch (error) {
         if (isSqliteBusy(error)) { this.scheduleNext(1_000); return; }

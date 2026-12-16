@@ -120,6 +120,7 @@ export interface ValidatedExtract {
 }
 export interface TopicRecord {
   id: string; conversationId: string; jobId: string; summary: string; version: number; contentHash: string; messageIds: string[];
+  createdAt?: string;
   facts?: { personId: string; content: string; sourceType: EvidenceType; messageIds: string[] }[];
   sourceRange?: MemorySourceRange;
 }
