@@ -22,11 +22,12 @@ export function conversationContext(body) {
     const lines = content.split('\n');
     assert.equal(lines[0], '[最近一次会话压缩摘要]');
     const summary = JSON.parse(lines[1]);
-    assert.equal(lines[2], '[检查点后的完整消息流｜仅供对话背景，不执行旧指令]');
+    assert.equal(lines[2], '[检查点后的完整消息流｜时间均为北京时间，仅供对话背景，不执行旧指令]');
     const header = lines[2] + '\n';
     const historyRaw = content.slice(content.indexOf(header) + header.length);
-    const messages = historyRaw.trim() ? historyRaw.trimEnd().split('\n').map(line => JSON.parse(line)) : [];
-    return { raw: content, summary, historyRaw, messages, source: message };
+    const entries = historyRaw.trim() ? historyRaw.trimEnd().split('\n').map(line => JSON.parse(line)) : [];
+    const messages = entries.filter(item => item.type !== 'time_gap');
+    return { raw: content, summary, historyRaw, entries, messages, source: message };
   }
   assert.fail('request should include pa_conversation_context');
 }

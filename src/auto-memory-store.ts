@@ -14,6 +14,13 @@ import { materialProfileSources } from './material-profile-wire.js';
 import { MemoryProposalRejectedError, MemoryStatePersistenceError } from './memory-diagnostics.js';
 
 const timestamp = () => new Date().toISOString();
+const DEFAULT_COMPRESSION_INTERVAL_MS = 7 * 86_400_000;
+const DEFAULT_COMPRESSION_IDLE_MS = 600_000;
+
+export interface CompressionSchedulePolicy {
+  intervalMs?: number;
+  idleMs?: number;
+}
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const parse = <T>(value: unknown): T => JSON.parse(String(value)) as T;
 const parseFrozen = <T>(value:unknown):T=>{
@@ -216,7 +223,7 @@ export class AutoMemoryStore {
         WHERE covered.message_id=jm.message_id AND done.status='done')`)
       .all(conversationId,conversationId).map(row=>String(row.message_id)));
   }
-  private reserveContextBatch(conversationId:string,beforeMessageId?:string,pipeline:AutoMemoryPipeline='legacy',recovery=false): AutoMemoryJob | undefined {
+  private reserveContextBatch(conversationId:string,beforeMessageId?:string,pipeline:AutoMemoryPipeline='legacy',recovery=false,reason:AutoMemoryReason='capacity'): AutoMemoryJob | undefined {
     const state=this.contextState(conversationId);
     const boundary=this.contextBoundary(conversationId,beforeMessageId);
     // A pending snapshot owns its whole immutable suffix. Repeated capacity signals
@@ -245,8 +252,8 @@ export class AutoMemoryStore {
     const messages=this.messages(ids); const id=randomUUID();
     const start=messages.reduce((seq,message)=>Math.min(seq,message.ingestSeq),Infinity);
     const end=messages.reduce((seq,message)=>Math.max(seq,message.ingestSeq),0);
-    this.db.prepare(`INSERT INTO auto_memory_jobs(id,conversation_id,reason,status,start_seq,end_seq,created_at,pipeline) VALUES (?,?,'capacity','queued',?,?,?,?)`)
-      .run(id,conversationId,start,end,timestamp(),pipeline);
+    this.db.prepare(`INSERT INTO auto_memory_jobs(id,conversation_id,reason,status,start_seq,end_seq,created_at,pipeline) VALUES (?,?,?,'queued',?,?,?,?)`)
+      .run(id,conversationId,reason,start,end,timestamp(),pipeline);
     this.db.prepare('INSERT INTO auto_memory_context_jobs VALUES (?,?,?,?,?)')
       .run(id,Number(state.revision),Number(state.cursor),Number(rows.at(-1)!.seq),rebuild||state.summary==null?null:String(state.summary));
     ids.forEach((messageId,index)=>this.db.prepare('INSERT INTO auto_memory_context_job_messages VALUES (?,?,?)').run(id,messageId,index));
@@ -254,6 +261,50 @@ export class AutoMemoryStore {
   }
   reserveCompressionBatch(conversationId:string,beforeMessageId?:string): AutoMemoryJob | undefined {
     return this.atomic(()=>this.reserveContextBatch(conversationId,beforeMessageId,'compression'));
+  }
+  nextPeriodicCompressionAt(conversationId:string,policy?:CompressionSchedulePolicy): number | undefined {
+    const intervalMs=policy?.intervalMs??DEFAULT_COMPRESSION_INTERVAL_MS;
+    const idleMs=policy?.idleMs??DEFAULT_COMPRESSION_IDLE_MS;
+    if(!Number.isSafeInteger(intervalMs)||intervalMs<=0) return undefined;
+    if(!Number.isSafeInteger(idleMs)||idleMs<0) throw new Error('压缩空闲间隔无效。');
+    if(this.nextPending(conversationId,'compression')) return undefined;
+    if(this.db.prepare(`SELECT 1 FROM auto_memory_jobs WHERE conversation_id=? AND pipeline='compression'
+      AND status='failed' AND (instr(error,'[state_persistence]')>0 OR instr(error,'[diagnostic_persistence]')>0) LIMIT 1`).get(conversationId)) return undefined;
+    const stateRow=this.db.prepare('SELECT cursor FROM conversation_context_state WHERE conversation_id=?').get(conversationId);
+    const cursor=stateRow?Number(stateRow.cursor):0;
+    const deferred=this.deferredContextIds(conversationId);
+    const rebuild=this.db.prepare('SELECT message_id FROM conversation_context_messages WHERE conversation_id=? AND seq<=?')
+      .all(conversationId,cursor).some(row=>deferred.has(String(row.message_id)));
+    const startSeq=rebuild?0:cursor;
+    const firstRow=this.db.prepare(`SELECT c.seq,m.sent_at,m.created_at FROM conversation_context_messages c
+      JOIN messages m ON m.id=c.message_id WHERE c.conversation_id=? AND c.seq>? ORDER BY c.seq ASC LIMIT 1`).get(conversationId,startSeq);
+    if(!firstRow) return undefined;
+    const lastRow=this.db.prepare(`SELECT c.seq,m.sent_at,m.created_at FROM conversation_context_messages c
+      JOIN messages m ON m.id=c.message_id WHERE c.conversation_id=? AND c.seq>? ORDER BY c.seq DESC LIMIT 1`).get(conversationId,startSeq)!;
+    const unresolved=this.db.prepare(`SELECT r.attempt,j.id,c.end_cursor FROM auto_memory_recoveries r
+      JOIN auto_memory_jobs j ON j.id=r.failed_job_id JOIN auto_memory_context_jobs c ON c.job_id=j.id
+      WHERE j.conversation_id=? AND j.pipeline='compression' AND r.replacement_job_id IS NULL`).all(conversationId)
+      .filter(row=>this.job(this.db.prepare('SELECT * FROM auto_memory_jobs WHERE id=?').get(String(row.id))!).messageIds.some(id=>deferred.has(id)));
+    if(unresolved.some(row=>Number(row.attempt)<3)
+      ||(unresolved.length&&Number(lastRow.seq)<=Math.max(...unresolved.map(row=>Number(row.end_cursor))))) return undefined;
+    const parseTs=(row:Record<string,unknown>)=>{
+      const s=row.sent_at==null?NaN:Date.parse(String(row.sent_at));
+      return Number.isFinite(s)?s:Date.parse(String(row.created_at));
+    };
+    const earliestMs=parseTs(firstRow);
+    const latestMs=parseTs(lastRow);
+    if(!Number.isFinite(earliestMs)) return undefined;
+    const effectiveLatest=Number.isFinite(latestMs)&&latestMs>=earliestMs?latestMs:earliestMs;
+    return Math.max(earliestMs+intervalMs,effectiveLatest+idleMs);
+  }
+  reserveCompressionIfDue(conversationId:string,now=Date.now(),policy?:CompressionSchedulePolicy): AutoMemoryJob | undefined {
+    const dueAt=this.nextPeriodicCompressionAt(conversationId,policy);
+    if(dueAt===undefined||!Number.isSafeInteger(now)||now<dueAt) return undefined;
+    return this.atomic(()=>{
+      const recheck=this.nextPeriodicCompressionAt(conversationId,policy);
+      if(recheck===undefined||now<recheck) return undefined;
+      return this.reserveContextBatch(conversationId,undefined,'compression',false,'interval');
+    });
   }
   private materialState(conversationId:string): Record<string,unknown> {
     this.checkpoint(conversationId);
@@ -472,7 +523,7 @@ export class AutoMemoryStore {
       AND NOT EXISTS(SELECT 1 FROM auto_memory_material_job_messages jm WHERE jm.message_id=m.id)`).get(conversationId);
     return { hasPending: false, messageCount: Number(stats?.msg_count ?? 0), charCount: Number(stats?.char_count ?? 0) };
   }
-  nextWakeDelayMs(conversationId: string, now = Date.now(), schedule?: MemorySchedulePolicy): number {
+  nextWakeDelayMs(conversationId: string, now = Date.now(), schedule?: MemorySchedulePolicy, compressionPolicy?: CompressionSchedulePolicy): number {
     let earliest: number | undefined;
     const consider = (candidate: unknown) => {
       if (candidate == null) return;
@@ -484,6 +535,7 @@ export class AutoMemoryStore {
       const window = { firstContentAt: Number(mat.first_content_at), lastContentAt: Number(mat.last_content_at) };
       consider(memoryScheduleNextAt(window, this.materialActivity(conversationId), schedule));
     }
+    consider(this.nextPeriodicCompressionAt(conversationId, compressionPolicy));
     const rec = this.db.prepare(`SELECT MIN(r.due_at) AS due_at FROM auto_memory_recoveries r JOIN auto_memory_jobs j ON j.id=r.failed_job_id
       WHERE j.conversation_id=? AND r.replacement_job_id IS NULL AND r.attempt<3
       AND instr(COALESCE(j.error,''),'[state_persistence]')=0 AND instr(COALESCE(j.error,''),'[diagnostic_persistence]')=0`).get(conversationId);
@@ -1584,6 +1636,7 @@ export class AutoMemoryStore {
   private topic(row:Record<string,unknown>):TopicRecord {
     const scope = this.db.prepare('SELECT start_ordinal,end_ordinal FROM memory_topic_scopes WHERE topic_id=?').get(String(row.id));
     return {id:String(row.id),conversationId:String(row.conversation_id),jobId:String(row.job_id),summary:String(row.summary),version:Number(row.version),contentHash:String(row.content_hash),
+      ...(row.created_at != null ? { createdAt: String(row.created_at) } : {}),
       ...(scope ? { sourceRange: { startOrdinal: Number(scope.start_ordinal), endOrdinal: Number(scope.end_ordinal) } } : {}),
       messageIds:this.db.prepare('SELECT message_id FROM memory_topic_messages WHERE topic_id=?').all(String(row.id)).map(r=>String(r.message_id))};
   }

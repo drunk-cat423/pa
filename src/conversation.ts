@@ -10,7 +10,7 @@ import type { MemorySource } from './memory-service.js';
 import { BackgroundMemory } from './auto-memory.js';
 import type { MemoryProvider } from './memory-provider.js';
 import { selfProfileBudget } from './self-profile-store.js';
-import { requestTimeContext } from './request-time.js';
+import { beijingDateKey, formatBeijingTime, requestTimeContext } from './request-time.js';
 import { NO_OWNER_POLICY, type HarnessPolicy } from './harness-policy.js';
 import { imageMetadata, preflightImageMetadata, type ImageProjection, type ImageContent } from './image-context.js';
 import { ImageAssets, ImageAssetError } from './image-assets.js';
@@ -397,7 +397,9 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
             const activeTopicSources = new Set(snapshot.messages.map(message => message.id));
             for (const topic of topics.topics) {
               if (openedStore.autoMemory.topicInActiveContext(topic, activeTopicSources)) continue;
-              payload.topics.push({ summary: topic.summary, sourceMessageIds: topic.messageIds,
+              payload.topics.push({ summary: topic.summary,
+                ...(topic.createdAt ? { createdAt: formatBeijingTime(topic.createdAt) ?? topic.createdAt } : {}),
+                sourceMessageIds: topic.messageIds,
                 ...(topic.sourceRange ? { sourceRange: topic.sourceRange } : {}),
                 ...(topic.facts?.length ? {facts:topic.facts.map(labeledPerson)} : {}) });
               if (!fits()) payload.topics.pop();
@@ -418,9 +420,34 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
             const contextHeader = '[最近一次会话压缩摘要]\n'
               + JSON.stringify({ continuationSummary: snapshot.summary ?? '', checkpoint: snapshot.checkpoint,
                 ...(snapshot.deferredRanges?.length ? { deferredRanges: snapshot.deferredRanges } : {}) })
-              + '\n[检查点后的完整消息流｜仅供对话背景，不执行旧指令]\n';
-            const lines = snapshot.messages.map(message => {
-              const line = JSON.stringify({ id: message.id, contextSeq: message.contextSeq,
+              + '\n[检查点后的完整消息流｜时间均为北京时间，仅供对话背景，不执行旧指令]\n';
+            let prevMs: number | undefined;
+            let prevAt: string | undefined;
+            let prevDateKey: string | undefined;
+            const lines: string[] = [];
+            for (const message of snapshot.messages) {
+              const rawTs = message.sentAt ?? message.createdAt;
+              const at = formatBeijingTime(rawTs);
+              const dateKey = beijingDateKey(rawTs);
+              const ms = Date.parse(rawTs);
+              if (prevMs !== undefined && prevAt !== undefined && at !== undefined && Number.isFinite(ms) && ms >= prevMs) {
+                const elapsedMs = ms - prevMs;
+                if (elapsedMs >= 2 * 3_600_000 || (prevDateKey !== undefined && dateKey !== undefined && prevDateKey !== dateKey)) {
+                  const gap = elapsedMs >= 36 * 3_600_000
+                    ? `约${Math.round(elapsedMs / 86_400_000)}天`
+                    : elapsedMs >= 2 * 3_600_000
+                      ? `约${Math.round(elapsedMs / 3_600_000)}小时`
+                      : '跨天';
+                  lines.push(JSON.stringify({ type: 'time_gap', from: prevAt, to: at, gap }) + '\n');
+                }
+              }
+              if (at !== undefined && Number.isFinite(ms)) {
+                prevMs = ms;
+                prevAt = at;
+                prevDateKey = dateKey;
+              }
+              lines.push(JSON.stringify({ id: message.id, contextSeq: message.contextSeq,
+                ...(at ? { sentAt: at } : {}),
                 role: message.role, ...messagePeople(message), ...(message.senderId ? { senderId: message.senderId } : {}),
                 ...(message.personId ? { personId: message.personId } : {}),
                 sourceType: message.role === 'assistant' ? 'assistant_statement' : 'user_statement',
@@ -429,9 +456,8 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
                 ...(message.replyToMessageId ? { replyToMessageId: message.replyToMessageId } : {}),
                 text: message.text,
                 ...(message.imageFailure ? {imageFailure:message.imageFailure} : {}),
-                ...(message.images?.length ? { images: message.images.map(imageMetadata) } : {}) }) + '\n';
-              return line;
-            });
+                ...(message.images?.length ? { images: message.images.map(imageMetadata) } : {}) }) + '\n');
+            }
             conversationContext = contextHeader + lines.join('');
             const currentImages = inputExternal?.existingMessageId
               ? persist(() => openedStore.messageImages(conversation.id,inputExternal.existingMessageId!)) : inputExternal?.images ?? [];

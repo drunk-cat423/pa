@@ -139,7 +139,7 @@ async function withSearchLedger<T>(config: PaConfig, budgetId: string,
 }
 
 export function bailianSearchEndpoint(baseUrl?: string): string | undefined {
-  if (!baseUrl || !/^https:\/\/ws-[a-z0-9]+\.cn-beijing\.maas\.aliyuncs\.com\/compatible-mode\/v1\/?$/.test(baseUrl)) return undefined;
+  if (!baseUrl || !/^https:\/\/(?:ws-[a-z0-9]+\.cn-beijing\.maas|dashscope)\.aliyuncs\.com\/compatible-mode\/v1\/?$/.test(baseUrl)) return undefined;
   return new URL('/apps/anthropic/v1/messages', baseUrl).href;
 }
 
