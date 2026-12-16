@@ -192,7 +192,7 @@ export function buildRemoteSwitchScript({ sha }) {
     `RELEASE_DIR="/opt/pa/releases/${normalizedSha}"`,
     'if [ ! -d "$RELEASE_DIR" ] || [ ! -f "$RELEASE_DIR/dist/qq-cli.js" ]; then',
     '  echo "staged_release_missing" >&2',
-    '  exit 2',
+    '  exit 3',
     'fi',
     'sudo systemctl stop pa.service',
     'for _ in $(seq 1 30); do',
@@ -219,7 +219,7 @@ export function buildRemoteSwitchScript({ sha }) {
     '    const fs = require("node:fs");',
     '    try {',
     '      const s = JSON.parse(fs.readFileSync("/var/lib/pa/qq-service/status.json", "utf8"));',
-    '      const ok = ["ready_waiting_for_mention","QQ Gateway READY","QQ Gateway 已恢复","accepted","sent"].includes(s.state);',
+    '      const ok = ["ready_waiting_for_mention","QQ Gateway 已恢复","accepted","sent"].includes(s.state);',
     '      process.exit(String(s.pid) === process.argv[1] && ok ? 0 : 1);',
     '    } catch { process.exit(1); }',
     '  \' "$PID"; then',
@@ -344,6 +344,28 @@ function resolveCiRunId(sha, root = REPO_ROOT) {
   return { id: String(match.databaseId), status: String(match.status ?? ''), conclusion: String(match.conclusion ?? '') };
 }
 
+export function executeSwitchAndVerify({ runSwitch, runCheck, runRollback }) {
+  const rollbackWith = reason => {
+    let rollbackOk = false;
+    try {
+      runRollback();
+      rollbackOk = true;
+    } catch {}
+    throw new Error(`${reason}; rollback ${rollbackOk ? 'succeeded' : 'FAILED'}`);
+  };
+  try {
+    runSwitch();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'switch failed';
+    if (message.includes('staged_release_missing')) throw error;
+    rollbackWith(message);
+  }
+  const checkResult = runCheck();
+  if (checkResult.error || checkResult.status !== 0) {
+    rollbackWith(`post-switch sync-and-check failed (exit ${checkResult.status ?? 'err'})`);
+  }
+}
+
 function executeLiveDeploy(plan, host, root = REPO_ROOT) {
   const stagingDir = mkdtempSync(join(tmpdir(), 'pa-deploy-'));
   try {
@@ -391,19 +413,13 @@ function executeLiveDeploy(plan, host, root = REPO_ROOT) {
     }
 
     runSshScript(host, plan.scripts.stage, 600000);
-    runSshScript(host, plan.scripts.switch, 120000);
-
-    const checkResult = spawnSync(process.execPath, [resolve(root, 'scripts/ops/sync-and-check.mjs'), '--host', host], {
-      cwd: root, encoding: 'utf8', timeout: 180000, stdio: ['ignore', 'pipe', 'pipe'],
+    executeSwitchAndVerify({
+      runSwitch: () => runSshScript(host, plan.scripts.switch, 120000),
+      runCheck: () => spawnSync(process.execPath, [resolve(root, 'scripts/ops/sync-and-check.mjs'), '--host', host], {
+        cwd: root, encoding: 'utf8', timeout: 180000, stdio: ['ignore', 'pipe', 'pipe'],
+      }),
+      runRollback: () => runSshScript(host, buildRemoteRollbackScript({ targetRelease: prevRelease }), 120000),
     });
-    if (checkResult.error || checkResult.status !== 0) {
-      let rollbackOk = false;
-      try {
-        runSshScript(host, buildRemoteRollbackScript({ targetRelease: prevRelease }), 120000);
-        rollbackOk = true;
-      } catch {}
-      throw new Error(`post-switch sync-and-check failed (exit ${checkResult.status ?? 'err'}); rollback ${rollbackOk ? 'succeeded' : 'FAILED'}`);
-    }
 
     if (!plan.skipPrune) {
       runSshScript(host, 'sudo pa-storage prune --apply', 120000);

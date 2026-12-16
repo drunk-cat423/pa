@@ -1,8 +1,7 @@
 export const MEMORY_IDLE_MS = 600_000;
 export const MEMORY_MAX_WAIT_MS = 1_800_000;
 export const MEMORY_LOW_CONTENT_MAX_WAIT_MS = 14_400_000;
-export const MEMORY_MIN_MESSAGES = 4;
-export const MEMORY_MIN_CHARS = 200;
+export const MEMORY_MIN_MESSAGES = 30;
 
 export interface MemoryScheduleWindow {
   firstContentAt: number;
@@ -14,13 +13,11 @@ export interface MemorySchedulePolicy {
   maxWaitMs?: number;
   lowContentMaxWaitMs?: number;
   minMessages?: number;
-  minChars?: number;
 }
 
 export interface MemoryScheduleActivity {
   hasPending: boolean;
   messageCount: number;
-  charCount: number;
 }
 
 function validTimestamp(value: number): boolean {
@@ -39,8 +36,7 @@ export function materialThresholdMet(
 ): boolean {
   if (!activity) return true;
   const minMessages = policy?.minMessages ?? MEMORY_MIN_MESSAGES;
-  const minChars = policy?.minChars ?? MEMORY_MIN_CHARS;
-  return activity.hasPending || activity.messageCount >= minMessages || activity.charCount >= minChars;
+  return activity.hasPending || activity.messageCount >= minMessages;
 }
 
 export function memoryScheduleNextAt(

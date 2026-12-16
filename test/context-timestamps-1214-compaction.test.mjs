@@ -33,7 +33,10 @@ test('Bailian 1214 模型识别、DashScope 搜索端点与 config 校验', () =
   assert.equal(isBailianDeepSeek({ provider: 'bailian', model: 'deepseek-v4.1-flash' }), true);
   assert.equal(isBailianDeepSeek({ provider: 'bailian', model: 'deepseek-v4-pro' }), true);
   assert.equal(isBailianDeepSeek({ provider: 'bailian', model: 'qwen-max' }), false);
+  assert.equal(supportsImageInput({ provider: 'deepseek', model: 'deepseek-flash' }), true);
   assert.equal(supportsImageInput({ provider: 'bailian', model: 'deepseek-v4.1-flash-1214' }), true);
+  assert.equal(supportsImageInput({ provider: 'bailian', model: 'deepseek-v4-pro' }), false);
+  assert.equal(supportsImageInput({ provider: 'bailian', model: 'deepseek-v4.1-pro-1214' }), false);
 
   const lowPayload = applyModelPayload(
     { provider: 'bailian', model: 'deepseek-v4.1-flash-1214' },
@@ -80,6 +83,7 @@ test('Bailian 1214 模型识别、DashScope 搜索端点与 config 校验', () =
 
   assert.throws(() => readConfig({ ...baseEnv, PA_CHAT_THINKING: 'ultra' }), /PA_CHAT_THINKING/);
   assert.throws(() => readConfig({ ...baseEnv, PA_MEMORY_COMPRESSION_INTERVAL_DAYS: '-1' }), /PA_MEMORY_COMPRESSION_INTERVAL_DAYS/);
+  assert.throws(() => readConfig({ ...baseEnv, PA_MEMORY_COMPRESSION_INTERVAL_DAYS: '366' }), /PA_MEMORY_COMPRESSION_INTERVAL_DAYS/);
 });
 
 test('历史消息输出北京时间 sentAt 与跨天/间隔 time_gap，追加消息保持 KV 前缀完全稳定，Topic 带 createdAt', async t => {
@@ -242,8 +246,13 @@ test('PA_CHAT_THINKING=low 在普通聊天开启轻量思考并在工具续轮�
   assert.equal(requests.length, 2);
   assert.equal(requests[0].enable_thinking, true);
   assert.equal(requests[0].reasoning_effort, 'low');
+  assert.equal(requests[0].max_tokens, undefined);
+  assert.equal(requests[0].max_completion_tokens, undefined);
+  assert.doesNotMatch(JSON.stringify(requests[0].messages), /硬上限/);
   assert.equal(requests[1].enable_thinking, true);
   assert.equal(requests[1].reasoning_effort, 'low');
+  assert.equal(requests[1].max_tokens, undefined);
+  assert.equal(requests[1].max_completion_tokens, undefined);
   const assistantTurn = requests[1].messages.find(m => m.role === 'assistant');
   assert.equal(assistantTurn.reasoning_content, '需要先查一下历史记录');
   assert.deepEqual(requests[0].tools, requests[1].tools);
@@ -345,4 +354,6 @@ test('compression 输出预算与软目标提示及发布切换等待就绪校�
   const switchScript = buildRemoteSwitchScript({ sha: 'a'.repeat(40) });
   assert.match(switchScript, /qq-service\/status\.json/);
   assert.match(switchScript, /pa_service_did_not_become_ready/);
+  assert.match(switchScript, /ready_waiting_for_mention/);
+  assert.equal(switchScript.includes('QQ Gateway READY'), false);
 });

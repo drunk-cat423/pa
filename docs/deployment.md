@@ -81,6 +81,13 @@ systemctl disable --now mysql.service
 
 更新使用新的发布目录，完成构建和检查后停服务、备份数据，再切换 current 并启动。配置和数据不随发布包替换。若只有代码回退可兼容现有 schema，切回旧代码即可；schema 回退需要同一停机快照中的 SQLite 与 Pi JSONL 一起恢复，不能分别拼接。不要重新启动本机实例与服务器实例同时试用。
 
+### 幂等发布切换与跨版本回滚注意事项
+
+- **切换后就绪等待与自动回滚**：使用 `scripts/ops/deploy-release.mjs` 切换 `/opt/pa/current` 并启动 `pa.service` 后，远程脚本仅当 PID 有效且 `/var/lib/pa/qq-service/status.json` 的 `state` 为就绪或正常业务态（`ready_waiting_for_mention`、`QQ Gateway 已恢复`、`accepted`、`sent`，不再将早期的 `"QQ Gateway READY"` 视为就绪）时才认定切换成功。除缺失 staged 发布目录（`staged_release_missing`，`exit 3`）不触发回滚外，**切换后就绪等待失败（`pa_service_did_not_become_ready`）与后续 `sync-and-check.mjs` 校验失败同样触发自动回滚**（`executeSwitchAndVerify` 自动切回切换前 `/opt/pa/current` 并重启服务）。
+- **回滚至 `5c63e6e` 之前版本的跨版本注意事项**：
+  1. **压缩摘要长度约束**：自 `0324028` 起压缩摘要输出预算上限提高到 **8000 字**（`memoryOutputBudget`），而 `5c63e6e` 及更早版本按 `Math.min(2000, Math.floor(tokens * 0.23))`（默认 `PA_MEMORY_MAX_OUTPUT_TOKENS=8192` 下为 **1884 字**）校验续聊摘要上限；虽然旧版聊天读取 `conversation_context_state.summary` 正常，但下次触发压缩时可能因既有摘要偏长或沿用旧上限而拒收/缩水。回退前建议确认停机快照或在必要时按同一快照恢复数据。
+  2. **`.env` 同步回滚约束**：若生产环境 `.env` 已配置 `PA_MODEL=deepseek-v4.1-flash-1214` 或通用 `PA_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1`，回滚到 `5c63e6e` 之前版本时必须同步回滚 `.env` 中对应的模型与工作空间地址——旧版 `bailianSearchEndpoint` 仅识别北京工作空间地址（开启 `PA_SEARCH_ENABLED=true` 时通用地址会直接启动报错），且旧版 `isBailianDeepSeek` 不识别 `1214` 后缀（会导致 `supportsDeveloperRole`、图片识别及百炼 payload 控制退化）。新增的 `PA_CHAT_THINKING` 与 `PA_MEMORY_COMPRESSION_INTERVAL_DAYS` 会被旧版 `readConfig` 静默忽略。
+
 ### schema31增量核对与队列升级
 
 先完成本地回归、服务器构建，停止PA后使用统一storage锁创建`before-schema-31`完整检查点，再以pa用户打开新ConversationStore。迁移新增独立Pi完整性账本、canonical关联索引及research-retention契约1；旧queued且已有run的任务仅修正调度状态，不执行请求。核对原始消息、画像/旧版、研究及整理输入进度和文件哈希，保留env/policy及实际清理drop-in。服务器不重复回归，不手动重试失败研究。

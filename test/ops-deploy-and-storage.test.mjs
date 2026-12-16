@@ -22,6 +22,7 @@ import {
   buildRemoteRollbackScript,
   buildRemoteStageScript,
   buildRemoteSwitchScript,
+  executeSwitchAndVerify,
   parseDeployArgs,
   planDeployment,
   verifyChecksumLine,
@@ -413,11 +414,34 @@ test('deploy-release 解析参数、校验和、脚本生成与 --dry-run 不泄
   assert.equal(stageSkipE2e.includes('node --test'), false);
 
   const switchScript = buildRemoteSwitchScript({ sha });
+  assert.match(switchScript, /staged_release_missing[\s\S]*exit 3/);
   assert.match(switchScript, /sudo systemctl stop pa\.service/);
   assert.match(switchScript, /MainPID/);
   assert.match(switchScript, /sudo pa-storage backup/);
   assert.match(switchScript, /mv -Tf "\$TMP_LINK" \/opt\/pa\/current/);
   assert.match(switchScript, /sudo systemctl start pa\.service/);
+  assert.match(switchScript, /ready_waiting_for_mention/);
+  assert.equal(switchScript.includes('QQ Gateway READY'), false);
+
+  let rollbacks = 0;
+  assert.throws(() => executeSwitchAndVerify({
+    runSwitch: () => { throw new Error('remote ssh step failed (exit 2): pa_service_did_not_become_ready'); },
+    runCheck: () => { throw new Error('unexpected'); },
+    runRollback: () => { rollbacks++; },
+  }), /pa_service_did_not_become_ready; rollback succeeded/);
+  assert.equal(rollbacks, 1);
+  assert.throws(() => executeSwitchAndVerify({
+    runSwitch: () => { throw new Error('remote ssh step failed (exit 3): staged_release_missing'); },
+    runCheck: () => { throw new Error('unexpected'); },
+    runRollback: () => { rollbacks++; },
+  }), /staged_release_missing/);
+  assert.equal(rollbacks, 1);
+  assert.throws(() => executeSwitchAndVerify({
+    runSwitch: () => {},
+    runCheck: () => ({ status: 1 }),
+    runRollback: () => { rollbacks++; },
+  }), /post-switch sync-and-check failed \(exit 1\); rollback succeeded/);
+  assert.equal(rollbacks, 2);
 
   const rollbackScript = buildRemoteRollbackScript({ targetRelease: prevSha });
   assert.match(rollbackScript, new RegExp(`/opt/pa/releases/${prevSha}`));

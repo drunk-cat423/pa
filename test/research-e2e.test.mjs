@@ -241,7 +241,7 @@ test('章节报告不继承聊天输出上限，程序组装长正文；伪调�
   }]);
   assert.equal(await h.handle(f.message('draft', '给我看刚才失败的研究草稿')), 'sent');
   assert.equal(f.requests.filter(r => r.worker).length, workerCount);
-  assert.equal(f.requests.filter(r => r.message).every(r => (r.body.max_tokens ?? r.body.max_completion_tokens) === 4096), true);
+  assert.equal(f.requests.filter(r => r.message).every(r => r.body.max_tokens === undefined && r.body.max_completion_tokens === undefined), true);
 });
 
 test('含链接消息由模型按需调用 web_fetch 读取，取消 verifyLink 强制抓取与未读报错', async t => {

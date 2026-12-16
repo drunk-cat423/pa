@@ -776,9 +776,9 @@
     },
     {
       "file": "test/memory-1m-and-profile-dedup.test.mjs",
-      "name": "后台资料整理门槛：单条短消息不触发10m/30m批处理，达4条/200字/pending/4h兜底或自定义策略才触发",
+      "name": "后台资料整理门槛：不足30条消息（含单条长消息）不触发10m/30m批处理，达30条/pending/4h兜底或自定义策略才触发",
       "basis": "incident",
-      "reason": "避免单条无 pending 的短闲聊在 10 分钟空闲后触发高开销 LLM 资料批处理，保持 pending 与 4h 兜底正常触发并支持测试注入自定义策略。"
+      "reason": "避免不足30条无 pending 闲聊（含单条长消息）在 10 分钟/30 分钟窗口触发高开销 LLM 资料批处理，保持达 30 条、pending 与 4h 兜底正常触发并支持测试注入自定义策略。"
     },
     {
       "file": "test/memory-1m-and-profile-dedup.test.mjs",
@@ -845,6 +845,36 @@
       "name": "ChannelHarness 接入 /research 与 /研究 快捷指令（零 LLM、#1 摘要与 file 报告投递）且不误伤 /researcher",
       "basis": "user_issue",
       "reason": "验证 ChannelHarness 接入 ResearchService.handleCommand 后支持零 LLM 查询/领文件且按被动序号有序发送、不误伤 /researcher。"
+    },
+    {
+      "file": "test/context-timestamps-1214-compaction.test.mjs",
+      "name": "Bailian 1214 模型识别、DashScope 搜索端点与 config 校验",
+      "basis": "critical",
+      "reason": "保障 deepseek-v4.1-flash-1214、通用/工作空间百炼搜索端点、Flash 与 Pro 图片支持边界（Pro 仅纯文本）及 PA_CHAT_THINKING / PA_MEMORY_COMPRESSION_INTERVAL_DAYS（0..365 上限）合法校验，防止错误配置或跨供应商误传图。"
+    },
+    {
+      "file": "test/context-timestamps-1214-compaction.test.mjs",
+      "name": "历史消息输出北京时间 sentAt 与跨天/间隔 time_gap，追加消息保持 KV 前缀完全稳定，Topic 带 createdAt",
+      "basis": "user_issue",
+      "reason": "解决历史会话与检索 Topic 缺少北京时间时间感知导致跨天误判，同时保证追加新消息时前序 history 字节严格不可变、不破坏 KV 缓存前缀。"
+    },
+    {
+      "file": "test/context-timestamps-1214-compaction.test.mjs",
+      "name": "PA_CHAT_THINKING=low 在普通聊天开启轻量思考并在工具续轮保留 reasoning_content",
+      "basis": "user_issue",
+      "reason": "保障开启 PA_CHAT_THINKING 后日常聊天不带 max_tokens 与提示词长度硬上限，并在工具续轮保留 reasoning_content 与完整 tools 前缀。"
+    },
+    {
+      "file": "test/context-timestamps-1214-compaction.test.mjs",
+      "name": "7天周期自动压缩：满足7天且空闲10分钟触发 interval 压缩，未满周期或活跃期不触发，完成后不重复循环，且与85%容量压缩并行",
+      "basis": "user_issue",
+      "reason": "解决低频房间长期未达 85% 容量导致的上下文时间跨度过大，保障默认 7 天周期与 10 分钟空闲触发 interval 压缩、完成后不循环且与 85% 容量压缩并行。"
+    },
+    {
+      "file": "test/context-timestamps-1214-compaction.test.mjs",
+      "name": "compression 输出预算与软目标提示及发布切换等待就绪校验",
+      "basis": "critical",
+      "reason": "保障压缩摘要硬上限提至 8000 字而提示词保持 2000 字软目标且忽略纯表情包，并确保 deploy-release 切换脚本仅认真实就绪态（排除 QQ Gateway READY）以配合失败自动回滚。"
     }
   ]
 }
