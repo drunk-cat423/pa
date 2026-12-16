@@ -8,10 +8,13 @@ import test from 'node:test';
 import { readConfig } from '../dist/config.js';
 import { openRecordedConversation } from '../dist/conversation.js';
 import { memoryWords } from '../dist/memory-text.js';
+import { prepareMemoryWireExtraction } from '../dist/memory-wire.js';
+import { assertMemoryOutputFits, memoryOutputBudget } from '../dist/memory-work.js';
 import { applyModelPayload, isBailianDeepSeek, supportsImageInput } from '../dist/model-capabilities.js';
 import { openConversation } from '../dist/runtime.js';
 import { bailianSearchEndpoint } from '../dist/web-search.js';
 import { ConversationStore } from '../dist/store.js';
+import { buildRemoteSwitchScript } from '../scripts/ops/deploy-release.mjs';
 import { conversationContext } from './fixtures/conversation-context.mjs';
 
 function sseReply(res, delta, finishReason, usage) {
@@ -304,4 +307,40 @@ test('7天周期自动压缩：满足7天且空闲10分钟触发 interval 压缩
   assert.ok(capacityJob);
   assert.equal(capacityJob.reason, 'capacity');
   assert.equal(db.prepare("SELECT COUNT(*) AS c FROM auto_memory_jobs WHERE conversation_id=? AND reason='interval'").get(conv.id).c, 1);
+});
+
+test('compression 输出预算与软目标提示及发布切换等待就绪校验', () => {
+  const cfg = {
+    cwd: process.cwd(),
+    dataDir: join(tmpdir(), 'unused'),
+    provider: 'bailian',
+    model: 'deepseek-v4.1-flash-1214',
+    apiKey: 'k',
+    contextWindow: 1000000,
+    maxOutputTokens: 2048,
+    timeoutMs: 60000,
+    memory: { enabled: true, maxCalls: 0, timeoutMs: 120000, maxOutputTokens: 8192 },
+  };
+  const budget = memoryOutputBudget(cfg, 'compression');
+  assert.equal(budget.summaryCharacters, 2867);
+  assert.equal(budget.topicTotalCharacters, 0);
+
+  const wireInput = {
+    pipeline: 'compression',
+    extractionProtocol: 2,
+    contextProtocol: 1,
+    profileProtocol: 2,
+    outputBudget: budget,
+    job: { id: 'j1', conversationId: 'c1', reason: 'interval', status: 'running', startSeq: 1, endSeq: 1, messageIds: ['m1'], attempts: 1 },
+    roomType: 'group',
+    messages: [{ id: 'm1', conversationId: 'c1', role: 'user', text: 'hi', ingestSeq: 1, createdAt: '2026-12-16T00:00:00Z' }],
+    profiles: [],
+  };
+  assertMemoryOutputFits(wireInput, cfg);
+  const prepared = prepareMemoryWireExtraction(wireInput, cfg.contextWindow);
+  assert.match(prepared.systemPrompt, /建议控制在2293字以内、绝对不超过2867个Unicode字符/);
+
+  const switchScript = buildRemoteSwitchScript({ sha: 'a'.repeat(40) });
+  assert.match(switchScript, /qq-service\/status\.json/);
+  assert.match(switchScript, /pa_service_did_not_become_ready/);
 });

@@ -13,7 +13,10 @@ export class MemoryOutputBudgetError extends Error {
 
 export function memoryOutputBudget(config: PaConfig, pipeline?: AutoMemoryTaskInput['pipeline']): NonNullable<AutoMemoryTaskInput['outputBudget']> {
   const tokens = Math.min(config.memory?.maxOutputTokens ?? config.maxOutputTokens ?? 8192, Math.floor(config.contextWindow / 4));
-  const summaryCharacters = pipeline === 'materials' ? 0 : Math.max(16, Math.min(2000, Math.floor(tokens * 0.23)));
+  const summaryCharacters = pipeline === 'materials' ? 0
+    : pipeline === 'compression'
+      ? Math.max(16, Math.min(3000, Math.floor(tokens * 0.35)))
+      : Math.max(16, Math.min(2000, Math.floor(tokens * 0.23)));
   const topicTotalCharacters = pipeline === 'compression' ? 0 : Math.max(0, Math.min(COMPACT_TOPIC_LIMITS.totalCharacters, Math.floor(tokens * 0.16)));
   return { summaryCharacters, topicCount: Math.min(COMPACT_TOPIC_LIMITS.count, Math.floor(topicTotalCharacters / 120)),
     topicCharacters: Math.min(COMPACT_TOPIC_LIMITS.characters, topicTotalCharacters), topicTotalCharacters };
