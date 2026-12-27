@@ -78,6 +78,9 @@ export class DuplicateMessageError extends Error {
 export { SCHEMA_VERSION };
 const OWNER_ID = 'local-owner';
 const historyTokens = memoryWords;
+type QuotedMessageTarget = NonNullable<ReturnType<ConversationStore['quotedMessage']>>;
+type QuoteResolution = { reference: ContextReference; direct?: QuotedMessageTarget; indexed?: QuotedMessageTarget };
+type ResolvedQuote = { references: ContextReference[]; primaryResolution?: QuoteResolution };
 
 export interface HistoryOptions {
   query?: string; scope?: 'sender' | 'room'; senderId?: string; before?: string; after?: string; limit?: number;
@@ -631,7 +634,7 @@ export class ConversationStore {
       const tokens = historyTokens(options.query ?? '');
       const match = [...new Set(tokens)].map(token => '"' + token.replaceAll('"','""') + '"').join(' OR ');
       const filtered = `SELECT m.id,m.role,m.text,m.ingest_seq,m.sent_at,m.created_at,m.sender_name,m.image_failure,
-        a.external_user_id AS sender_id,p.person_id,inputa.external_user_id AS reply_sender_id,inputp.person_id AS reply_person_id,coalesce(r_in.input_message_id,r_out.input_message_id,rd.source_message_id,failed_task.message_id) AS input_message_id,coalesce(r_in.response_message_id,r_out.response_message_id) AS response_message_id
+        a.external_user_id AS sender_id,p.person_id,inputa.external_user_id AS reply_sender_id,inputp.person_id AS reply_person_id,coalesce(r_in.input_message_id,r_out.input_message_id,rd.source_message_id,failed_task.message_id) AS input_message_id,coalesce(r_in.response_message_id,r_out.response_message_id) AS response_message_id,q.quote_json
         ${match ? ',bm25(message_history_fts) AS score' : ''}
         FROM messages m LEFT JOIN actors a ON a.id=m.actor_id
         LEFT JOIN actor_person_bindings p ON p.actor_id=m.actor_id
@@ -641,6 +644,7 @@ export class ConversationStore {
         LEFT JOIN channel_task_failures cf ON cf.message_id=m.id LEFT JOIN channel_tasks failed_task ON failed_task.id=cf.task_id
         LEFT JOIN messages input ON input.id=coalesce(r_in.input_message_id,r_out.input_message_id,rd.source_message_id,failed_task.message_id) LEFT JOIN actors inputa ON inputa.id=input.actor_id
         LEFT JOIN actor_person_bindings inputp ON inputp.actor_id=input.actor_id
+        LEFT JOIN message_quotes q ON q.message_id=m.id
         LEFT JOIN deliveries d ON d.message_id=m.id
         JOIN conversation_context_messages visible ON visible.message_id=m.id AND visible.conversation_id=m.conversation_id
         ${match ? 'JOIN message_history_fts ON message_history_fts.message_id=m.id' : ''}
@@ -673,7 +677,7 @@ export class ConversationStore {
       if (!match) for (const row of ranked) selected.set(String(row.id),row);
       return { scope, messages: [...selected.values()].sort((a,b) => Number(a.ingest_seq)-Number(b.ingest_seq)).map(row => {
         const images = this.messageImages(conversationId,String(row.id));
-        const contextReferences = this.messageReferences(conversationId,String(row.id));
+        const contextReferences = row.quote_json == null ? [] : this.parseStoredReferences(row.quote_json);
         return {
           id: String(row.id), role: row.role as 'user'|'assistant', text: String(row.text),
           ...(contextReferences.length ? {contextReferences} : {}),
@@ -866,39 +870,44 @@ export class ConversationStore {
     const ref = refs[0];
     const target = this.quotedMessageByStoredId(conversationId, ref.messageId, before, ref.segmentIndex, ref.pageId);
     if (!target) return { status:'missing',reason:'undelivered' };
-    if (platform.status === 'target' && (target.sourceMessageId !== platform.target.sourceMessageId
-      || target.segmentIndex !== platform.target.segmentIndex || target.pageId !== platform.target.pageId)) {
+    if (platform.status === 'target' && !this.sameQuotedTarget(target,platform.target)) {
       return {status:'missing',reason:'conflict'};
     }
     return { status:'target',target };
   }
 
-  private resolvedReferences(conversationId: string, messageId: string, quote: MessageQuote): ContextReference[] {
-    if (quote.referenceConflict) return [{kind:'missing',reason:'conflict'}];
+  private resolveReferences(conversationId: string, messageId: string, quote: MessageQuote): ResolvedQuote {
+    if (quote.referenceConflict) return {references:[{kind:'missing',reason:'conflict'}]};
     const beforeIngestSeq = this.messageIngestSequence(conversationId,messageId);
-    if (beforeIngestSeq === undefined) return [{kind:'missing',reason:'not_visible'}];
+    if (beforeIngestSeq === undefined) return {references:[{kind:'missing',reason:'not_visible'}]};
     const resolve = (externalId?: string, referenceIndex?: string) => {
       const resolution = externalId ? this.quotedMessageResolution(conversationId,externalId,false,beforeIngestSeq) : undefined;
-      if (resolution?.status === 'missing' && resolution.reason === 'ambiguous') return {kind:'missing',reason:'ambiguous'} as const;
+      if (resolution?.status === 'missing' && resolution.reason === 'ambiguous')
+        return {reference:{kind:'missing',reason:'ambiguous'} satisfies ContextReference} satisfies QuoteResolution;
       const direct = resolution?.status === 'target' ? resolution.target : undefined;
       const indexed = referenceIndex ? this.quoteIndexTarget(conversationId,referenceIndex,beforeIngestSeq) : undefined;
-      if (indexed?.status === 'missing' && (indexed.reason!=='unresolved'||(!direct&&!externalId))) {
-        return { kind:'missing',reason:indexed.reason,...(referenceIndex?{referenceIndex}:{}) } satisfies ContextReference;
-      }
       const indexTarget = indexed?.status === 'target' ? indexed.target : undefined;
-      if(externalId&&!direct)return {kind:'missing',reason:indexTarget?'conflict':'unresolved',...(referenceIndex?{referenceIndex}:{})} satisfies ContextReference;
-      if (direct && indexTarget && (direct.sourceMessageId !== indexTarget.sourceMessageId
-        || direct.segmentIndex!==indexTarget.segmentIndex || direct.pageId!==indexTarget.pageId))
-        return { kind:'missing',reason:'conflict',...(referenceIndex?{referenceIndex}:{}) } satisfies ContextReference;
-      const target = indexTarget ?? direct;
-      if (!target?.sourceMessageId) return { kind:'missing',reason:'unresolved',...(referenceIndex?{referenceIndex}:{}) } satisfies ContextReference;
-      return { kind:'message',messageId:target.sourceMessageId,...(referenceIndex?{referenceIndex}:{}),
-        ...(target.pageId ? { pageId: target.pageId } : {}),
-        ...(target.segmentIndex===undefined?{}:{segmentIndex:target.segmentIndex}),...(quote.image?{image:true}:{}) } satisfies ContextReference;
+      let reference: ContextReference;
+      if (indexed?.status === 'missing' && (indexed.reason!=='unresolved'||(!direct&&!externalId)))
+        reference = {kind:'missing',reason:indexed.reason,...(referenceIndex?{referenceIndex}:{})};
+      else if (externalId && !direct)
+        reference = {kind:'missing',reason:indexTarget?'conflict':'unresolved',...(referenceIndex?{referenceIndex}:{})};
+      else if (direct && indexTarget && !this.sameQuotedTarget(direct,indexTarget))
+        reference = {kind:'missing',reason:'conflict',...(referenceIndex?{referenceIndex}:{})};
+      else {
+        const target = indexTarget ?? direct;
+        reference = target?.sourceMessageId
+          ? {kind:'message',messageId:target.sourceMessageId,...(referenceIndex?{referenceIndex}:{}),
+              ...(target.pageId ? {pageId:target.pageId} : {}),...(target.segmentIndex===undefined?{}:{segmentIndex:target.segmentIndex}),
+              ...(quote.image?{image:true}:{})}
+          : {kind:'missing',reason:'unresolved',...(referenceIndex?{referenceIndex}:{})};
+      }
+      return {reference,...(direct?{direct}:{}),...(indexTarget?{indexed:indexTarget}:{})} satisfies QuoteResolution;
     };
 
     const inline = quote.inlineMessages ?? [];
-    const validatedByIndex=new Map<string,{reference:ContextReference;target:NonNullable<ReturnType<ConversationStore['quotedMessage']>>}>();
+    const validatedByIndex=new Map<string,QuoteResolution>();
+    let primaryResolution: QuoteResolution | undefined;
     const references: ContextReference[] = inline.length
       ? inline.map((item,index) => {
         if(index===0&&item.referenceIndex&&quote.referenceIndex&&item.referenceIndex!==quote.referenceIndex)
@@ -906,7 +915,9 @@ export class ConversationStore {
         const referenceIndex = item.referenceIndex ?? (index === 0 ? quote.referenceIndex : undefined);
         const externalId = index === 0 ? quote.messageId : undefined;
         const cached=referenceIndex?validatedByIndex.get(referenceIndex):undefined;
-        const reference = cached?.reference??resolve(externalId,referenceIndex);
+        const resolution = cached??resolve(externalId,referenceIndex);
+        if(index===0)primaryResolution=resolution;
+        const reference = resolution.reference;
         if (reference.kind !== 'message') {
           if (reference.kind!=='missing'||reference.reason !== 'unresolved') return reference;
           const text = [...item.text].slice(0,2000).join('');
@@ -914,18 +925,15 @@ export class ConversationStore {
             ...(item.senderId?{senderId:item.senderId}:{}),senderVerified:false,...(quote.image?{image:true}:{}),
             truncated:Boolean(quote.truncated)||[...item.text].length>2000} satisfies ContextReference;
         }
-        const indexedTarget=referenceIndex&&!cached?this.quoteIndexTarget(conversationId,referenceIndex,beforeIngestSeq):undefined;
-        const target = cached?.target??(externalId ? this.quotedMessage(conversationId,externalId,false,beforeIngestSeq)
-          : indexedTarget?.status==='target'?indexedTarget.target:undefined);
-        if (!target || target.text !== item.text
-          || (target.role === 'user' && item.senderId && target.senderId && item.senderId !== target.senderId)
-          || (target.role === 'assistant' && item.senderId && this.findActor(conversationId,item.senderId)))
+        const target = resolution.indexed ?? resolution.direct;
+        if (!this.inlineQuoteMatches(target,item,conversationId))
           return {kind:'missing',reason:'conflict',...(referenceIndex?{referenceIndex}:{})};
-        if(referenceIndex)validatedByIndex.set(referenceIndex,{reference,target});
+        if(referenceIndex)validatedByIndex.set(referenceIndex,resolution);
         return reference;
       })
       : (quote.messageId || quote.referenceIndex ? (()=>{
-        const reference=resolve(quote.messageId,quote.referenceIndex);
+        primaryResolution=resolve(quote.messageId,quote.referenceIndex);
+        const reference=primaryResolution.reference;
         return quote.image&&reference.kind==='missing'&&reference.reason==='unresolved'
           ? [{kind:'platform_fragment',text:'',...(quote.referenceIndex?{referenceIndex:quote.referenceIndex}:{}),
               senderVerified:false,image:true,truncated:Boolean(quote.truncated)} satisfies ContextReference]
@@ -939,12 +947,23 @@ export class ConversationStore {
       if(seen.has(key))return false;
       seen.add(key);return true;
     });
-    return parseContextReferences(uniqueReferences) ?? [{kind:'missing',reason:'unresolved'}];
+    return {references:parseContextReferences(uniqueReferences) ?? [{kind:'missing',reason:'unresolved'}],...(primaryResolution?{primaryResolution}:{})};
   }
 
-  private captureMessageReferences(conversationId: string, messageId: string, quote: MessageQuote | undefined): void {
-    if (!quote) return;
-    const parsed = this.resolvedReferences(conversationId, messageId, quote);
+  private sameQuotedTarget(left: QuotedMessageTarget, right: QuotedMessageTarget): boolean {
+    return left.sourceMessageId === right.sourceMessageId && left.segmentIndex === right.segmentIndex && left.pageId === right.pageId;
+  }
+
+  private inlineQuoteMatches(target: QuotedMessageTarget | undefined, inline: NonNullable<MessageQuote['inlineMessages']>[number], conversationId: string): boolean {
+    return Boolean(target && target.text === inline.text
+      && !(target.role === 'user' && inline.senderId && target.senderId && inline.senderId !== target.senderId)
+      && !(target.role === 'assistant' && inline.senderId && this.findActor(conversationId,inline.senderId)));
+  }
+
+  private captureMessageReferences(conversationId: string, messageId: string, quote: MessageQuote | undefined): QuotedMessageTarget | undefined {
+    if (!quote) return undefined;
+    const resolved = this.resolveReferences(conversationId,messageId,quote);
+    const parsed = resolved.references;
     if (!parsed.length) return;
     for (const reference of parsed) if (reference.kind === 'message' && reference.referenceIndex) {
       this.db.prepare(`INSERT INTO message_quote_map(conversation_id,reference_index,message_id,citing_message_id)
@@ -953,32 +972,35 @@ export class ConversationStore {
         .run(conversationId,reference.referenceIndex,reference.messageId,messageId,conversationId,reference.referenceIndex,reference.messageId);
     }
     this.db.prepare('INSERT INTO message_quotes(message_id,quote_json) VALUES (?,?)').run(messageId,JSON.stringify(parsed));
-    if (quote.referenceConflict || !quote.messageId || !parsed.some(ref => ref.kind === 'missing' && ref.reason === 'conflict')) return;
+    const primaryTarget = parsed[0]?.kind === 'message'
+      ? resolved.primaryResolution?.direct ?? resolved.primaryResolution?.indexed : undefined;
+    if (quote.referenceConflict || !quote.messageId || !parsed.some(ref => ref.kind === 'missing' && ref.reason === 'conflict')) return primaryTarget;
     const inline = quote.inlineMessages?.[0];
     const referenceIndex = quote.referenceIndex ?? inline?.referenceIndex;
-    const beforeIngestSeq = this.messageIngestSequence(conversationId,messageId);
-    const direct = quote.messageId && beforeIngestSeq !== undefined
-      ? this.quotedMessage(conversationId,quote.messageId,false,beforeIngestSeq) : undefined;
-    const inlineMatches = !inline || (direct && inline.text === direct.text
-      && !(direct.role === 'user' && inline.senderId && direct.senderId && inline.senderId !== direct.senderId)
-      && !(direct.role === 'assistant' && inline.senderId && this.findActor(conversationId,inline.senderId)));
+    const primary = resolved.primaryResolution;
+    const direct = primary?.direct;
+    const inlineMatches = !inline || this.inlineQuoteMatches(direct,inline,conversationId);
     if (referenceIndex && direct?.sourceMessageId && inlineMatches
       && (!quote.referenceIndex || !inline?.referenceIndex || quote.referenceIndex === inline.referenceIndex)) {
-      const indexed = this.quoteIndexTarget(conversationId,referenceIndex,beforeIngestSeq);
-      if ((indexed.status === 'missing' && indexed.reason === 'conflict')
-        || (indexed.status === 'target' && (indexed.target.sourceMessageId !== direct.sourceMessageId
-          || indexed.target.segmentIndex !== direct.segmentIndex || indexed.target.pageId !== direct.pageId))) {
+      const indexed = primary?.indexed;
+      if ((primary?.reference.kind === 'missing' && primary.reference.reason === 'conflict')
+        || (indexed && !this.sameQuotedTarget(indexed,direct))) {
         this.db.prepare('INSERT OR IGNORE INTO message_quote_map(conversation_id,reference_index,message_id,citing_message_id) VALUES (?,?,?,?)')
           .run(conversationId,referenceIndex,direct.sourceMessageId,messageId);
       }
     }
+    return primaryTarget;
   }
 
   messageReferences(conversationId: string, messageId: string, legacyQuote?: MessageQuote): ContextReference[] {
     const row = this.db.prepare(`SELECT q.quote_json FROM message_quotes q JOIN messages m ON m.id=q.message_id
       WHERE m.conversation_id=? AND m.id=?`).get(conversationId,messageId);
-    if (!row) return legacyQuote ? this.resolvedReferences(conversationId, messageId, legacyQuote) : [];
-    const references = parseContextReferences(JSON.parse(String(row.quote_json)) as unknown);
+    if (!row) return legacyQuote ? this.resolveReferences(conversationId,messageId,legacyQuote).references : [];
+    return this.parseStoredReferences(row.quote_json);
+  }
+
+  private parseStoredReferences(quoteJson: unknown): ContextReference[] {
+    const references = parseContextReferences(JSON.parse(String(quoteJson)) as unknown);
     if (!references) throw new MemoryError('持久引用格式无效。');
     return references;
   }
@@ -1025,10 +1047,7 @@ export class ConversationStore {
         external?.senderName ?? null, external?.messageKind ?? 'chat', external?.sentAt === undefined ? null : normalizeMemoryTime(external.sentAt),external?.imageFailure ?? null);
     if(external?.mentionedSenderIds?.length) this.db.prepare('INSERT INTO message_profile_context VALUES (?,?)')
       .run(messageId,JSON.stringify([...new Set(external.mentionedSenderIds)]));
-    const quote = external?.quote;
-    this.captureMessageReferences(conversationId,messageId,quote);
-    const quoted = quote?.messageId ? this.quotedMessage(conversationId,quote.messageId)
-      : quote?.referenceIndex ? this.quotedMessage(conversationId,quote.referenceIndex,true) : undefined;
+    const quoted = this.captureMessageReferences(conversationId,messageId,external?.quote);
     const images = [...(external?.images ?? [])];
     for (const image of quoted?.images ?? []) if (!images.some(item => item.imageId === image.imageId)) images.push({ ...image, quoted: true,
       ...(!image.sourceSenderId && quoted?.senderId ? { sourceSenderId: quoted.senderId } : {}) });
