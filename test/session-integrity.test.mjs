@@ -8,7 +8,6 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { openRecordedConversation } from '../dist/conversation.js';
 import { ConversationStore } from '../dist/store.js';
-import { SessionIntegrity } from '../dist/session-integrity.js';
 import { DiagnosticLog } from '../dist/diagnostics.js';
 import { validateResearchRetentionContract } from '../scripts/deployment/research-retention-contract.mjs';
 
@@ -22,7 +21,6 @@ async function fixture(t) {
   const store = new ConversationStore(join(config.dataDir,'pa.sqlite'));
   const db = store.db;
   const conversation = store.ensureConversation(key,canonical,route);
-  const verifier = new SessionIntegrity(store.sessionIntegrity,conversation.id,key,canonical);
   t.after(async () => { store.close(); await fs.rm(directory,{recursive:true,force:true}); });
   async function seed(n, completed = true) {
     const external = {eventId:`event-${n}`,senderId:'person',modelInputText:`question-${n}`};
@@ -42,7 +40,7 @@ async function fixture(t) {
     if(completed) store.completeRun(run.id,`answer-${n}`,`user-${n}`,`assistant-${n}`);
     return {file,run,lines};
   }
-  return {config,key,route,canonical,conversation,store,db,verifier,seed};
+  return {config,key,route,canonical,conversation,store,db,seed};
 }
 
 test('诊断证据缺失、不完整或脱敏改变答案均不恢复业务，也不重新执行模型',async t=>{
@@ -105,7 +103,7 @@ test('真实模型回复已返回但SQLite完成失败时，重启只恢复最�
 test('schema v34 卸载 6 个 session_integrity 死触发器并完整保留历史账本表与记录', async t => {
   const f = await fixture(t);
   await f.seed(1, true);
-  assert.equal(f.db.prepare('PRAGMA user_version').get().user_version, 35);
+  assert.equal(f.db.prepare('PRAGMA user_version').get().user_version, 36);
   assert.deepEqual(
     f.db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'session_integrity_%'").all(),
     [],
@@ -137,7 +135,7 @@ test('schema v34 卸载 6 个 session_integrity 死触发器并完整保留历�
 
   const upgraded = new ConversationStore(join(f.config.dataDir, 'pa.sqlite'));
   try {
-  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 35);
+  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 36);
     assert.deepEqual(
       upgraded.db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'session_integrity_%'").all(),
       [],

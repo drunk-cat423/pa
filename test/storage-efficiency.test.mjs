@@ -79,7 +79,7 @@ test('批量历史读取保持1000条逐条查询结果并将SQL准备次数降�
 
 test('热路径索引不升业务版本，空闲后台与提醒及Trending零写事务且1小时回执清理随假时钟触发',async t=>{
   const f=fixture(t);
-  assert.equal(f.db.prepare('PRAGMA user_version').get().user_version,35);
+  assert.equal(f.db.prepare('PRAGMA user_version').get().user_version,36);
   assert.equal(f.db.prepare('PRAGMA temp_store').get().temp_store,2);
   const indexes=new Set(f.db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map(r=>String(r.name)));
   for(const name of [

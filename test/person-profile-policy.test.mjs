@@ -1,4 +1,5 @@
 import { memoryWords } from '../dist/memory-text.js';
+import { readProfileRevision } from '../dist/profile-history.js';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -256,6 +257,8 @@ test('本地审阅去除已确认任务问句污染，旧画像与原文保留�
     const confirmation=f.inbound('我再次确认自己长期学习数学');
     f.inspect(db=>db.prepare('INSERT INTO person_profile_revision_sources VALUES (?,?,?,?)')
       .run(personId,before.baseVersion,2,confirmation.existingMessageId));
+    const unchanged = f.store.autoMemory.reviewProfile(personId, before.baseVersion, [0,1,2]);
+    assert.equal(unchanged.afterVersion,before.baseVersion,'审阅未改变事实，不能创建相同版本');
     assert.throws(() => f.store.autoMemory.reviewProfile(personId, before.baseVersion, [0, 0]), /索引无效/);
     assert.throws(() => f.store.autoMemory.reviewProfile(personId, before.baseVersion, [3]), /超出完整基线/);
     assert.throws(() => f.store.autoMemory.reviewProfile(personId, before.baseVersion, [0], [{factIndex:1,content:'不能从移除项创建新事实'}]), /归纳条目/);
@@ -263,11 +266,11 @@ test('本地审阅去除已确认任务问句污染，旧画像与原文保留�
     assert.deepEqual(f.store.autoMemory.reviewProfile(personId, before.baseVersion, [2, 0], [{factIndex:2,content:reworded.content}]), {
       beforeVersion: before.baseVersion, afterVersion: before.baseVersion + 1, beforeCount: 3, afterCount: 2 });
     assert.deepEqual(f.store.autoMemory.profile(personId).facts, [before.facts[0], reworded]);
-    assert.deepEqual(JSON.parse(f.inspect(db => db.prepare('SELECT facts_json FROM person_profile_revisions WHERE person_id=? AND revision=?')
-      .get(personId, before.baseVersion)).facts_json), facts);
+    const history = f.inspect(db => readProfileRevision(db,personId,before.baseVersion));
+    assert.deepEqual(history.facts,facts);
     assert.equal(f.inspect(db => db.prepare('SELECT text FROM messages WHERE id=?').get(source.existingMessageId)).text, text);
-    assert.equal(f.inspect(db => db.prepare('SELECT COUNT(*) AS n FROM person_profile_revision_sources WHERE person_id=? AND revision=?')
-      .get(personId, before.baseVersion)).n, 4);
+    assert.equal(history.sources.flat().length,4);
+    assert.ok(history.sources[2].includes(confirmation.existingMessageId));
     assert.equal(f.inspect(db=>db.prepare('SELECT count(*) n FROM person_profile_revision_sources WHERE person_id=? AND revision=? AND fact_index=1 AND message_id=?')
       .get(personId,before.baseVersion+1,confirmation.existingMessageId)).n,1,'rewording keeps supplementary confirmation chronology');
     assert.throws(() => f.store.autoMemory.reviewProfile(personId, before.baseVersion, [0]), /版本冲突/);

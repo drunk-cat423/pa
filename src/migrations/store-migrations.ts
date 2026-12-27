@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { InboundMessage } from '../channel-types.js';
 import { migrateMemoryV35 } from './memory-v35.js';
+import { migrateProfileHistory } from '../profile-history.js';
 import {
   migrateAutoMemory,
   migrateMaterialBackfill,
@@ -17,7 +18,7 @@ import { dropSessionIntegrityTriggers, migrateSessionIntegrity } from '../sessio
 import { inImmediateTransaction } from '../sqlite-utils.js';
 import { migrateReminderDelivery, migrateWorkLedger } from '../work-ledger-store.js';
 
-export const SCHEMA_VERSION = 35;
+export const SCHEMA_VERSION = 36;
 const OWNER_ID = 'local-owner';
 
 export function ensureHotPathIndexes(db: DatabaseSync): void {
@@ -489,6 +490,7 @@ export function runStoreMigrations(db: DatabaseSync, databasePath: string, nowIs
     if (version < 33) migrateReminderDelivery(db);
     if (version < 34) dropSessionIntegrityTriggers(db);
     if (version < 35) migrateMemoryV35(db);
+    if (version < 36) migrateProfileHistory(db);
     if (db.prepare('PRAGMA foreign_key_check').all().length > 0) throw new Error('数据库迁移后的外键校验失败。');
     ensureHotPathIndexes(db);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);

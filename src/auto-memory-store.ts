@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { MemoryError, type PrimaryPerson } from './memory-types.js';
 import type { AutoMemoryJob, AutoMemoryMessage, AutoMemoryPipeline, AutoMemoryReason, AutoMemoryTaskInput, MaterialBackfillBatch, MaterialBackfillLimits, MaterialBackfillPlan, MaterialBackfillRun, PersonProfile, PersonProfilePending, ProfileFact, ProfileObservation, ProfileObservationOperation, TopicRecord, ValidatedExtract } from './auto-memory-types.js';
 import { SelfProfileStore } from './self-profile-store.js';
+import { archiveProfileRevision } from './profile-history.js';
 import { flushRetiredTopics, stageRetiredTopics } from './memory-topic-archive.js';
 import { memoryWords, rawMemoryWords, STOP_WORDS } from './memory-text.js';
 import { assertProfileCapacity, PERSON_PROFILE_OBSERVATION_LIMITS, PROFILE_OBSERVATION_SCENE_GAP_MS, profileCapacity } from './profile-limits.js';
@@ -157,7 +158,10 @@ export class AutoMemoryStore {
           this.db.prepare('UPDATE person_fragments SET person_id=? WHERE person_id=?').run(next,previous);
           const old=this.profile(previous); const target=this.profile(next);
           const transferable=old.facts.filter(f=>!target.facts.some(current=>sameFact(current,f)));
-          if(transferable.length) this.writeProfile({...target,facts:[...target.facts,...transferable]},null);
+          if (transferable.length) {
+            this.writeProfile({...target,facts:[...target.facts,...transferable]},null);
+            archiveProfileRevision(this.db,target.personId,target.baseVersion);
+          }
         }
       }
       const seen=new Set<string>();
@@ -1077,6 +1081,9 @@ export class AutoMemoryStore {
       const replacements=new Map(rewrites.map(item=>[item.factIndex,item.content]));
       const facts=mergeProfileFacts(before.flatMap((fact,index)=>retained.has(index)
         ?[{...fact,content:replacements.get(index)??fact.content}]:[]));
+      if (facts.length === before.length && facts.every((entry,i) => sameFact(entry,before[i]!))) {
+        return {beforeVersion,afterVersion:beforeVersion,beforeCount:before.length,afterCount:facts.length};
+      }
       this.writeProfile({personId,baseVersion:beforeVersion,facts},null);
       // Rewording changes the content key, but not the original provenance or
       // chronology. Keep supplementary confirmations as well as primary IDs.
@@ -1088,6 +1095,7 @@ export class AutoMemoryStore {
           WHERE person_id=? AND revision=? AND fact_index=?`)
           .run(beforeVersion+1,next,personId,beforeVersion,index);
       });
+      archiveProfileRevision(this.db,personId,beforeVersion);
       return {beforeVersion,afterVersion:beforeVersion+1,beforeCount:before.length,afterCount:facts.length};
     });
   }
@@ -1345,7 +1353,8 @@ export class AutoMemoryStore {
         assertProfileCapacity({...profile,facts:normalizedFacts});
         const previousRow=this.db.prepare('SELECT facts_json FROM person_profile_revisions WHERE person_id=? AND revision=?')
           .get(profile.personId,profile.baseVersion);
-        const previousFacts=previousRow?mergeProfileFacts(parseFrozen<ProfileFact[]>(previousRow.facts_json)):[];
+        const fullPrevious=previousRow?parseFrozen<ProfileFact[]>(previousRow.facts_json):[];
+        const previousFacts=mergeProfileFacts(fullPrevious);
         const hasFactChanges=normalizedFacts.length!==previousFacts.length
           ||normalizedFacts.some((fact,index)=>!sameFact(fact,previousFacts[index]!)||(fact.field??null)!==(previousFacts[index]!.field??null));
         const hasPendingMutation=pendingResults.some(result=>result.status!=='deferred');
@@ -1359,13 +1368,11 @@ export class AutoMemoryStore {
         if (input.memoryVersion === 2) this.commitProfileObservations(profile, input, observationOperations);
         if(!hasProfileMutation) continue;
         this.writeProfile(profile,jobId);
-        if(input.materialsProtocol===3 && hasProfileMutation) {
+        if(input.materialsProtocol===3) {
           // Pure baseline consolidation changes wording, but keeps the baseline's
           // confirmed chronology. Locate sources in the full stored revision;
           // the visible baseline may have filtered expired facts out of its array.
-          const previous=this.db.prepare('SELECT facts_json FROM person_profile_revisions WHERE person_id=? AND revision=?')
-            .get(profile.personId,profile.baseVersion);
-          const previousFacts=previous?parseFrozen<ProfileFact[]>(previous.facts_json):[];
+          const previousFacts=fullPrevious;
           for(const update of profile.updates??[]) if(update.evidence.length===0) {
             const target=normalizedFacts.findIndex(fact=>sameFactContent(fact,profile.facts[update.factIndex]!));
             for(const index of update.baselineFactIndexes??[]) {
@@ -1379,14 +1386,14 @@ export class AutoMemoryStore {
           }
         }
         const evidenceSources=new Map([...input.messages,...(input.profileSources??[]),...(input.materialsProtocol===3?input.recoveryReviewMessages??[]:[])].map(message=>[message.id,message]));
-        for(const update of hasProfileMutation ? profile.updates??[] : []) for(const evidence of update.evidence) {
+        for(const update of profile.updates??[]) for(const evidence of update.evidence) {
           const source=evidenceSources.get(evidence.messageId)!;
           const target=normalizedFacts.findIndex(fact=>sameFactContent(fact,profile.facts[update.factIndex]!));
           this.db.prepare('INSERT OR IGNORE INTO person_profile_subject_updates VALUES (?,?,?,?,?,?,?)')
             .run(profile.personId,profile.baseVersion+1,target,evidence.messageId,source.personId!,
               JSON.stringify({messageId:evidence.messageId,subjectKind:evidence.subjectKind}),timestamp());
         }
-        for(const result of hasProfileMutation ? pendingResults : []) {
+        for(const result of pendingResults) {
           const capturedItem=baseline.pending!.find(item=>item.id===result.pendingId)!;
           const mergedFact=result.status==='merged'?profile.facts[result.factIndex]:undefined;
           const normalizedIndex=mergedFact?normalizedFacts.findIndex(fact=>sameFactContent(fact,mergedFact)):null;
@@ -1409,6 +1416,7 @@ export class AutoMemoryStore {
             if(removed.changes!==1) throw new Error('人物待整理队列发生并发变更。');
           }
         }
+        archiveProfileRevision(this.db,profile.personId,profile.baseVersion);
       }
       if(input.profiles.some(profile=>(profileCapacity(profile).needsConsolidation||profileCapacity(profile).exceedsLimits||(profile.pending?.length??0)>0)
         &&!updated.has(profile.personId))) throw new Error('本批次遗漏了需要收敛或处理待整理条目的人物画像。');
@@ -1856,20 +1864,21 @@ export class AutoMemoryStore {
   private topicEvidence(conversationId:string, ids:readonly string[], beforeMessageId?:string) {
     const byTopic = new Map<string, { range?:TopicRecord['sourceRange']; exact:string[]; members:string[]; visible:boolean }>();
     if (!ids.length) return byTopic;
-    const sourceRows = this.db.prepare(`WITH candidates AS (
+    // Restrict joins to the small FTS shortlist before expanding any legacy ranges.
+    const sourceRows = this.db.prepare(`WITH candidates AS MATERIALIZED (
         SELECT t.id,t.conversation_id,t.job_id,s.start_ordinal,s.end_ordinal
-        FROM memory_topics t JOIN json_each(?) requested ON requested.value=t.id
+        FROM json_each(?) requested CROSS JOIN memory_topics t ON requested.value=t.id
         LEFT JOIN memory_topic_scopes s ON s.topic_id=t.id
         WHERE t.conversation_id=?
       ), members AS (
         SELECT c.id AS topic_id,tm.message_id,'exact' AS source_kind FROM candidates c
-          JOIN memory_topic_messages tm ON tm.topic_id=c.id
+          CROSS JOIN memory_topic_messages tm ON tm.topic_id=c.id
         UNION ALL
         SELECT c.id AS topic_id,jm.message_id,'range' AS source_kind FROM candidates c
-          JOIN auto_memory_context_job_messages jm ON jm.job_id=c.job_id AND jm.ordinal BETWEEN c.start_ordinal AND c.end_ordinal
+          CROSS JOIN auto_memory_context_job_messages jm ON jm.job_id=c.job_id AND jm.ordinal BETWEEN c.start_ordinal AND c.end_ordinal
         UNION ALL
         SELECT c.id AS topic_id,jm.message_id,'range' AS source_kind FROM candidates c
-          JOIN auto_memory_material_job_messages jm ON jm.job_id=c.job_id AND jm.ordinal BETWEEN c.start_ordinal AND c.end_ordinal
+          CROSS JOIN auto_memory_material_job_messages jm ON jm.job_id=c.job_id AND jm.ordinal BETWEEN c.start_ordinal AND c.end_ordinal
       )
       SELECT c.id AS topic_id,c.start_ordinal,c.end_ordinal,m.message_id,m.source_kind,visible.seq AS visible_seq,
         (SELECT boundary.seq FROM conversation_context_messages boundary

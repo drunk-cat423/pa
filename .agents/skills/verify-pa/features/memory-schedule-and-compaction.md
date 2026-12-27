@@ -19,7 +19,7 @@ New material batches only maintain person profiles and the AI profile. Compressi
 
 Build with `npm run build`. Use a new directory outside the repository for `RUN_DIR`. Run the skill's doctor there before driving this feature.
 
-Run `node .agents/skills/verify-pa/scripts/verify-pa.mjs drive memory-schedule-and-compaction --run-dir "$RUN_DIR"`. The driver controls the clock in five temporary SQLite stores. In `artifacts/memory-schedule-and-compaction.json`, expect four `profiles` steps, two observation sources, revision fact counts [1, 1, 0], one indexed topic and one committed summary. A wording-only edit retains the original evidence. Cleanup preserves the artifact. No live model, QQ account or production database is needed.
+Run `node .agents/skills/verify-pa/scripts/verify-pa.mjs drive memory-schedule-and-compaction --run-dir "$RUN_DIR"`. The driver controls the clock in five temporary SQLite stores. In `artifacts/memory-schedule-and-compaction.json`, expect four `profiles` steps, two observation sources, reconstructed revision fact counts [1, 1, 0] and link counts [2, 2, 0], one indexed topic and one committed summary. A wording-only edit retains the original evidence. Cleanup preserves the artifact. No live model, QQ account or production database is needed.
 
 ## Gotchas
 

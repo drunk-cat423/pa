@@ -18,7 +18,7 @@
 | 已确认并发与本地效率回归 | `web-search.ts`、`research-service.ts`、`auto-memory-store.ts`、`context-tokens.ts` | [效率修复](efficiency.md) | `efficiency`；只覆盖本轮确认问题 |
 | 拉取仓库、对齐线上版本、只读状态巡检 | `scripts/ops/sync-and-check.mjs`、`scripts/ops/server-status.mjs` | [同步与巡检](operations.md) | 脚本修改用 `ops`；日常巡检不启动产品或跑全套回归 |
 | 对话、单阶段工具循环与按需记忆 | `runtime.ts`、`turn-plan.ts`、`channel-harness.ts`、`cli.ts` | [模块与边界](development.md#模块与边界)、[循环流程](design/companion-tool-loop.md) | `chat` |
-| 画像、待观察与话题归档 | `auto-memory.ts`、`auto-memory-store.ts`、`profile-observations.ts`、`material-profile-wire.ts`、`memory-topic-archive.ts` | [记忆](memory.md) | `memory` |
+| 画像、待观察与话题归档 | `auto-memory.ts`、`auto-memory-store.ts`、`profile-observations.ts`、`profile-history.ts`、`material-profile-wire.ts`、`memory-topic-archive.ts` | [记忆](memory.md) | `memory` |
 | AI性格表达、画像归属及真实对话回放 | `runtime.ts`、`turn-plan.ts`、`profile-policy.ts`、`context-people.ts` | [画像与表达验证](profile-behavior.md)、[缓存契约](context-cache.md)、[对话实测Skill](../.agents/skills/companion-prompt-eval/SKILL.md) | 先 `cache` 及受影响的画像/归属回归；真实调用按本次授权，预览不自动部署 |
 | 引用、压缩、历史线索及工具回查 | `conversation.ts`、`context-references.ts`、`context-compaction.ts`、`context-builder.ts`、`runtime.ts` | [存储](storage.md)、[缓存](context-cache.md) | `context`、`cache`，改动渠道时加 `delivery` |
 | 缓存前缀、命中骤降、提示/工具投影或 Pi 升级 | `runtime.ts`、`scripts/ops/server-status.mjs` | [缓存契约与故障检查](context-cache.md) | `cache`；按实际 HTTP 请求核对前缀，巡检读取真实用量及指纹 |
@@ -29,7 +29,7 @@
 | 登记项目的 Codex 只读分析 | `codex-read-service.ts`、`task-coordinator/` | [配置与限制](codex-project-read.md) | `node scripts/verify-pa-tasks.mjs run CODEX-READ` |
 | 旧 Codex 与发布退役兼容 | `codex-service.ts`、`publish-inbox.ts`、`pa-publisher.mjs` | [退役与历史读取](codex-tasks.md) | `delegation`；工具投影变动另跑 `cache` |
 | 搜索、抓网页、代理、图片 | `web-search.ts`、`web-fetch*.ts`、`image-assets.ts`、`image-context.ts` | [开发说明](development.md)、[网页代理](deployment.md#pa-网页读取代理) | `web` |
-| SQLite 工具、schema v35、迁移与任务状态 | `sqlite-utils.ts`、`migrations/store-migrations.ts`、`store.ts`、`auto-memory-store.ts`、`research-store.ts` | [存储](storage.md) | `storage`，再加受影响业务范围 |
+| SQLite 工具、schema v36、迁移与任务状态 | `sqlite-utils.ts`、`migrations/store-migrations.ts`、`store.ts`、`auto-memory-store.ts`、`research-store.ts` | [存储](storage.md) | `storage`，再加受影响业务范围 |
 | 每日晨报聚合与推送 | `briefing-service.ts`、`briefing-store.ts`、`channel-harness.ts` | [运行机制清单](runtime-state.md) | `briefing`、`delivery` |
 | 私聊文档收件箱与 `/doc` 分页 | `document-assets.ts`、`channel-harness.ts` | [运行机制清单](runtime-state.md) | `documents`、`delivery` |
 | 本机只读 Web 控制台 | `console-server.ts`、`console-cli.ts`、`console-data*.ts` | [运行机制清单](runtime-state.md) | `console` |

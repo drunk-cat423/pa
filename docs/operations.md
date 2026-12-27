@@ -49,7 +49,7 @@ node scripts/ops/sync-and-check.mjs --hours 48
 
 ### 记忆升级巡检
 
-本版预期业务库为 v35。核对部署版本与库版本后，分别检查压缩进度、资料任务的失败与恢复、待归档话题数量。只读统计可用 `SELECT COUNT(*) FROM memory_topic_outbox WHERE topic_id IS NULL`。持续积压时先查本地写入和索引错误，保留原记录。重建索引无须重跑模型。旧任务没有 `memory_v2_jobs` 标记属于正常情况。版本切换与跨版本恢复见[部署说明](deployment.md#schema35-记忆与上下文)。
+本版预期业务库为 v36。核对部署版本与库版本后，分别检查压缩进度、资料任务的失败与恢复、待归档话题数量。只读统计可用 `SELECT COUNT(*) FROM memory_topic_outbox WHERE topic_id IS NULL`。持续积压时先查本地写入和索引错误，保留原记录。重建索引无须重跑模型。旧任务没有 `memory_v2_jobs` 标记属于正常情况。版本切换与跨版本恢复见[部署说明](deployment.md#schema36-画像与记忆)。
 
 ## 维护和验证
 

@@ -775,6 +775,7 @@ async function driveChatThinkingAndOutput(runDir) {
 }
 
 async function driveMemoryScheduleAndCompaction(runDir) {
+  const { readProfileRevision } = await importDist('profile-history.js');
   const { readAutoMemoryConfig } = await importDist('config.js');
   const { ConversationStore } = await importDist('store.js');
   const { memoryOutputBudget, assertMemoryOutputFits } = await importDist('memory-work.js');
@@ -1074,7 +1075,10 @@ async function driveMemoryScheduleAndCompaction(runDir) {
     ),
     observationState: readOnlySqlite(db3Path, db => ({
       observations: db.prepare('SELECT status,json_array_length(source_ids_json) AS sources FROM profile_observations').all(),
-      revisions: db.prepare('SELECT revision,json_array_length(facts_json) AS facts FROM person_profile_revisions ORDER BY revision').all(),
+      revisions: db.prepare('SELECT person_id,revision FROM person_profile_revisions ORDER BY revision').all().map(row => {
+        const state = readProfileRevision(db,row.person_id,row.revision);
+        return {revision:row.revision,facts:state.facts.length,links:state.sources.flat().length};
+      }),
       components: db.prepare('SELECT component,status FROM auto_memory_component_results ORDER BY rowid').all(),
     })),
     thirtyMessagesJobs: readOnlySqlite(db3Path, db =>
@@ -1098,6 +1102,7 @@ async function driveMemoryScheduleAndCompaction(runDir) {
   assert.equal(sqliteSecondViews.periodicAndCapacity.summaries,1);
   assert.deepEqual(sqliteSecondViews.observationState.observations.map(v=>[v.status,v.sources]), [['promoted',2]]);
   assert.deepEqual(sqliteSecondViews.observationState.revisions.map(v=>v.facts),[1,1,0]);
+  assert.deepEqual(sqliteSecondViews.observationState.revisions.map(v=>v.links),[2,2,0]);
 
   return {
     feature: 'memory-schedule-and-compaction',
