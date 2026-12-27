@@ -334,7 +334,7 @@ test('7天周期自动压缩：满足7天且空闲10分钟触发 interval 压缩
   assert.equal(db.prepare("SELECT COUNT(*) AS c FROM auto_memory_jobs WHERE conversation_id=? AND reason='interval'").get(conv.id).c, 1);
 });
 
-test('现代压缩 wire 将结构来源映射为局部短号并拒绝未声明来源', () => {
+test('结构化摘要只接受本批和上一版保留的来源短号', () => {
   const input = {
     memoryVersion: 2, pipeline: 'compression', extractionProtocol: 2, contextProtocol: 1, profileProtocol: 2,
     job: { id: 'wire-job', conversationId: 'wire-room', reason: 'capacity', status: 'running', startSeq: 1, endSeq: 1, messageIds: ['new-id'], attempts: 1 },
@@ -345,7 +345,7 @@ test('现代压缩 wire 将结构来源映射为局部短号并拒绝未声明�
   const wire = prepareMemoryWireExtraction(input, 100_000);
   const projected = JSON.parse(wire.userContent);
   assert.equal(projected.previousContextSummary.items[0].sources[0], 'm1');
-  assert.match(wire.systemPrompt, /previousSummary若存在但没有结构和来源/);
+  assert.equal(projected.previousSummary, undefined, '已有结构时不重复发送渲染的摘要文本');
   const decoded = decodeMemoryWireResponse({ overview: '当前摘要', items: [{ kind: 'decision', text: '新增决定', sources: ['m0'] }],
     archive: [{ summary: '已退场主题', sources: ['m1'] }] }, input);
   assert.deepEqual(decoded.contextSummary.items[0].messageIds, ['new-id']);
@@ -353,7 +353,7 @@ test('现代压缩 wire 将结构来源映射为局部短号并拒绝未声明�
   assert.throws(() => decodeMemoryWireResponse({ overview: '当前摘要', items: [{ kind: 'decision', text: '捏造', sources: ['m99'] }] }, input));
 });
 
-test('周期压缩只切出较旧完整问答，压力超过估算上限时推进到近期区间', () => {
+test('交错回复与尚在作答的问题不能被压缩切断，近期问答能自然到期', () => {
   const now = Date.parse('2026-12-27T12:00:00.000Z');
   const msg = (id, role, text, createdAt) => ({ id, role, text, createdAt, sentAt: createdAt, ingestSeq: 1 });
   const normal = [

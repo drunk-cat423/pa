@@ -109,6 +109,7 @@ export const scopeFiles = {
 const sourceScopes = [
   [/^task-coordinator\//, ['coordinator', 'codex-read']],
   [/^runtime\.ts$/, ['chat', 'context', 'cache', 'research', 'web', 'delegation']],
+  [/^context-(?:references|builder|compaction)\.ts$/, ['memory', 'context', 'cache', 'delivery']],
   [/^(?:runtime|conversation|turn-plan|context-|config|model|output-length|request-time)/, ['chat', 'context', 'cache', 'research']],
   [/^(?:image-|web-|plain-text|markdown-chunks)/, ['web', 'delivery', 'cache']],
   [/^reply-chunks\.ts$/, ['delivery']],

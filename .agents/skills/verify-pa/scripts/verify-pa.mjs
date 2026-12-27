@@ -580,6 +580,159 @@ async function driveChatThinkingAndOutput(runDir) {
   assert.equal(sqliteView.deliveries.length, 2);
   assert.ok(sqliteView.deliveries.every(d => d.status === 'sent'));
 
+  // Reopen a prior room checkpoint with a legacy topic and its exact source.
+  const { ConversationStore } = await importDist('store.js');
+  const recallRequests = [];
+  const visibleTopicRefs = [];
+  let recallFailure;
+  const issuedHistoryCalls = [];
+  const recallServer = createServer(async (req, res) => {
+    try {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      recallRequests.push(body);
+      const promptText = body.messages.map(extractMessageText).join('\n');
+      assert.doesNotMatch(promptText, /OTHER_ROOM_ONLY/);
+      if (recallRequests.length !== 2) assert.doesNotMatch(promptText, /M6_ORIGINAL_WORDS_7A91/);
+      if (recallRequests.length === 1) {
+        const refs = [...new Set(promptText.match(/\bT[a-f0-9]{10}\b/g) ?? [])];
+        assert.equal(refs.length, 1, 'first turn must expose one room-local topicRef');
+        assert.ok(promptText.includes('M6 own-room historical planning alpha7'));
+        visibleTopicRefs.push(refs[0]);
+        issuedHistoryCalls.push({ scope: 'room', topicRef: refs[0] });
+        sseReply(res, { role: 'assistant', tool_calls: [{ index: 0, id: 'm6-read-1', type: 'function',
+          function: { name: 'read_history', arguments: JSON.stringify(issuedHistoryCalls[0]) } }] }, 'tool_calls');
+      } else if (recallRequests.length === 2) {
+        assert.ok(promptText.includes('M6_ORIGINAL_WORDS_7A91 were saved verbatim'));
+        sseReply(res, { role: 'assistant', content: '已按本房间原话核对。' }, 'stop');
+      } else if (recallRequests.length === 3) {
+        const refs = [...new Set(promptText.match(/\bT[a-f0-9]{10}\b/g) ?? [])];
+        assert.equal(refs.length, 1, 'second turn must receive its own topicRef');
+        assert.notEqual(refs[0], issuedHistoryCalls[0].topicRef);
+        visibleTopicRefs.push(refs[0]);
+        issuedHistoryCalls.push({ scope: 'room', topicRef: issuedHistoryCalls[0].topicRef });
+        sseReply(res, { role: 'assistant', tool_calls: [{ index: 0, id: 'm6-read-stale', type: 'function',
+          function: { name: 'read_history', arguments: JSON.stringify(issuedHistoryCalls[1]) } }] }, 'tool_calls');
+      } else if (recallRequests.length === 4) {
+        assert.ok(promptText.includes('该线索不在本轮可用范围内'));
+        sseReply(res, { role: 'assistant', content: '这条旧线索号已失效。' }, 'stop');
+      } else {
+        throw new Error(`unexpected extra model request ${recallRequests.length}`);
+      }
+    } catch (error) {
+      recallFailure ??= error;
+      sseReply(res, { role:'assistant',content:'验收输入不符合预期。' }, 'stop');
+    }
+  });
+  await new Promise(resolveListen => recallServer.listen(0, '127.0.0.1', resolveListen));
+
+  const recallRoute = { channel: 'qq', accountId: 'bot', roomType: 'group', roomId: 'verify-m6-room' };
+  const otherRoute = { ...recallRoute, roomId: 'verify-m6-other-room' };
+  const recallKey = 'verify-m6-room';
+  const otherKey = 'verify-m6-other-room';
+  const recallConfig = {
+    cwd: historyCwd,
+    dataDir: historyData,
+    provider: 'bailian',
+    model: 'deepseek-v4.1-flash-1214',
+    apiKey: 'mock-key',
+    baseUrl: `http://127.0.0.1:${recallServer.address().port}/v1`,
+    contextWindow: 1_000_000,
+    maxOutputTokens: 4096,
+    chatThinking: 'low',
+    timeoutMs: 5000,
+    memory: { enabled:true, maxCalls:0, timeoutMs:5000, compressionIntervalDays:0 },
+  };
+  let recallConversation;
+  let recallSeedStore;
+  try {
+    recallSeedStore = new ConversationStore(historyDbPath);
+    const room = recallSeedStore.ensureConversation(recallKey, '', recallRoute);
+    const otherRoom = recallSeedStore.ensureConversation(otherKey, '', otherRoute);
+    recallSeedStore.recordInbound(room.id, 'M6_ORIGINAL_WORDS_7A91 were saved verbatim in the old room discussion.', {
+      eventId: 'm6-old-source', senderId: 'u-m6', senderName: '甲',
+      sentAt: '2026-12-01T01:00:00.000Z', modelInputText: 'M6_ORIGINAL_WORDS_7A91 were saved verbatim in the old room discussion.',
+    });
+    const ownSource = recallSeedStore.externalMessage(room.id, 'm6-old-source');
+    recallSeedStore.recordInbound(otherRoom.id, 'M6_OTHER_ROOM_ONLY must never appear in the first room clue.', {
+      eventId: 'm6-other-source', senderId: 'u-other', senderName: '乙',
+      sentAt: '2026-12-01T01:01:00.000Z', modelInputText: 'M6_OTHER_ROOM_ONLY must never appear in the first room clue.',
+    });
+    const otherSource = recallSeedStore.externalMessage(otherRoom.id, 'm6-other-source');
+
+    const { memoryWords } = await importDist('memory-text.js');
+    const seedDb = new DatabaseSync(historyDbPath);
+    seedDb.function('history_tokens', {deterministic:true}, value => memoryWords(String(value ?? '')).join(' '));
+    try {
+      const addOldTopic = (id, owner, message, summary, jobId) => {
+        const sequence = Number(seedDb.prepare('SELECT ingest_seq FROM messages WHERE id=?').get(message.id)?.ingest_seq);
+        assert.ok(Number.isSafeInteger(sequence) && sequence > 0, `expected source sequence for ${id}`);
+        seedDb.prepare(`INSERT INTO auto_memory_jobs
+          (id,conversation_id,reason,status,start_seq,end_seq,created_at,completed_at,pipeline)
+          VALUES (?,?,'count','done',?,?,?,?,'materials')`)
+          .run(jobId, owner.id, sequence, sequence, '2026-12-02T00:00:00.000Z', '2026-12-02T00:00:00.000Z');
+        seedDb.prepare(`INSERT INTO memory_topics
+          (id,conversation_id,job_id,summary,version,content_hash,created_at) VALUES (?,?,?, ?,1,?,?)`)
+          .run(id, owner.id, jobId, summary, `hash-${id}`, '2026-12-02T00:00:00.000Z');
+        seedDb.prepare('INSERT INTO memory_topic_messages(topic_id,message_id) VALUES (?,?)').run(id, message.id);
+      };
+      addOldTopic('m6-old-topic', room, ownSource,
+        'M6 own-room historical planning alpha7', 'm6-old-topic-job');
+      addOldTopic('m6-other-topic', otherRoom, otherSource,
+        'M6 OTHER_ROOM_ONLY historical planning alpha7', 'm6-other-topic-job');
+      const contextTail = seedDb.prepare(`SELECT MAX(seq) AS cursor FROM conversation_context_messages
+        WHERE conversation_id=?`).get(room.id);
+      const checkpoint = seedDb.prepare(`INSERT INTO conversation_context_state
+        (conversation_id,cursor,completed_seq,revision,summary) VALUES (?,?,?,1,?)
+        ON CONFLICT(conversation_id) DO UPDATE SET cursor=excluded.cursor,
+          completed_seq=excluded.completed_seq,revision=conversation_context_state.revision+1,summary=excluded.summary`)
+        .run(room.id, Number(contextTail.cursor), Number(contextTail.cursor), 'M6 isolated prior context');
+      assert.equal(checkpoint.changes, 1, 'seed a prior completed context checkpoint');
+    } finally {
+      seedDb.close();
+    }
+    recallSeedStore.close();
+    recallSeedStore = undefined;
+
+    recallConversation = await openRecordedConversation(recallConfig, recallKey, recallRoute);
+    const firstRecall = await recallConversation.prompt('alpha7 M6 recall', {
+      eventId: 'm6-question-1', senderId: 'u-m6', senderName: '甲', modelInputText: 'alpha7 M6 recall',
+    });
+    recallConversation.acknowledge(firstRecall.deliveryId, 'sent', 'm6-out-1');
+    await recallConversation.close();
+    recallConversation = await openRecordedConversation(recallConfig, recallKey, recallRoute);
+    const staleRecall = await recallConversation.prompt('继续核对 alpha7 M6 recall', {
+      eventId: 'm6-question-2', senderId: 'u-m6', senderName: '甲', modelInputText: '继续核对 alpha7 M6 recall',
+    });
+    recallConversation.acknowledge(staleRecall.deliveryId, 'sent', 'm6-out-2');
+  } finally {
+    await recallConversation?.close();
+    recallSeedStore?.close();
+    recallServer.closeAllConnections();
+    await new Promise(resolveClose => recallServer.close(resolveClose));
+  }
+
+  if (recallFailure) throw recallFailure;
+  assert.equal(recallRequests.length, 4, 'two user turns must make only their two expected model calls each');
+  assert.equal(issuedHistoryCalls.length, 2);
+  assert.equal(issuedHistoryCalls[0].topicRef, visibleTopicRefs[0]);
+  assert.notEqual(visibleTopicRefs[0], visibleTopicRefs[1]);
+  assert.equal(issuedHistoryCalls[1].topicRef, visibleTopicRefs[0]);
+  const firstToolResult = recallRequests[1].messages.find(message => message.role === 'tool');
+  const staleToolResult = recallRequests[3].messages.find(message => message.role === 'tool');
+  assert.ok(extractMessageText(firstToolResult).includes('M6_ORIGINAL_WORDS_7A91 were saved verbatim'));
+  assert.ok(extractMessageText(staleToolResult).includes('该线索不在本轮可用范围内'));
+
+  const historicalRecallView = readOnlySqlite(historyDbPath, db => ({
+    topics: db.prepare(`SELECT t.id,t.conversation_id,t.summary,m.message_id
+      FROM memory_topics t JOIN memory_topic_messages m ON m.topic_id=t.id
+      WHERE t.id IN ('m6-old-topic','m6-other-topic') ORDER BY t.id`).all(),
+    checkpoint: db.prepare(`SELECT cursor,completed_seq,summary FROM conversation_context_state
+      WHERE conversation_id=(SELECT conversation_id FROM memory_topics WHERE id='m6-old-topic')`).get(),
+  }));
+  assert.equal(historicalRecallView.topics.length, 2);
+
   return {
     feature: 'chat-thinking-and-output',
     ok: true,
@@ -606,6 +759,17 @@ async function driveChatThinkingAndOutput(runDir) {
         secondTurnTimeGaps: gaps2,
       },
       sqliteReadOnlySecondView: sqliteView,
+      historicalRecall: {
+        oldTopicScope: historicalRecallView.topics.map(topic => topic.conversation_id),
+        firstTurnHasOneRoomLocalClue: true,
+        firstReadHistoryArgs: issuedHistoryCalls[0],
+        visibleTopicRefs,
+        firstReadReturnsOriginalWords: true,
+        staleTopicRefRejectedOnNextTurn: extractMessageText(staleToolResult),
+        modelRequests: recallRequests.length,
+        twoUserTurnsOneExpectedToolCycleEach: true,
+        sqliteSecondView: historicalRecallView,
+      },
     },
   };
 }
@@ -679,17 +843,77 @@ async function driveMemoryScheduleAndCompaction(runDir) {
   const db3Path = join(workDir, 's3-thirty.sqlite');
   const store3 = new ConversationStore(db3Path);
   let thirtyJob;
+  const profileSteps = [];
   try {
     const room3 = store3.ensureConversation('r3', join(workDir, 'r3.jsonl'), route);
+    const dm = { ...route, roomType: 'private', roomId: 'direct' };
+    const direct = store3.ensureConversation('dm', join(workDir, 'direct.jsonl'), dm);
+    store3.autoMemory.configurePersons([{id:'reader', bindings:[{route,senderId:'alice'},{route:dm,senderId:'reader-private'}]}]);
     for (let i = 0; i < 29; i++) {
       store3.recordInbound(room3.id, `消息${i}`, { eventId: `m${i}`, senderId: 'alice', modelInputText: `消息${i}` });
     }
     assert.equal(store3.autoMemory.reserveMaterialsIfDue(room3.id, t0), undefined);
     assert.equal(store3.autoMemory.reserveMaterialsIfDue(room3.id, t0 + 600_001), undefined);
-    store3.recordInbound(room3.id, '第30条', { eventId: 'm29', senderId: 'alice', modelInputText: '第30条' });
+    const joke = '群里说个笑话，我看报告总想跳到最后看结论。';
+    store3.recordInbound(room3.id, joke, {eventId:'m29', senderId:'alice', modelInputText:joke});
     assert.equal(store3.autoMemory.reserveMaterialsIfDue(room3.id, t0 + 1000), undefined);
     thirtyJob = store3.autoMemory.reserveMaterialsIfDue(room3.id, t0 + 601_001);
     assert.equal(thirtyJob?.reason, 'idle');
+    const { BackgroundMemory } = await importDist('auto-memory.js');
+    const { prepareMemoryWireExtraction, decodeMemoryWireResponse } = await importDist('memory-wire.js');
+    const config = { dataDir:workDir, contextWindow:1_000_000,
+      memory:{enabled:true,maxCalls:8,timeoutMs:5000,maxOutputTokens:8192} };
+    const observe = '阅读时倾向先看结论';
+    async function processJob(room, eventId, respond) {
+      const seen = [];
+      const worker = new BackgroundMemory(config, store3.autoMemory, room.id, {extract:async input => {
+        seen.push(input.mode);
+        const view = JSON.parse(prepareMemoryWireExtraction(input, config.contextWindow).userContent);
+        const id = store3.externalMessage(room.id, eventId).id;
+        const source = view.sources.find(item => item.text === input.messages.find(m => m.id === id)?.text);
+        return decodeMemoryWireResponse(respond(view, source.id), input);
+      }});
+      try {
+        worker.start();
+        await worker.wait(undefined, 8_000, 'materials');
+        assert.deepEqual(seen, ['profiles']);
+        profileSteps.push(...seen);
+      } finally { await worker.close(); }
+    }
+    function nextJob(room, eventId, senderId, text) {
+      store3.recordInbound(room.id, text, {eventId,senderId,modelInputText:text});
+      const now = Date.now();
+      store3.autoMemory.reserveMaterialsIfDue(room.id, now);
+      assert.ok(store3.autoMemory.reserveMaterialsIfDue(room.id, now + 14_400_001));
+    }
+    await processJob(room3, 'm29', (_view, id) =>
+      ({changes:[],observationOps:[{kind:'observe',content:observe,sources:[id]}]}));
+    const shared = () => store3.autoMemory.profileForActors(store3.findActor(room3.id,'alice'))[0];
+    assert.equal(shared().facts.length, 0);
+    assert.equal(shared().pending?.length ?? 0, 0);
+    assert.equal(store3.autoMemory.reserveMaterialsIfDue(room3.id, Date.now()+86_400_000), undefined);
+    nextJob(direct, 'd1', 'reader-private', '这次报告我还是先翻到了最后的结论。');
+    await processJob(direct, 'd1', (view,id) => {
+      assert.equal(view.observations[0].content, observe);
+      assert.doesNotMatch(JSON.stringify(view), /群里说个笑话/);
+      return {changes:[{content:observe,evidenceType:'inference',sources:[id],observations:[view.observations[0].id]}]};
+    });
+    assert.deepEqual(shared().facts.map(f => [f.sourceType,f.content]), [['inference',observe]]);
+    const originalEvidence = shared().facts[0].messageIds;
+    nextJob(direct,'d2','reader-private','谢谢，收到了。');
+    await processJob(direct,'d2', view => ({
+      changes:[{content:'倾向先看结论', replaces:[view.facts[0].id], sources:[]}],
+    }));
+    assert.equal(shared().facts[0].sourceType,'inference');
+    assert.equal(shared().facts[0].content,'倾向先看结论');
+    assert.deepEqual(shared().facts[0].messageIds,originalEvidence);
+    nextJob(room3,'deny','alice','我没有先看结论这个习惯，之前是在开玩笑。');
+    await processJob(room3, 'deny', (view,id) => {
+      assert.equal(view.observations.length,0);
+      assert.doesNotMatch(JSON.stringify(view), /这次报告我还是/);
+      return {changes:[],observationOps:[{kind:'deny',fact:view.facts[0].id,sources:[id]}]};
+    });
+    assert.equal(shared().facts.length,0);
   } finally {
     store3.close();
   }
@@ -723,25 +947,25 @@ async function driveMemoryScheduleAndCompaction(runDir) {
   try {
     const room5 = store5.ensureConversation('r5', join(workDir, 'r5.jsonl'), route);
     room5Id = room5.id;
-    store5.recordInbound(room5Id, '第一条旧消息', {
+    store5.recordInbound(room5Id, '周六行程已结束', {
       eventId: 'c1',
       senderId: 'u1',
       sentAt: new Date(tStart).toISOString(),
-      modelInputText: '第一条旧消息',
+      modelInputText: '周六行程已结束',
     });
-    store5.recordInbound(room5Id, '六天后消息', {
+    store5.recordInbound(room5Id, '提议周日先准备演示', {
       eventId: 'c2',
       senderId: 'u1',
       sentAt: new Date(t7d - 86_400_000).toISOString(),
-      modelInputText: '六天后消息',
+      modelInputText: '提议周日先准备演示',
     });
     assert.equal(store5.autoMemory.reserveCompressionIfDue(room5Id, t7d - 1000, policy7d), undefined);
 
-    store5.recordInbound(room5Id, '刚刚活跃消息', {
+    store5.recordInbound(room5Id, '先不演示，等我确认', {
       eventId: 'c3',
       senderId: 'u1',
       sentAt: new Date(t7d - 120_000).toISOString(),
-      modelInputText: '刚刚活跃消息',
+      modelInputText: '先不演示，等我确认',
     });
     assert.equal(store5.autoMemory.reserveCompressionIfDue(room5Id, t7d, policy7d), undefined);
     assert.equal(store5.autoMemory.nextPeriodicCompressionAt(room5Id, policy7d), t7d - 120_000 + 600_000);
@@ -763,10 +987,20 @@ async function driveMemoryScheduleAndCompaction(runDir) {
       topics: [],
       fragments: [],
       profiles: [],
-      continuationSummary: '7天周期压缩摘要',
+      contextSummary: { overview: '演示还待确定', items:[{kind:'proposal',text:'周日准备演示',messageIds:[claimed.messageIds[1]]}] },
+      retiredTopics: [{summary:'周六行程已结束',messageIds:[claimed.messageIds[0]]}],
       processedRanges: [{ startOrdinal: 0, endOrdinal: claimed.messageIds.length - 1 }],
     });
-    assert.equal(store5.autoMemory.nextPeriodicCompressionAt(room5Id, policy7d), undefined);
+    assert.equal(claimed.messageIds.length, 2);
+    const current = store5.autoMemory.conversationContext(room5Id);
+    assert.deepEqual(current.messages.map(m => m.text), ['先不演示，等我确认']);
+    assert.equal(current.contextSummary.items[0].kind, 'proposal');
+    assert.equal(store5.autoMemory.reserveCompressionIfDue(room5Id, dueNow, policy7d), undefined);
+    assert.equal(store5.autoMemory.searchTopics(room5Id, {text:'周六行程'}).topics.length, 0);
+    store5.autoMemory.flushTopicArchive(room5Id);
+    store5.autoMemory.flushTopicArchive(room5Id);
+    const history = store5.autoMemory.searchTopics(room5Id, {text:'周六行程'}).topics;
+    assert.deepEqual(history.map(topic => topic.messageIds), [[claimed.messageIds[0]]]);
 
     store5.recordInbound(room5Id, '周期后新消息', {
       eventId: 'c4',
@@ -791,12 +1025,15 @@ async function driveMemoryScheduleAndCompaction(runDir) {
     timeoutMs: 60_000,
     memory: { enabled: true, maxCalls: 0, timeoutMs: 120_000, maxOutputTokens: 8192 },
   };
-  const budget = memoryOutputBudget(budgetCfg, 'compression');
-  assert.equal(budget.summaryCharacters, 8000);
+  const legacyBudget = memoryOutputBudget(budgetCfg, 'compression');
+  assert.equal(legacyBudget.summaryCharacters, 8000);
+  const budget = memoryOutputBudget(budgetCfg, 'compression', true);
+  assert.ok(budget.summaryCharacters > 0 && budget.summaryCharacters < legacyBudget.summaryCharacters);
   assert.equal(budget.topicTotalCharacters, 0);
   assertMemoryOutputFits(
     {
       pipeline: 'compression',
+      memoryVersion: 2,
       extractionProtocol: 2,
       contextProtocol: 1,
       profileProtocol: 2,
@@ -835,6 +1072,11 @@ async function driveMemoryScheduleAndCompaction(runDir) {
     longFallbackJobs: readOnlySqlite(db2Path, db =>
       db.prepare('SELECT id, pipeline, reason, status, start_seq, end_seq FROM auto_memory_jobs').all(),
     ),
+    observationState: readOnlySqlite(db3Path, db => ({
+      observations: db.prepare('SELECT status,json_array_length(source_ids_json) AS sources FROM profile_observations').all(),
+      revisions: db.prepare('SELECT revision,json_array_length(facts_json) AS facts FROM person_profile_revisions ORDER BY revision').all(),
+      components: db.prepare('SELECT component,status FROM auto_memory_component_results ORDER BY rowid').all(),
+    })),
     thirtyMessagesJobs: readOnlySqlite(db3Path, db =>
       db.prepare('SELECT id, pipeline, reason, status, start_seq, end_seq FROM auto_memory_jobs').all(),
     ),
@@ -845,11 +1087,17 @@ async function driveMemoryScheduleAndCompaction(runDir) {
     periodicAndCapacity: readOnlySqlite(db5Path, db => ({
       jobs: db.prepare('SELECT id, pipeline, reason, status FROM auto_memory_jobs ORDER BY rowid').all(),
       contextState: db.prepare('SELECT conversation_id, cursor, summary FROM conversation_context_state').all(),
+      indexed: db.prepare('SELECT COUNT(*) n FROM memory_topic_outbox WHERE topic_id IS NOT NULL').get().n,
+      summaries: db.prepare('SELECT COUNT(*) n FROM context_summary_versions').get().n,
     })),
   };
 
   assert.equal(sqliteSecondViews.periodicAndCapacity.jobs.length, 2);
-  assert.equal(sqliteSecondViews.periodicAndCapacity.contextState[0]?.summary, '7天周期压缩摘要');
+  assert.match(sqliteSecondViews.periodicAndCapacity.contextState[0]?.summary, /周日准备演示/);
+  assert.equal(sqliteSecondViews.periodicAndCapacity.indexed,1);
+  assert.equal(sqliteSecondViews.periodicAndCapacity.summaries,1);
+  assert.deepEqual(sqliteSecondViews.observationState.observations.map(v=>[v.status,v.sources]), [['promoted',2]]);
+  assert.deepEqual(sqliteSecondViews.observationState.revisions.map(v=>v.facts),[1,1,0]);
 
   return {
     feature: 'memory-schedule-and-compaction',
@@ -860,7 +1108,9 @@ async function driveMemoryScheduleAndCompaction(runDir) {
         maxAllowedDays: maxMemCfg.compressionIntervalDays,
         overLimit366Error: overLimitError.message,
       },
+      legacyCompressionBudget: legacyBudget,
       compressionBudget: budget,
+      profileSteps,
       sqliteSecondViews,
     },
   };

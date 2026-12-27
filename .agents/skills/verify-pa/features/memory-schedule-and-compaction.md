@@ -1,25 +1,25 @@
 # Memory schedule and compaction
 
-PA defers background material extraction until either 30 chat messages accumulate or explicit pending profile items exist (falling back to a 4-hour `interval` trigger for low-volume chatter), schedules 7-day periodic context compaction alongside capacity compaction with an `8000`-character summary budget, and rejects `PA_MEMORY_COMPRESSION_INTERVAL_DAYS` values above `365`.
+New material batches only maintain person profiles and the AI profile. Compression keeps recent dialogue and archives finished topics. The driver exercises the actual background worker, SQLite store, and wire decoder using synthetic messages.
 
 ## Sub-features
 
-- `memory-threshold-30-messages`: Fewer than 30 messages (including a single `>200`-character message) do not trigger 10m `idle` or 30m `maxWait` material extraction, while 30 messages or an active `person_profile_pending` item trigger 10m `idle`.
+- `memory-threshold-30-messages` checks that 29 ordinary messages and one long message stay below the short timer. The thirtieth message or an explicit pending update enables the 10 minute idle timer.
+- `memory-profile-observation` follows one bound person across a group and a private conversation. A joke stays out of the active profile. A second independent source supports an inference. A later denial removes it from the active revision. Each batch makes one profile request, with no separate topic request. The other room's original wording must be absent.
 - `memory-fallback-4h`: Low-volume chatter below 30 messages falls back to `reason: "interval"` after 4 hours (`14_400_000` ms).
-- `memory-periodic-compaction-7d`: Uncompacted history older than 7 days waits for 10 minutes of idle activity, reserves a `compression` job with `reason: "interval"`, clears the periodic trigger after `commit`, and runs independently of `capacity` compression.
-- `memory-compression-budget-8000`: `memoryOutputBudget` allocates up to `8000` summary characters for `compression` under a 1M context / 8192 memory output budget and passes `assertMemoryOutputFits`.
+- `memory-periodic-compaction-7d` checks both the 7 day age and 10 minute idle conditions. A proposal survives as a proposal. A recent objection remains verbatim. Indexing the completed topic twice leaves one searchable item, and capacity compression remains independently available.
+- `memory-compression-budget-8000` checks the legacy 8000 character budget and the smaller shared budget for new structured responses using a million-token window and 8192 output tokens.
 - `memory-interval-days-limit`: `readAutoMemoryConfig` defaults `compressionIntervalDays` to `7`, accepts `0`..`365`, and throws when `PA_MEMORY_COMPRESSION_INTERVAL_DAYS > 365`.
 
 ## How to get to it (user POV)
 
-- Set `PA_MEMORY_ENABLED=true` and optional `PA_MEMORY_COMPRESSION_INTERVAL_DAYS` (0–365) in `.env`.
-- Converse in a QQ group or private chat and inspect background memory jobs via `npm run memory:jobs` or the local console.
+- In a memory-enabled session, ask the assistant to remember a preference. Mention a tentative preference in conversation and correct it later. Check the latest profile, pending items, and older revisions.
 
 ## Driving it with verify-pa
 
-Preconditions: `npm run build` has succeeded, `RUN_DIR` is allocated outside the repository, and `doctor --run-dir "$RUN_DIR"` reports `"ok": true`.
+Build with `npm run build`. Use a new directory outside the repository for `RUN_DIR`. Run the skill's doctor there before driving this feature.
 
-- **Drive the memory schedule and compaction scenario**: Run `node .agents/skills/verify-pa/scripts/verify-pa.mjs drive memory-schedule-and-compaction --run-dir "$RUN_DIR"` — validates `readAutoMemoryConfig` (`7`, `365`, rejection on `366`), exercises `ConversationStore` across five isolated SQLite databases in `$RUN_DIR/data/memory-schedule-and-compaction`, verifies `memoryOutputBudget` (`summaryCharacters: 8000`) and `assertMemoryOutputFits`, reads `auto_memory_jobs`, `conversation_context_state`, and `person_profile_pending` through read-only `DatabaseSync`, and writes `$RUN_DIR/artifacts/memory-schedule-and-compaction.json` with exit code `0`.
+Run `node .agents/skills/verify-pa/scripts/verify-pa.mjs drive memory-schedule-and-compaction --run-dir "$RUN_DIR"`. The driver controls the clock in five temporary SQLite stores. In `artifacts/memory-schedule-and-compaction.json`, expect four `profiles` steps, two observation sources, revision fact counts [1, 1, 0], one indexed topic and one committed summary. A wording-only edit retains the original evidence. Cleanup preserves the artifact. No live model, QQ account or production database is needed.
 
 ## Gotchas
 
