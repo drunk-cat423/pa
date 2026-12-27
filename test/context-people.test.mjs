@@ -244,7 +244,7 @@ test('压缩后明确引用只补一份有界原文，重复目标保留单一�
     store.autoMemory.commit(compression.id,compression.leaseToken,emptyExtraction(store.autoMemory.taskInput(compression),'已压缩到检查点。'));
     const source=store.externalMessage(room,'old-quote-source');
     assert.ok(source);
-    assert.equal(store.autoMemory.activeContextMessageIds(room).includes(source.id),false);
+    assert.ok(!store.autoMemory.conversationContext(room).messages.some(message => message.id === source.id));
   } finally { store.close(); }
   assert.equal(await harness.handle(f.message('old-quote-followup','刚才那条迁移建议具体是什么？','b',{quote:{
     messageId:'old-quote-source',referenceIndex:'old-quote-index',inlineMessages:[

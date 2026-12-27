@@ -1847,56 +1847,58 @@ export class AutoMemoryStore {
         messages:this.messages(rows.map(row=>String(row.message_id))),...(ranges.length?{deferredRanges:ranges}:{})};
     });
   }
-  private topic(row:Record<string,unknown>):TopicRecord {
-    const scope = this.db.prepare('SELECT start_ordinal,end_ordinal FROM memory_topic_scopes WHERE topic_id=?').get(String(row.id));
+  private topic(row:Record<string,unknown>, sourceRange:TopicRecord['sourceRange'], messageIds:string[]):TopicRecord {
     return {id:String(row.id),conversationId:String(row.conversation_id),jobId:String(row.job_id),summary:String(row.summary),version:Number(row.version),contentHash:String(row.content_hash),
       ...(row.created_at != null ? { createdAt: String(row.created_at) } : {}),
-      ...(scope ? { sourceRange: { startOrdinal: Number(scope.start_ordinal), endOrdinal: Number(scope.end_ordinal) } } : {}),
-      messageIds:this.db.prepare('SELECT message_id FROM memory_topic_messages WHERE topic_id=?').all(String(row.id)).map(r=>String(r.message_id))};
+      ...(sourceRange ? { sourceRange } : {}), messageIds};
   }
-  /** A range is coarse provenance, not evidence that every message supports the Topic. */
-  topicTouchesSources(topic: TopicRecord, messageIds: readonly string[]): boolean {
-    if (!messageIds.length) return false;
-    if (!topic.sourceRange) return topic.messageIds.some(id => messageIds.includes(id));
-    return Boolean(this.db.prepare(`SELECT 1 FROM (SELECT * FROM auto_memory_context_job_messages UNION ALL SELECT * FROM auto_memory_material_job_messages) jm
-      WHERE jm.job_id=? AND jm.ordinal BETWEEN ? AND ? AND jm.message_id IN (SELECT value FROM json_each(?)) LIMIT 1`)
-      .get(topic.jobId, topic.sourceRange.startOrdinal, topic.sourceRange.endOrdinal, JSON.stringify(messageIds)));
-  }
-  activeContextMessageIds(conversationId: string, beforeMessageId?: string): string[] {
-    return this.atomic(() => this.activeContextRows(conversationId, beforeMessageId).rows.map(row => String(row.message_id)));
-  }
-  topicInActiveContext(topic: Pick<TopicRecord, 'jobId' | 'sourceRange' | 'messageIds'>, activeMessageIds: ReadonlySet<string>): boolean {
-    if (!activeMessageIds.size) return false;
-    if (!topic.sourceRange) {
-      return topic.messageIds.length > 0 && topic.messageIds.every(id => activeMessageIds.has(id));
-    }
-    const rows = this.db.prepare(`SELECT jm.message_id FROM (
-      SELECT job_id, message_id, ordinal FROM auto_memory_context_job_messages
-      UNION ALL
-      SELECT job_id, message_id, ordinal FROM auto_memory_material_job_messages
-    ) jm WHERE jm.job_id=? AND jm.ordinal BETWEEN ? AND ?`)
-      .all(topic.jobId, topic.sourceRange.startOrdinal, topic.sourceRange.endOrdinal);
-    return rows.length > 0 && rows.every(row => activeMessageIds.has(String(row.message_id)));
-  }
-  /** Historical scopes are retrieval context, not proof that each member supports a claim. */
-  topicSources(conversationId: string, topicId: string, beforeMessageId: string): string[] {
-    const boundary = this.contextBoundary(conversationId, beforeMessageId);
-    if (boundary === undefined) return [];
-    const sources = this.db.prepare(`WITH target AS (
-        SELECT id,job_id FROM memory_topics WHERE conversation_id=? AND id=?
+  /** Scope ranges describe a discussion, not per-message proof of its conclusions. */
+  private topicEvidence(conversationId:string, ids:readonly string[], beforeMessageId?:string) {
+    const byTopic = new Map<string, { range?:TopicRecord['sourceRange']; exact:string[]; members:string[]; visible:boolean }>();
+    if (!ids.length) return byTopic;
+    const sourceRows = this.db.prepare(`WITH candidates AS (
+        SELECT t.id,t.conversation_id,t.job_id,s.start_ordinal,s.end_ordinal
+        FROM memory_topics t JOIN json_each(?) requested ON requested.value=t.id
+        LEFT JOIN memory_topic_scopes s ON s.topic_id=t.id
+        WHERE t.conversation_id=?
       ), members AS (
-        SELECT mt.message_id FROM target t JOIN memory_topic_messages mt ON mt.topic_id=t.id
+        SELECT c.id AS topic_id,tm.message_id,'exact' AS source_kind FROM candidates c
+          JOIN memory_topic_messages tm ON tm.topic_id=c.id
         UNION ALL
-        SELECT jm.message_id FROM target t JOIN memory_topic_scopes s ON s.topic_id=t.id
-        JOIN auto_memory_context_job_messages jm ON jm.job_id=t.job_id AND jm.ordinal BETWEEN s.start_ordinal AND s.end_ordinal
+        SELECT c.id AS topic_id,jm.message_id,'range' AS source_kind FROM candidates c
+          JOIN auto_memory_context_job_messages jm ON jm.job_id=c.job_id AND jm.ordinal BETWEEN c.start_ordinal AND c.end_ordinal
         UNION ALL
-        SELECT jm.message_id FROM target t JOIN memory_topic_scopes s ON s.topic_id=t.id
-        JOIN auto_memory_material_job_messages jm ON jm.job_id=t.job_id AND jm.ordinal BETWEEN s.start_ordinal AND s.end_ordinal
-      ) SELECT members.message_id, visible.seq FROM members LEFT JOIN conversation_context_messages visible
-        ON visible.message_id=members.message_id AND visible.conversation_id=?`)
-      .all(conversationId,topicId,conversationId);
-    if (sources.some(row => row.seq == null || Number(row.seq) >= boundary)) return [];
-    return sources.map(row => String(row.message_id));
+        SELECT c.id AS topic_id,jm.message_id,'range' AS source_kind FROM candidates c
+          JOIN auto_memory_material_job_messages jm ON jm.job_id=c.job_id AND jm.ordinal BETWEEN c.start_ordinal AND c.end_ordinal
+      )
+      SELECT c.id AS topic_id,c.start_ordinal,c.end_ordinal,m.message_id,m.source_kind,visible.seq AS visible_seq,
+        (SELECT boundary.seq FROM conversation_context_messages boundary
+          WHERE boundary.conversation_id=c.conversation_id AND boundary.message_id=?) AS boundary_seq
+      FROM candidates c LEFT JOIN members m ON m.topic_id=c.id
+      LEFT JOIN conversation_context_messages visible ON visible.conversation_id=c.conversation_id AND visible.message_id=m.message_id
+      ORDER BY c.id,m.source_kind,m.message_id`)
+      .all(JSON.stringify(ids),conversationId,beforeMessageId??null);
+    for (const row of sourceRows) {
+      const id = String(row.topic_id);
+      let source = byTopic.get(id);
+      if (!source) {
+        source = { exact:[], members:[], visible:true };
+        if (row.start_ordinal != null) source.range = {startOrdinal:Number(row.start_ordinal),endOrdinal:Number(row.end_ordinal)};
+        byTopic.set(id,source);
+      }
+      if (row.message_id == null) continue;
+      if (row.source_kind === 'exact') source.exact.push(String(row.message_id));
+      source.members.push(String(row.message_id));
+      if (beforeMessageId && (row.boundary_seq == null || row.visible_seq == null || Number(row.visible_seq) >= Number(row.boundary_seq))) {
+        source.visible = false;
+      }
+    }
+    return byTopic;
+  }
+  topicSources(conversationId: string, topicId: string, beforeMessageId: string): string[] {
+    if (!beforeMessageId) return [];
+    const source = this.topicEvidence(conversationId,[topicId],beforeMessageId).get(topicId);
+    return source?.visible ? source.members : [];
   }
   searchTopics(conversationId: string, query: { text: string; limit?: number; excludeActiveContextMessageIds?: readonly string[]; beforeMessageId?: string }):
     { status: 'ready'; topics: (TopicRecord & { score: number })[] } {
@@ -1914,13 +1916,15 @@ export class AutoMemoryStore {
     const rawCandidates = this.db.prepare(`SELECT t.*,bm25(memory_topic_fts) AS lexical_score
       FROM memory_topic_fts JOIN memory_topics t ON t.id=memory_topic_fts.topic_id
       WHERE t.conversation_id=? AND memory_topic_fts MATCH ?
-      ORDER BY lexical_score,t.id LIMIT ?`).all(conversationId, match, candidateLimit)
-      .map(row => ({ ...this.topic(row), score: -Number(row.lexical_score) }));
-    const candidates = rawCandidates.filter(topic => {
-      if (!query.beforeMessageId) return !activeSet || !this.topicInActiveContext(topic, activeSet);
-      const ids = this.topicSources(conversationId, topic.id, query.beforeMessageId);
-      return ids.length > 0 && (!activeSet || !ids.every(id => activeSet.has(id)));
-    });
+      ORDER BY lexical_score,t.id LIMIT ?`).all(conversationId, match, candidateLimit);
+    const sources = this.topicEvidence(conversationId,rawCandidates.map(row=>String(row.id)),query.beforeMessageId);
+    const candidates:(TopicRecord & {score:number})[]=[];
+    for (const row of rawCandidates) {
+      const source = sources.get(String(row.id));
+      if (!source?.visible || (query.beforeMessageId && !source.members.length)) continue;
+      if (activeSet && source.members.length && source.members.every(id=>activeSet.has(id))) continue;
+      candidates.push({...this.topic(row,source.range,source.exact),score:-Number(row.lexical_score)});
+    }
     if (!candidates.length) return { status: 'ready', topics: [] };
     const topicCount = words.length >= 5
       ? Number(this.db.prepare('SELECT COUNT(*) AS count FROM memory_topics WHERE conversation_id=?').get(conversationId)?.count ?? 0)
