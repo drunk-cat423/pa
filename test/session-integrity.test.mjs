@@ -105,7 +105,7 @@ test('真实模型回复已返回但SQLite完成失败时，重启只恢复最�
 test('schema v34 卸载 6 个 session_integrity 死触发器并完整保留历史账本表与记录', async t => {
   const f = await fixture(t);
   await f.seed(1, true);
-  assert.equal(f.db.prepare('PRAGMA user_version').get().user_version, 34);
+  assert.equal(f.db.prepare('PRAGMA user_version').get().user_version, 35);
   assert.deepEqual(
     f.db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'session_integrity_%'").all(),
     [],
@@ -137,7 +137,7 @@ test('schema v34 卸载 6 个 session_integrity 死触发器并完整保留历�
 
   const upgraded = new ConversationStore(join(f.config.dataDir, 'pa.sqlite'));
   try {
-    assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 34);
+  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version, 35);
     assert.deepEqual(
       upgraded.db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'session_integrity_%'").all(),
       [],

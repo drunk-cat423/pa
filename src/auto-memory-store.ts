@@ -68,6 +68,7 @@ export function assertCurrentMemoryProtocol(value: unknown): void {
   if (!value || typeof value !== 'object') return;
   if (Array.isArray(value)) { value.forEach(assertCurrentMemoryProtocol); return; }
   const object = value as Record<string, unknown>;
+  if (object.memoryVersion !== undefined && object.memoryVersion !== 2) throw new Error('未知记忆任务协议。');
   if (object.materialsProtocol !== undefined && object.materialsProtocol !== 3) throw new Error('未知资料组件协议。');
   if (object.profileProposalProtocol !== undefined && (object.profileProposalProtocol !== 'delta-v1' || object.materialsProtocol !== 3)) {
     throw new Error('未知人物增量提案协议；固定输入与进度保持不变。');
@@ -223,7 +224,13 @@ export class AutoMemoryStore {
         WHERE covered.message_id=jm.message_id AND done.status='done')`)
       .all(conversationId,conversationId).map(row=>String(row.message_id)));
   }
-  private reserveContextBatch(conversationId:string,beforeMessageId?:string,pipeline:AutoMemoryPipeline='legacy',recovery=false,reason:AutoMemoryReason='capacity'): AutoMemoryJob | undefined {
+  private hasMemoryV2(jobId: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM memory_v2_jobs WHERE job_id=?').get(jobId));
+  }
+  private markMemoryV2(jobId: string): void {
+    this.db.prepare('INSERT INTO memory_v2_jobs(job_id) VALUES(?)').run(jobId);
+  }
+  private reserveContextBatch(conversationId:string,beforeMessageId?:string,pipeline:AutoMemoryPipeline='legacy',recovery=false,reason:AutoMemoryReason='capacity',modern=true): AutoMemoryJob | undefined {
     const state=this.contextState(conversationId);
     const boundary=this.contextBoundary(conversationId,beforeMessageId);
     // A pending snapshot owns its whole immutable suffix. Repeated capacity signals
@@ -254,6 +261,7 @@ export class AutoMemoryStore {
     const end=messages.reduce((seq,message)=>Math.max(seq,message.ingestSeq),0);
     this.db.prepare(`INSERT INTO auto_memory_jobs(id,conversation_id,reason,status,start_seq,end_seq,created_at,pipeline) VALUES (?,?,?,'queued',?,?,?,?)`)
       .run(id,conversationId,reason,start,end,timestamp(),pipeline);
+    if (pipeline === 'compression' && modern) this.markMemoryV2(id);
     this.db.prepare('INSERT INTO auto_memory_context_jobs VALUES (?,?,?,?,?)')
       .run(id,Number(state.revision),Number(state.cursor),Number(rows.at(-1)!.seq),rebuild||state.summary==null?null:String(state.summary));
     ids.forEach((messageId,index)=>this.db.prepare('INSERT INTO auto_memory_context_job_messages VALUES (?,?,?)').run(id,messageId,index));
@@ -417,6 +425,7 @@ export class AutoMemoryStore {
         this.db.prepare(`INSERT INTO auto_memory_jobs(id,conversation_id,reason,status,start_seq,end_seq,created_at,pipeline)
           VALUES (?,?,'backfill','queued',?,?,?,'materials')`).run(id,conversationId,start,end,createdAt);
         this.db.prepare('INSERT INTO auto_memory_material_jobs VALUES (?)').run(id);
+        this.markMemoryV2(id);
         this.db.prepare('INSERT INTO material_backfill_jobs VALUES (?,?,?,?)').run(runId,id,batch.summary.ordinal,JSON.stringify(batch.summary));
         batch.messages.forEach((message,index)=>this.db.prepare('INSERT INTO auto_memory_material_job_messages VALUES (?,?,?)').run(id,message.id,index));
         for(const item of batch.pending) {
@@ -601,6 +610,7 @@ export class AutoMemoryStore {
       this.db.prepare(`INSERT INTO auto_memory_jobs(id,conversation_id,reason,status,start_seq,end_seq,created_at,pipeline)
         VALUES (?,?,?,'queued',?,?,?,'materials')`).run(id,conversationId,reason,start,end,timestamp());
       this.db.prepare('INSERT INTO auto_memory_material_jobs VALUES (?)').run(id);
+      this.markMemoryV2(id);
       members.forEach((row,index)=>this.db.prepare('INSERT INTO auto_memory_material_job_messages VALUES (?,?,?)').run(id,String(row.message_id),index));
       for(const item of captured) {
         this.db.prepare('INSERT INTO auto_memory_material_job_pending VALUES (?,?,?,?)').run(id,item.kind,item.id,JSON.stringify(item.payload));
@@ -803,11 +813,13 @@ export class AutoMemoryStore {
       }
       return {...input,job:this.job(row)};
     }
+    const modern=this.hasMemoryV2(job.id);
     const canonical=this.job(row); const messages=this.messages(canonical.messageIds); const cp=this.checkpoint(canonical.conversationId);
     const contextJob=this.db.prepare('SELECT * FROM auto_memory_context_jobs WHERE job_id=?').get(job.id);
     const previousSummary=contextJob?contextJob.previous_summary:cp.summary;
     if(canonical.pipeline==='compression') {
       const input:AutoMemoryTaskInput={pipeline:'compression',contextProtocol:1,extractionProtocol:2,profileProtocol:2,
+        ...(modern ? { memoryVersion: 2 as const } : {}),
         job:canonical,roomType:this.roomType(canonical.conversationId),messages,profiles:[],
         ...(previousSummary==null?{}:{previousSummary:String(previousSummary)})};
       this.db.prepare('UPDATE auto_memory_jobs SET input_json=? WHERE id=? AND lease_token=?').run(JSON.stringify(input),job.id,job.leaseToken);
@@ -857,7 +869,7 @@ export class AutoMemoryStore {
     const selfProfile=this.selfProfile.snapshot();
     if(canonical.pipeline==='materials') selfProfile.pending=materialPending.filter(item=>item.kind==='self').map(item=>({
       id:item.payload.id,content:item.payload.content,sourceMessageId:item.payload.sourceMessageId}));
-    const input:AutoMemoryTaskInput={...(canonical.pipeline==='materials'?{pipeline:'materials' as const,extractionProtocol:2 as const,profileBaselineProtocol:1 as const,
+    const input:AutoMemoryTaskInput={...(modern ? { memoryVersion: 2 as const } : {}),...(canonical.pipeline==='materials'?{pipeline:'materials' as const,extractionProtocol:2 as const,profileBaselineProtocol:1 as const,
       materialsProtocol:3 as const,profileProposalProtocol:'delta-v1' as const,profileAttributionProtocol:1 as const,selfProfileProtocol:2 as const,profileSubjects:this.profileSubjectCandidates(canonical.conversationId)}
       :contextJob?{contextProtocol:1 as const,extractionProtocol:2 as const}:{}),profileProtocol:2,profileSources,profileFragments,
       ...(excludedProfileSourceIds.length?{excludedProfileSourceIds}:{}),...(deferredRanges.length?{deferredRanges}:{}),roomRules:this.roomRules(canonical.conversationId),
@@ -1403,7 +1415,7 @@ export class AutoMemoryStore {
         .all(conversationId,authorization?.jobId??null,now,authorization?.jobId??null)) {
         let id:string|undefined;
         if(failure.pipeline==='compression') {
-          id=this.reserveContextBatch(conversationId,undefined,'compression',true)?.id;
+          id=this.reserveContextBatch(conversationId,undefined,'compression',true,'capacity',this.hasMemoryV2(String(failure.root_job_id)))?.id;
           if(!id) continue;
         } else {
           const original=this.job(this.db.prepare('SELECT * FROM auto_memory_jobs WHERE id=?').get(String(failure.root_job_id))!);
@@ -1413,6 +1425,7 @@ export class AutoMemoryStore {
           this.db.prepare(`INSERT INTO auto_memory_jobs(id,conversation_id,reason,status,start_seq,end_seq,created_at,pipeline)
             VALUES (?,?,'backfill','queued',?,?,?,'materials')`).run(id,conversationId,original.startSeq,original.endSeq,timestamp());
           this.db.prepare('INSERT INTO auto_memory_material_jobs VALUES (?)').run(id);
+          if (this.hasMemoryV2(original.id)) this.markMemoryV2(id);
           members.forEach((message,index)=>this.db.prepare('INSERT INTO auto_memory_material_job_messages VALUES (?,?,?)').run(id!,message.id,index));
           const captured=this.db.prepare('SELECT kind,pending_id FROM auto_memory_material_job_pending WHERE job_id=?').all(original.id);
           for(const pending of this.activeMaterialPending(conversationId).filter(item=>captured.some(old=>old.kind===item.kind&&old.pending_id===item.id))) {

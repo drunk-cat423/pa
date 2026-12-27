@@ -90,6 +90,7 @@ export const scopeFiles = {
     'web-fetch-tolerant.test.mjs',
   ],
   storage: [
+    'memory-v35-migration.test.mjs',
     'storage-efficiency.test.mjs',
     'channel-admission-atomic.test.mjs',
     'channel-task-store.test.mjs',
@@ -116,7 +117,7 @@ const sourceScopes = [
   [/^briefing-/, ['briefing', 'chat', 'delivery']],
   [/^document-assets\.ts$/, ['documents', 'chat', 'delivery']],
   [/^console-/, ['console']],
-  [/^(?:sqlite-utils\.ts|migrations\/)/, ['storage', 'memory', 'research', 'briefing', 'documents', 'console']],
+  [/^(?:sqlite-utils\.ts|migrations\/)/, ['storage', 'memory', 'research', 'briefing', 'documents', 'console', 'ops']],
   [/^publish-inbox\.ts$/, ['delegation', 'delivery']],
   [/^cli\.ts$/, ['chat', 'memory', 'storage']],
   [/^(?:reminder|work-ledger)/, ['chat', 'delivery', 'storage']],

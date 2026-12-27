@@ -3,6 +3,12 @@
   "baseCommit": "eae4ba71c21ecd01f7c283bb2d76c74449739c21",
   "tests": [
     {
+      "file": "test/memory-v35-migration.test.mjs",
+      "name": "schema v34 增量迁移保留原文与 v35 记忆存储，重开幂等并拒绝坏 FK 和未来版本",
+      "basis": "critical",
+      "reason": "升级或重开若重建旧记录或遗失新引用、观察与未完成归档，会丢失用户原文依据或重复入库。遇到损坏关系和未来结构必须拒绝。"
+    },
+    {
       "file": "test/answer-grounding.test.mjs",
       "name": "普通问答 1 次模型调用完成，群聊跨人引用不触发额外审稿且不抹杀正文",
       "basis": "incident",

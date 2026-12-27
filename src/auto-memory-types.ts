@@ -68,6 +68,8 @@ export interface SummaryCorrections {
     subjectActorIds: string[]; excludedActorIds: string[]; correctedMessages: AutoMemoryMessage[] }[];
 }
 export interface AutoMemoryTaskInput {
+  /** Fixed at reservation, including before the first input snapshot is read. */
+  memoryVersion?: 2;
   /** Single-target proposals and independently durable material components. */
   materialsProtocol?: 3;
   /** Absent on frozen complete-list proposals; omitted facts are inherited only with this marker. */
