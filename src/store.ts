@@ -2,13 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { SessionIntegrityStore } from './session-integrity-store.js';
 import { WorkLedgerStore } from './work-ledger-store.js';
 import { isDeepStrictEqual } from 'node:util';
 import { MemoryError } from './memory-types.js';
 import type { MemoryChange, MemoryInput, MemoryKind, MemoryRecord, MemoryRef, PrimaryPerson,
   FactPerson, SharedFactContext } from './memory-types.js';
-import type { ChannelRoute, ExternalRunInput, InboundMessage } from './channel-types.js';
+import type { ChannelRoute, ExternalRunInput, InboundMessage, MessageQuote } from './channel-types.js';
+import { parseContextReferences, type ContextReference } from './context-references.js';
 import { AutoMemoryStore } from './auto-memory-store.js';
 import { memoryWords } from './memory-text.js';
 import { validateTurnPlan, type TurnPlan, type TurnReceipt } from './turn-plan.js';
@@ -77,6 +77,9 @@ export class DuplicateMessageError extends Error {
 export { SCHEMA_VERSION };
 const OWNER_ID = 'local-owner';
 const historyTokens = memoryWords;
+type QuotedMessageTarget = NonNullable<ReturnType<ConversationStore['quotedMessage']>>;
+type QuoteResolution = { reference: ContextReference; direct?: QuotedMessageTarget; indexed?: QuotedMessageTarget };
+type ResolvedQuote = { references: ContextReference[]; primaryResolution?: QuoteResolution };
 
 export interface HistoryOptions {
   query?: string; scope?: 'sender' | 'room'; senderId?: string; before?: string; after?: string; limit?: number;
@@ -84,6 +87,7 @@ export interface HistoryOptions {
 export interface HistoryMessage {
   id: string; senderId?: string; senderName?: string; personId?: string; replyToSenderId?: string; replyToMessageId?: string;
   speakerLabel?: string; replyToLabel?: string;
+  contextReferences?: ContextReference[];
   role: 'user' | 'assistant'; text: string; sentAt?: string;
 }
 
@@ -209,7 +213,6 @@ export class ConversationStore {
   readonly databasePath: string;
   readonly autoMemory: AutoMemoryStore;
   readonly research: ResearchStore;
-  readonly sessionIntegrity: SessionIntegrityStore;
   readonly workLedger: WorkLedgerStore;
   private readonly db: DatabaseSync;
   private closed = false;
@@ -228,7 +231,6 @@ export class ConversationStore {
       this.enableWal();
       this.autoMemory = new AutoMemoryStore(this.db, operation => this.memoryTransaction(operation));
       this.research = new ResearchStore(this.db, operation => this.memoryTransaction(operation), dirname(this.databasePath));
-      this.sessionIntegrity = new SessionIntegrityStore(this.db);
       this.workLedger = new WorkLedgerStore(this.db,operation=>this.memoryTransaction(operation));
     } catch (error) {
       this.db.close();
@@ -601,7 +603,7 @@ export class ConversationStore {
     });
   }
 
-  readHistory(conversationId: string, currentMessageId: string, options: HistoryOptions = {}): { messages: HistoryMessage[]; scope: 'sender' | 'room' } {
+  readHistory(conversationId: string, currentMessageId: string, options: HistoryOptions = {}, topicId?: string): { messages: HistoryMessage[]; scope: 'sender' | 'room' } {
     const limit = options.limit ?? 6;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10 || !['sender','room'].includes(options.scope ?? 'sender')
       || (options.query !== undefined && (typeof options.query !== 'string' || [...options.query].length > 1000))
@@ -609,9 +611,11 @@ export class ConversationStore {
     const before = normalizeMemoryTime(options.before); const after = normalizeMemoryTime(options.after);
     if (before && after && after >= before) throw new MemoryError('历史时间范围无效。');
     return this.memoryTransaction(() => {
-      const current = this.db.prepare(`SELECT m.actor_id,m.ingest_seq,r.room_type,c.room_id FROM messages m
+      const current = this.db.prepare(`SELECT now_visible.seq AS boundary,m.actor_id,m.ingest_seq,r.room_type,c.room_id FROM messages m
         JOIN actors a ON a.id=m.actor_id JOIN conversations c ON c.id=m.conversation_id JOIN rooms r ON r.id=c.room_id
-        WHERE m.id=? AND m.conversation_id=? AND m.role='user' AND (a.room_id=c.room_id OR a.kind='local-owner')`)
+        JOIN conversation_context_messages now_visible ON now_visible.message_id=m.id AND now_visible.conversation_id=c.id
+        WHERE m.id=? AND m.conversation_id=? AND m.role='user' AND coalesce(m.message_kind,'chat')<>'memory'
+          AND (a.room_id=c.room_id OR a.kind='local-owner')`)
         .get(currentMessageId,conversationId);
       if (!current) throw new MemoryError('历史检索边界必须属于当前会话的真人消息。');
       const scope = options.scope ?? 'sender';
@@ -622,10 +626,12 @@ export class ConversationStore {
         if (!actor) throw new MemoryError('历史检索成员不属于当前房间。');
         actorId = String(actor.id);
       }
+      const sourceIds = topicId === undefined ? undefined : this.autoMemory.topicSources(conversationId, topicId, currentMessageId);
+      if (sourceIds && !sourceIds.length) throw new MemoryError('这条历史线索没有当前可读的依据。');
       const tokens = historyTokens(options.query ?? '');
       const match = [...new Set(tokens)].map(token => '"' + token.replaceAll('"','""') + '"').join(' OR ');
       const filtered = `SELECT m.id,m.role,m.text,m.ingest_seq,m.sent_at,m.created_at,m.sender_name,m.image_failure,
-        a.external_user_id AS sender_id,p.person_id,inputa.external_user_id AS reply_sender_id,inputp.person_id AS reply_person_id,coalesce(r_in.input_message_id,r_out.input_message_id,rd.source_message_id,failed_task.message_id) AS input_message_id,coalesce(r_in.response_message_id,r_out.response_message_id) AS response_message_id
+        a.external_user_id AS sender_id,p.person_id,inputa.external_user_id AS reply_sender_id,inputp.person_id AS reply_person_id,coalesce(r_in.input_message_id,r_out.input_message_id,rd.source_message_id,failed_task.message_id) AS input_message_id,coalesce(r_in.response_message_id,r_out.response_message_id) AS response_message_id,q.quote_json
         ${match ? ',bm25(message_history_fts) AS score' : ''}
         FROM messages m LEFT JOIN actors a ON a.id=m.actor_id
         LEFT JOIN actor_person_bindings p ON p.actor_id=m.actor_id
@@ -635,14 +641,18 @@ export class ConversationStore {
         LEFT JOIN channel_task_failures cf ON cf.message_id=m.id LEFT JOIN channel_tasks failed_task ON failed_task.id=cf.task_id
         LEFT JOIN messages input ON input.id=coalesce(r_in.input_message_id,r_out.input_message_id,rd.source_message_id,failed_task.message_id) LEFT JOIN actors inputa ON inputa.id=input.actor_id
         LEFT JOIN actor_person_bindings inputp ON inputp.actor_id=input.actor_id
+        LEFT JOIN message_quotes q ON q.message_id=m.id
         LEFT JOIN deliveries d ON d.message_id=m.id
+        JOIN conversation_context_messages visible ON visible.message_id=m.id AND visible.conversation_id=m.conversation_id
         ${match ? 'JOIN message_history_fts ON message_history_fts.message_id=m.id' : ''}
-        WHERE m.conversation_id=? AND m.ingest_seq<?
+        WHERE m.conversation_id=? AND m.ingest_seq<? AND visible.seq<? AND coalesce(m.message_kind,'chat')<>'memory'
           AND (m.role='user' OR ((coalesce(r_in.status,r_out.status)='completed' AND d.status='sent' OR rd.status='sent' OR cf.status='sent') AND input.ingest_seq<?))
           AND (? IS NULL OR CASE WHEN m.role='assistant' THEN input.actor_id ELSE m.actor_id END=?)
           AND (? IS NULL OR COALESCE(m.sent_at,m.created_at)<?)
-          AND (? IS NULL OR COALESCE(m.sent_at,m.created_at)>?)`;
-      const parameters = [conversationId,Number(current.ingest_seq),Number(current.ingest_seq),actorId,actorId,before,before,after,after];
+          AND (? IS NULL OR COALESCE(m.sent_at,m.created_at)>?)
+          ${sourceIds ? 'AND m.id IN (SELECT value FROM json_each(?))' : ''}`;
+      const parameters = [conversationId,Number(current.ingest_seq),Number(current.boundary),Number(current.ingest_seq),actorId,actorId,before,before,after,after,
+        ...(sourceIds ? [JSON.stringify(sourceIds)] : [])];
       const ranked = this.db.prepare(filtered + (match ? ' AND message_history_fts MATCH ? ORDER BY score,m.ingest_seq DESC LIMIT ?' : ' ORDER BY m.ingest_seq DESC LIMIT ?'))
         .all(...parameters,...(match ? [match] : []),limit);
       const selected = new Map<string, (typeof ranked)[number]>();
@@ -664,8 +674,10 @@ export class ConversationStore {
       if (!match) for (const row of ranked) selected.set(String(row.id),row);
       return { scope, messages: [...selected.values()].sort((a,b) => Number(a.ingest_seq)-Number(b.ingest_seq)).map(row => {
         const images = this.messageImages(conversationId,String(row.id));
+        const contextReferences = row.quote_json == null ? [] : this.parseStoredReferences(row.quote_json);
         return {
           id: String(row.id), role: row.role as 'user'|'assistant', text: String(row.text),
+          ...(contextReferences.length ? {contextReferences} : {}),
           ...(row.sender_id == null ? {} : { senderId: String(row.sender_id) }),
           ...(row.sender_name == null ? {} : { senderName: String(row.sender_name) }),
           ...(row.person_id == null ? {} : { personId: String(row.person_id) }),
@@ -718,48 +730,276 @@ export class ConversationStore {
     return row ? { id: String(row.id), actorId: String(row.actor_id), senderId: String(row.external_user_id), text: String(row.text) } : undefined;
   }
 
-  quotedMessage(conversationId: string, externalId: string, referenceIndex = false): { role: 'user' | 'assistant'; senderId?: string; personId?: string;
-    replyToPersonId?: string; text: string; images?: MessageImage[]; sourceMessageId?: string } | undefined {
+  private quotedMessageResolution(conversationId: string, externalId: string, referenceIndex = false, beforeIngestSeq?: number):
+    { status: 'target'; target: { role: 'user' | 'assistant'; senderId?: string; personId?: string; replyToPersonId?: string;
+      text: string; sentAt?: string; images?: MessageImage[]; sourceMessageId?: string; segmentIndex?: number; pageId?: string } }
+    | { status: 'missing'; reason: 'unresolved' | 'ambiguous' } {
     if (typeof externalId !== 'string' || !externalId || externalId.length > 512
-      || externalId.trim() !== externalId || /[\u0000-\u001f\u007f]/.test(externalId)) return undefined;
+      || externalId.trim() !== externalId || /[\u0000-\u001f\u007f]/.test(externalId)) return {status:'missing',reason:'unresolved'};
+    const before = beforeIngestSeq ?? Number.MAX_SAFE_INTEGER;
     // Both inbound event IDs and confirmed outgoing IDs are scoped to this exact conversation.
     // Ambiguous IDs fail closed instead of selecting an arbitrary message.
-    const rows = this.db.prepare(`SELECT m.id, m.role, m.text, a.external_user_id AS senderId,m.id AS sourceMessageId FROM messages m
+    const rows = this.db.prepare(`SELECT m.id, m.role, m.text, a.external_user_id AS senderId,m.id AS sourceMessageId,NULL AS segmentIndex,NULL AS pageId FROM messages m
       LEFT JOIN actors a ON a.id = m.actor_id
-      WHERE ?=0 AND m.conversation_id = ? AND ((m.role = 'user' AND m.external_event_id = ?)
+      WHERE ?=0 AND m.conversation_id = ? AND m.ingest_seq < ? AND coalesce(m.message_kind,'chat')<>'memory'
+        AND ((m.role = 'user' AND m.external_event_id = ?)
         OR (m.role = 'assistant' AND EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id
           AND d.conversation_id = m.conversation_id AND d.status = 'sent' AND d.external_message_id = ?
           AND NOT EXISTS (SELECT 1 FROM delivery_parts p WHERE p.delivery_id = d.id))))
-      UNION ALL SELECT p.delivery_id || ':' || p.part_index, 'assistant', p.text, NULL,d.message_id FROM delivery_parts p
+      UNION ALL SELECT p.delivery_id || ':' || p.part_index, 'assistant', p.text, NULL,d.message_id,p.part_index,NULL FROM delivery_parts p
         JOIN deliveries d ON d.id=p.delivery_id AND d.conversation_id=p.conversation_id
+        JOIN messages source ON source.id=d.message_id AND source.conversation_id=d.conversation_id AND source.ingest_seq < ?
+          AND coalesce(source.message_kind,'chat')<>'memory'
         WHERE p.conversation_id = ? AND p.status = 'sent' AND p.${referenceIndex ? 'reference_index' : 'external_message_id'} = ?
-      UNION ALL SELECT v.id,'assistant',v.text,NULL,d.message_id FROM answer_page_views v
+      UNION ALL SELECT v.id,'assistant',v.text,NULL,d.message_id,NULL,v.id FROM answer_page_views v
         JOIN deliveries d ON d.id=v.answer_id AND d.conversation_id=v.conversation_id
+        JOIN messages source ON source.id=d.message_id AND source.conversation_id=d.conversation_id AND source.ingest_seq < ?
+          AND coalesce(source.message_kind,'chat')<>'memory'
         WHERE v.conversation_id=? AND v.status='sent' AND v.${referenceIndex ? 'reference_index' : 'external_message_id'}=?
-      UNION ALL SELECT m.id,'assistant',m.text,NULL,m.id FROM research_deliveries rd
+      UNION ALL SELECT m.id,'assistant',m.text,NULL,m.id,NULL,NULL FROM research_deliveries rd
         JOIN messages m ON m.id=rd.message_id
-        WHERE m.conversation_id=? AND rd.status='sent' AND rd.${referenceIndex ? 'reference_index' : 'external_message_id'}=?
-      UNION ALL SELECT m.id,'assistant',m.text,NULL,m.id FROM channel_task_failures cf
-        JOIN messages m ON m.id=cf.message_id
-        WHERE cf.conversation_id=? AND cf.status='sent' AND cf.${referenceIndex ? 'reference_index' : 'external_message_id'}=?
-      LIMIT 2`).all(referenceIndex ? 1 : 0, conversationId, externalId, externalId, conversationId, externalId, conversationId, externalId, conversationId, externalId, conversationId, externalId);
-    if (rows.length !== 1) return undefined;
-    const row = rows[0]!;
-    // Only enrich the already authorized source; platform-provided display names never resolve identity.
-    const people = this.db.prepare(`SELECT p.person_id,inputp.person_id AS reply_person_id FROM messages m
-      LEFT JOIN actor_person_bindings p ON p.actor_id=m.actor_id
-      LEFT JOIN agent_runs r ON r.response_message_id=m.id
-      LEFT JOIN research_deliveries rd ON rd.message_id=m.id
-      LEFT JOIN channel_task_failures cf ON cf.message_id=m.id LEFT JOIN channel_tasks t ON t.id=cf.task_id
-      LEFT JOIN messages input ON input.id=coalesce(r.input_message_id,rd.source_message_id,t.message_id)
-      LEFT JOIN actor_person_bindings inputp ON inputp.actor_id=input.actor_id
-      WHERE m.id=? AND m.conversation_id=?`).get(String(row.sourceMessageId),conversationId);
-    const images = this.messageImages(conversationId,String(row.id));
-    return { role: row.role as 'user' | 'assistant', text: String(row.text), sourceMessageId:String(row.sourceMessageId),
+        WHERE m.conversation_id=? AND m.ingest_seq < ? AND coalesce(m.message_kind,'chat')<>'memory'
+          AND rd.status='sent' AND rd.${referenceIndex ? 'reference_index' : 'external_message_id'}=?
+      UNION ALL SELECT m.id,'assistant',m.text,NULL,m.id,NULL,NULL FROM channel_task_failures cf
+        JOIN messages m ON m.id=cf.message_id AND m.conversation_id=cf.conversation_id
+        WHERE cf.conversation_id=? AND m.ingest_seq < ? AND coalesce(m.message_kind,'chat')<>'memory'
+          AND cf.status='sent' AND cf.${referenceIndex ? 'reference_index' : 'external_message_id'}=? LIMIT 2`)
+      .all(referenceIndex ? 1 : 0, conversationId, before, externalId, externalId,
+        before, conversationId, externalId, before, conversationId, externalId,
+        conversationId, before, externalId, conversationId, before, externalId);
+    const unique = new Map<string, (typeof rows)[number]>();
+    for (const row of rows) unique.set(`${row.sourceMessageId}:${row.segmentIndex ?? ''}:${row.role}:${row.text}`,row);
+    if (unique.size !== 1) return {status:'missing',reason:unique.size ? 'ambiguous' : 'unresolved'};
+    const row = [...unique.values()][0]!;
+    const people = this.quotedPeople(conversationId, String(row.sourceMessageId), String(row.role));
+    const images = this.messageImages(conversationId, String(row.sourceMessageId));
+    return {status:'target',target:{ role: row.role as 'user' | 'assistant', text: String(row.text), sourceMessageId:String(row.sourceMessageId),
+      ...(row.segmentIndex==null?{}:{segmentIndex:Number(row.segmentIndex)}),
+      ...(row.pageId == null ? {} : { pageId: String(row.pageId) }),
       ...(images.length ? { images } : {}),
-      ...(row.role !== 'user' || people?.person_id == null ? {} : {personId:String(people.person_id)}),
-      ...(row.role !== 'assistant' || people?.reply_person_id == null ? {} : {replyToPersonId:String(people.reply_person_id)}),
-      ...(row.senderId == null ? {} : { senderId: String(row.senderId) }) };
+      ...people,
+      ...(row.senderId == null ? {} : { senderId: String(row.senderId) }) }};
+  }
+
+  quotedMessage(conversationId: string, externalId: string, referenceIndex = false, beforeIngestSeq?: number) {
+    const result=this.quotedMessageResolution(conversationId,externalId,referenceIndex,beforeIngestSeq);
+    return result.status==='target'?result.target:undefined;
+  }
+
+  private quotedMessageByStoredId(conversationId: string, messageId: string, beforeIngestSeq?: number, segmentIndex?: number, pageId?: string):
+    NonNullable<ReturnType<ConversationStore['quotedMessage']>> | undefined {
+    const before=beforeIngestSeq??Number.MAX_SAFE_INTEGER;
+    if (pageId !== undefined) {
+      const page = this.db.prepare(`SELECT v.text FROM answer_page_views v
+        JOIN deliveries d ON d.id=v.answer_id AND d.conversation_id=v.conversation_id
+        JOIN messages m ON m.id=d.message_id AND m.conversation_id=d.conversation_id
+        WHERE v.id=? AND d.message_id=? AND v.conversation_id=? AND m.ingest_seq<? AND m.message_kind='chat'
+          AND v.status='sent'`).get(pageId, messageId, conversationId, before);
+      return page ? {role:'assistant',text:String(page.text),sourceMessageId:messageId,pageId,
+        ...this.quotedPeople(conversationId,messageId,'assistant')} : undefined;
+    }
+    if(segmentIndex!==undefined) {
+      const parts=this.db.prepare(`SELECT p.text,d.message_id,p.part_index FROM delivery_parts p JOIN deliveries d
+        ON d.id=p.delivery_id AND d.conversation_id=p.conversation_id JOIN messages m
+        ON m.id=d.message_id AND m.conversation_id=d.conversation_id
+        WHERE d.message_id=? AND d.conversation_id=? AND m.ingest_seq<? AND coalesce(m.message_kind,'chat')<>'memory'
+          AND p.status='sent' AND p.part_index=? LIMIT 2`).all(messageId,conversationId,before,segmentIndex);
+      if(parts.length!==1)return undefined;
+      const part=parts[0]!;
+      return {role:'assistant' as const,text:String(part.text),sourceMessageId:String(part.message_id),segmentIndex:Number(part.part_index),
+        images:this.messageImages(conversationId,messageId),...this.quotedPeople(conversationId,messageId,'assistant')};
+    }
+    const rows=this.db.prepare(`SELECT m.id,m.role,m.text,a.external_user_id AS senderId,m.ingest_seq FROM messages m
+      LEFT JOIN actors a ON a.id=m.actor_id WHERE m.id=? AND m.conversation_id=? AND m.ingest_seq<?
+      AND m.message_kind='chat' AND (m.role='user' OR (m.role='assistant' AND (
+        EXISTS(SELECT 1 FROM deliveries d WHERE d.message_id=m.id AND d.conversation_id=m.conversation_id AND d.status='sent'
+          AND NOT EXISTS(SELECT 1 FROM delivery_parts p WHERE p.delivery_id=d.id))
+        OR EXISTS(SELECT 1 FROM research_deliveries rd WHERE rd.message_id=m.id AND rd.status='sent')
+        OR EXISTS(SELECT 1 FROM channel_task_failures cf WHERE cf.message_id=m.id AND cf.conversation_id=m.conversation_id AND cf.status='sent'))))`)
+      .all(messageId,conversationId,before);
+    if(rows.length!==1)return undefined;
+    const row=rows[0]!;
+    const images=this.messageImages(conversationId,messageId);
+    return {role:row.role as 'user'|'assistant',text:String(row.text),sourceMessageId:String(row.id),
+      ...(row.senderId==null?{}:{senderId:String(row.senderId)}),...(images.length?{images}:{}),
+      ...this.quotedPeople(conversationId,String(row.id),String(row.role))};
+  }
+
+  private quotedPeople(conversationId: string, messageId: string, role: string) {
+    const row=this.db.prepare(`SELECT COALESCE(m.sent_at,m.created_at) AS sent_at,p.person_id,inputp.person_id AS reply_person_id FROM messages m
+      LEFT JOIN actor_person_bindings p ON p.actor_id=m.actor_id LEFT JOIN agent_runs r ON r.response_message_id=m.id
+      LEFT JOIN research_deliveries rd ON rd.message_id=m.id LEFT JOIN channel_task_failures cf ON cf.message_id=m.id
+      LEFT JOIN channel_tasks t ON t.id=cf.task_id
+      LEFT JOIN messages input ON input.id=coalesce(r.input_message_id,rd.source_message_id,t.message_id)
+      LEFT JOIN actor_person_bindings inputp ON inputp.actor_id=input.actor_id WHERE m.id=? AND m.conversation_id=?`).get(messageId,conversationId);
+    return {...(row?.sent_at ? {sentAt:String(row.sent_at)} : {}),
+      ...(role!=='user'||row?.person_id==null?{}:{personId:String(row.person_id)}),
+      ...(role!=='assistant'||row?.reply_person_id==null?{}:{replyToPersonId:String(row.reply_person_id)})};
+  }
+
+  referencedMessage(conversationId: string, messageId: string, beforeIngestSeq?: number, segmentIndex?: number, pageId?: string) {
+    return this.quotedMessageByStoredId(conversationId,messageId,beforeIngestSeq,segmentIndex,pageId);
+  }
+
+  messageIngestSequence(conversationId: string, messageId: string): number | undefined {
+    const row=this.db.prepare('SELECT ingest_seq FROM messages WHERE conversation_id=? AND id=?').get(conversationId,messageId);
+    return row?Number(row.ingest_seq):undefined;
+  }
+
+  private quoteIndexTarget(conversationId: string, referenceIndex: string, beforeIngestSeq?: number):
+    { status: 'target'; target: NonNullable<ReturnType<ConversationStore['quotedMessage']>> }
+    | { status: 'missing'; reason: 'ambiguous' | 'conflict' | 'unresolved' | 'undelivered' } {
+    const before = beforeIngestSeq ?? Number.MAX_SAFE_INTEGER;
+    const mapped = this.db.prepare(`SELECT map.message_id,q.quote_json FROM message_quote_map map
+      JOIN messages citing ON citing.id=map.citing_message_id AND citing.conversation_id=map.conversation_id
+      JOIN message_quotes q ON q.message_id=citing.id
+      WHERE map.conversation_id=? AND map.reference_index=? AND citing.ingest_seq<? LIMIT 2`)
+      .all(conversationId,referenceIndex,before);
+    const platform = this.quotedMessageResolution(conversationId,referenceIndex,true,beforeIngestSeq);
+    if (mapped.length > 1 || (platform.status === 'missing' && platform.reason === 'ambiguous')) {
+      return { status:'missing',reason:'ambiguous' };
+    }
+    if (!mapped.length) return platform;
+    const row = mapped[0]!;
+    const refs = parseContextReferences(JSON.parse(String(row.quote_json)))?.filter(ref =>
+      ref.kind === 'message' && ref.referenceIndex === referenceIndex && ref.messageId === row.message_id);
+    if (refs?.length !== 1 || refs[0]?.kind !== 'message') return { status:'missing',reason:'ambiguous' };
+    const ref = refs[0];
+    const target = this.quotedMessageByStoredId(conversationId, ref.messageId, before, ref.segmentIndex, ref.pageId);
+    if (!target) return { status:'missing',reason:'undelivered' };
+    if (platform.status === 'target' && !this.sameQuotedTarget(target,platform.target)) {
+      return {status:'missing',reason:'conflict'};
+    }
+    return { status:'target',target };
+  }
+
+  private resolveReferences(conversationId: string, messageId: string, quote: MessageQuote): ResolvedQuote {
+    if (quote.referenceConflict) return {references:[{kind:'missing',reason:'conflict'}]};
+    const beforeIngestSeq = this.messageIngestSequence(conversationId,messageId);
+    if (beforeIngestSeq === undefined) return {references:[{kind:'missing',reason:'not_visible'}]};
+    const resolve = (externalId?: string, referenceIndex?: string) => {
+      const resolution = externalId ? this.quotedMessageResolution(conversationId,externalId,false,beforeIngestSeq) : undefined;
+      if (resolution?.status === 'missing' && resolution.reason === 'ambiguous')
+        return {reference:{kind:'missing',reason:'ambiguous'} satisfies ContextReference} satisfies QuoteResolution;
+      const direct = resolution?.status === 'target' ? resolution.target : undefined;
+      const indexed = referenceIndex ? this.quoteIndexTarget(conversationId,referenceIndex,beforeIngestSeq) : undefined;
+      const indexTarget = indexed?.status === 'target' ? indexed.target : undefined;
+      let reference: ContextReference;
+      if (indexed?.status === 'missing' && (indexed.reason!=='unresolved'||(!direct&&!externalId)))
+        reference = {kind:'missing',reason:indexed.reason,...(referenceIndex?{referenceIndex}:{})};
+      else if (externalId && !direct)
+        reference = {kind:'missing',reason:indexTarget?'conflict':'unresolved',...(referenceIndex?{referenceIndex}:{})};
+      else if (direct && indexTarget && !this.sameQuotedTarget(direct,indexTarget))
+        reference = {kind:'missing',reason:'conflict',...(referenceIndex?{referenceIndex}:{})};
+      else {
+        const target = indexTarget ?? direct;
+        reference = target?.sourceMessageId
+          ? {kind:'message',messageId:target.sourceMessageId,...(referenceIndex?{referenceIndex}:{}),
+              ...(target.pageId ? {pageId:target.pageId} : {}),...(target.segmentIndex===undefined?{}:{segmentIndex:target.segmentIndex}),
+              ...(quote.image?{image:true}:{})}
+          : {kind:'missing',reason:'unresolved',...(referenceIndex?{referenceIndex}:{})};
+      }
+      return {reference,...(direct?{direct}:{}),...(indexTarget?{indexed:indexTarget}:{})} satisfies QuoteResolution;
+    };
+
+    const inline = quote.inlineMessages ?? [];
+    const validatedByIndex=new Map<string,QuoteResolution>();
+    let primaryResolution: QuoteResolution | undefined;
+    const references: ContextReference[] = inline.length
+      ? inline.map((item,index) => {
+        if(index===0&&item.referenceIndex&&quote.referenceIndex&&item.referenceIndex!==quote.referenceIndex)
+          return {kind:'missing',reason:'conflict',referenceIndex:item.referenceIndex} satisfies ContextReference;
+        const referenceIndex = item.referenceIndex ?? (index === 0 ? quote.referenceIndex : undefined);
+        const externalId = index === 0 ? quote.messageId : undefined;
+        const cached=referenceIndex?validatedByIndex.get(referenceIndex):undefined;
+        const resolution = cached??resolve(externalId,referenceIndex);
+        if(index===0)primaryResolution=resolution;
+        const reference = resolution.reference;
+        if (reference.kind !== 'message') {
+          if (reference.kind!=='missing'||reference.reason !== 'unresolved') return reference;
+          const text = [...item.text].slice(0,2000).join('');
+          return {kind:'platform_fragment',text,...(referenceIndex?{referenceIndex}:{}),
+            ...(item.senderId?{senderId:item.senderId}:{}),senderVerified:false,...(quote.image?{image:true}:{}),
+            truncated:Boolean(quote.truncated)||[...item.text].length>2000} satisfies ContextReference;
+        }
+        const target = resolution.indexed ?? resolution.direct;
+        if (!this.inlineQuoteMatches(target,item,conversationId))
+          return {kind:'missing',reason:'conflict',...(referenceIndex?{referenceIndex}:{})};
+        if(referenceIndex)validatedByIndex.set(referenceIndex,resolution);
+        return reference;
+      })
+      : (quote.messageId || quote.referenceIndex ? (()=>{
+        primaryResolution=resolve(quote.messageId,quote.referenceIndex);
+        const reference=primaryResolution.reference;
+        return quote.image&&reference.kind==='missing'&&reference.reason==='unresolved'
+          ? [{kind:'platform_fragment',text:'',...(quote.referenceIndex?{referenceIndex:quote.referenceIndex}:{}),
+              senderVerified:false,image:true,truncated:Boolean(quote.truncated)} satisfies ContextReference]
+          : [reference];
+      })() : quote.image ? [{kind:'platform_fragment',text:'',senderVerified:false,image:true,truncated:Boolean(quote.truncated)} satisfies ContextReference] : []);
+    const seen=new Set<string>();
+    const uniqueReferences=references.filter(reference=>{
+      const key=reference.kind==='message'?`message:${reference.messageId}:${reference.segmentIndex??reference.pageId??''}`
+        :reference.kind==='platform_fragment'?`fragment:${reference.referenceIndex??''}:${reference.senderId??''}:${reference.text}:${reference.image?'image':''}`
+        :`missing:${reference.referenceIndex??''}:${reference.reason}`;
+      if(seen.has(key))return false;
+      seen.add(key);return true;
+    });
+    return {references:parseContextReferences(uniqueReferences) ?? [{kind:'missing',reason:'unresolved'}],...(primaryResolution?{primaryResolution}:{})};
+  }
+
+  private sameQuotedTarget(left: QuotedMessageTarget, right: QuotedMessageTarget): boolean {
+    return left.sourceMessageId === right.sourceMessageId && left.segmentIndex === right.segmentIndex && left.pageId === right.pageId;
+  }
+
+  private inlineQuoteMatches(target: QuotedMessageTarget | undefined, inline: NonNullable<MessageQuote['inlineMessages']>[number], conversationId: string): boolean {
+    return Boolean(target && target.text === inline.text
+      && !(target.role === 'user' && inline.senderId && target.senderId && inline.senderId !== target.senderId)
+      && !(target.role === 'assistant' && inline.senderId && this.findActor(conversationId,inline.senderId)));
+  }
+
+  private captureMessageReferences(conversationId: string, messageId: string, quote: MessageQuote | undefined): QuotedMessageTarget | undefined {
+    if (!quote) return undefined;
+    const resolved = this.resolveReferences(conversationId,messageId,quote);
+    const parsed = resolved.references;
+    if (!parsed.length) return;
+    for (const reference of parsed) if (reference.kind === 'message' && reference.referenceIndex) {
+      this.db.prepare(`INSERT INTO message_quote_map(conversation_id,reference_index,message_id,citing_message_id)
+        SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM message_quote_map
+          WHERE conversation_id=? AND reference_index=? AND message_id=?)`)
+        .run(conversationId,reference.referenceIndex,reference.messageId,messageId,conversationId,reference.referenceIndex,reference.messageId);
+    }
+    this.db.prepare('INSERT INTO message_quotes(message_id,quote_json) VALUES (?,?)').run(messageId,JSON.stringify(parsed));
+    const primaryTarget = parsed[0]?.kind === 'message'
+      ? resolved.primaryResolution?.direct ?? resolved.primaryResolution?.indexed : undefined;
+    if (quote.referenceConflict || !quote.messageId || !parsed.some(ref => ref.kind === 'missing' && ref.reason === 'conflict')) return primaryTarget;
+    const inline = quote.inlineMessages?.[0];
+    const referenceIndex = quote.referenceIndex ?? inline?.referenceIndex;
+    const primary = resolved.primaryResolution;
+    const direct = primary?.direct;
+    const inlineMatches = !inline || this.inlineQuoteMatches(direct,inline,conversationId);
+    if (referenceIndex && direct?.sourceMessageId && inlineMatches
+      && (!quote.referenceIndex || !inline?.referenceIndex || quote.referenceIndex === inline.referenceIndex)) {
+      const indexed = primary?.indexed;
+      if ((primary?.reference.kind === 'missing' && primary.reference.reason === 'conflict')
+        || (indexed && !this.sameQuotedTarget(indexed,direct))) {
+        this.db.prepare('INSERT OR IGNORE INTO message_quote_map(conversation_id,reference_index,message_id,citing_message_id) VALUES (?,?,?,?)')
+          .run(conversationId,referenceIndex,direct.sourceMessageId,messageId);
+      }
+    }
+    return primaryTarget;
+  }
+
+  messageReferences(conversationId: string, messageId: string, legacyQuote?: MessageQuote): ContextReference[] {
+    const row = this.db.prepare(`SELECT q.quote_json FROM message_quotes q JOIN messages m ON m.id=q.message_id
+      WHERE m.conversation_id=? AND m.id=?`).get(conversationId,messageId);
+    if (!row) return legacyQuote ? this.resolveReferences(conversationId,messageId,legacyQuote).references : [];
+    return this.parseStoredReferences(row.quote_json);
+  }
+
+  private parseStoredReferences(quoteJson: unknown): ContextReference[] {
+    const references = parseContextReferences(JSON.parse(String(quoteJson)) as unknown);
+    if (!references) throw new MemoryError('持久引用格式无效。');
+    return references;
   }
 
   findActor(conversationId: string, senderId: string): string | undefined {
@@ -804,9 +1044,7 @@ export class ConversationStore {
         external?.senderName ?? null, external?.messageKind ?? 'chat', external?.sentAt === undefined ? null : normalizeMemoryTime(external.sentAt),external?.imageFailure ?? null);
     if(external?.mentionedSenderIds?.length) this.db.prepare('INSERT INTO message_profile_context VALUES (?,?)')
       .run(messageId,JSON.stringify([...new Set(external.mentionedSenderIds)]));
-    const quote = external?.quote;
-    const quoted = quote?.messageId ? this.quotedMessage(conversationId,quote.messageId)
-      : quote?.referenceIndex ? this.quotedMessage(conversationId,quote.referenceIndex,true) : undefined;
+    const quoted = this.captureMessageReferences(conversationId,messageId,external?.quote);
     const images = [...(external?.images ?? [])];
     for (const image of quoted?.images ?? []) if (!images.some(item => item.imageId === image.imageId)) images.push({ ...image, quoted: true,
       ...(!image.sourceSenderId && quoted?.senderId ? { sourceSenderId: quoted.senderId } : {}) });

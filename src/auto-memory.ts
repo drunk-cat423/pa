@@ -9,10 +9,12 @@ import { isRejectedMemoryResponse, memoryFailure, memoryFailurePhase, MemoryProp
 import { DiagnosticLog, DiagnosticPersistenceError, type DiagnosticContext } from './diagnostics.js';
 import { assertProfileCapacity, PersonProfileCapacityError, profileCapacity } from './profile-limits.js';
 import { assertProfileEvidenceStrength, assertLiveProfileProtocol, assertProfileProtocol, PersonProfileProtocolError, validateProfilePendingResults } from './profile-pending.js';
-import { accumulateProfileUpdates, normalizeProfileUpdates, validateProfileUpdates } from './profile-updates.js';
+import { accumulateProfileUpdates, inheritsBaselineInference, normalizeProfileUpdates, validateProfileUpdates } from './profile-updates.js';
 import { materialProfileSources } from './material-profile-wire.js';
+import { validateProfileObservationOperations } from './profile-observations.js';
 import { assertMemoryOutputFits, assertMemorySourceRange, assertProcessedRanges, COMPACT_TOPIC_LIMITS,
   memoryOutputBudget, memorySourceRange, MemoryOutputBudgetError, profileOutputTarget } from './memory-work.js';
+import { renderContextSummary, validateCompressionOutput } from './context-compaction.js';
 
 type Budget = { calls: number };
 const budgets = new WeakMap<PaConfig, Budget>();
@@ -78,6 +80,7 @@ function validateFreshProposal(value: unknown, input: AutoMemoryTaskInput): Vali
 /** Capacity is checked only AFTER every person's structure, attribution and pending results are valid. */
 function validateExtractProposal(value: unknown, input: AutoMemoryTaskInput, mergedProfile = false): ValidatedExtract {
   const compact = input.extractionProtocol === 2;
+  const modernCompression = input.pipeline === 'compression' && input.memoryVersion === 2;
   if (compact && input.mode === 'self' && record(value)) {
     const proposal = value;
     if (['topics', 'fragments', 'profiles', 'ignoredMessageIds'].some(key => proposal[key] !== undefined
@@ -89,14 +92,20 @@ function validateExtractProposal(value: unknown, input: AutoMemoryTaskInput, mer
     const proposal = value;
     if (['topics', 'fragments', 'ignoredMessageIds'].some(key => proposal[key] !== undefined
       && (!Array.isArray(proposal[key]) || proposal[key].length > 0))
-      || value.continuationSummary !== undefined || value.selfProfile !== undefined) throw new Error('画像任务只能返回人物画像。');
+      || value.continuationSummary !== undefined || value.selfProfile !== undefined
+      || (value.profileObservations !== undefined && (!Array.isArray(value.profileObservations) || input.memoryVersion !== 2))) {
+      throw new Error('画像任务只能返回人物画像。');
+    }
     value = { ...value, topics: [], fragments: [], ignoredMessageIds: [] };
   }
   if (!record(value) || !Array.isArray(value.topics) || !Array.isArray(value.fragments)
     || !Array.isArray(value.profiles) || !Array.isArray(value.ignoredMessageIds)) throw new Error('记忆输出必须包含结构化数组。');
   if (input.pipeline === 'compression' && (value.topics.length || value.fragments.length || value.profiles.length
     || value.ignoredMessageIds.length || value.selfProfile !== undefined)) throw new Error('对话压缩不能修改资料。');
-  if (input.pipeline === 'materials' && value.continuationSummary !== undefined) throw new Error('资料整理不能修改续聊摘要。');
+  if (input.pipeline === 'materials' && (value.continuationSummary !== undefined || value.contextSummary !== undefined)) throw new Error('资料整理不能修改续聊摘要。');
+  if (modernCompression && (!value.contextSummary || value.continuationSummary !== undefined || !Array.isArray(value.retiredTopics))) {
+    throw new Error('新版压缩必须返回结构化续聊摘要与归档清单。');
+  }
   if (compact && (value.ignoredMessageIds.length || value.fragments.length)) throw new Error('新整理协议不接受逐条覆盖清单或人物事件片段。');
   if (input.mode === 'messages' && (value.profiles.length || (input.roomType === 'private' && value.fragments.length))) {
     throw new Error('消息任务不能修改人物画像或生成私聊人物片段。');
@@ -118,7 +127,7 @@ function validateExtractProposal(value: unknown, input: AutoMemoryTaskInput, mer
     if (!Array.isArray(v) || (!allowEmpty && !v.length) || new Set(v).size !== v.length
       || v.some(id => typeof id !== 'string' || !sources.has(id))) throw new Error('记忆输出引用了输入以外的消息。');
   }
-  function fact(v: unknown, personId: string, profileFact = false): void {
+  function fact(v: unknown, personId: string, profileFact = false, keepsInference = false): void {
     if (!record(v)) throw new Error('人物事实无效。');
     text(v.content, 4000);
     if (!['self', 'third_party', 'inference'].includes(String(v.sourceType))) throw new Error('人物来源类型无效。');
@@ -126,7 +135,8 @@ function validateExtractProposal(value: unknown, input: AutoMemoryTaskInput, mer
     for (const key of ['occurredAt', 'expiresAt']) if (v[key] != null && (typeof v[key] !== 'string' || !Number.isFinite(Date.parse(v[key])))) {
       throw new Error('人物事实时间无效。');
     }
-    const inherited = profileFact && Array.isArray(v.messageIds) && people.get(personId)?.facts.some(old => sameFact(old, v as unknown as ProfileFact));
+    const inherited = keepsInference || (profileFact && Array.isArray(v.messageIds)
+      && people.get(personId)?.facts.some(old => sameFact(old, v as unknown as ProfileFact)));
     // Retaining an already archived fact is not a new conversion of an old event.
     // A source message may contain both an old event and a legitimate stable fact.
     if (inherited) return;
@@ -138,12 +148,16 @@ function validateExtractProposal(value: unknown, input: AutoMemoryTaskInput, mer
       ...(people.get(personId)?.facts ?? []).filter(old => input.profileProtocol === 2 || sameFactContent(old, v as unknown as ProfileFact)).flatMap(old => old.messageIds)] : []);
     const allowed = new Map([...input.messages,...(input.materialsProtocol === 3 ? materialProfileSources(input, people.get(personId)!).values() : []),...(input.profileSources ?? []).filter(message => captured.some(item => item.sourceMessageId === message.id)||priorIds.has(message.id))]
       .map(message => [message.id,message]));
+    const observationSourceIds = new Set(input.memoryVersion === 2
+      ? (input.profileObservations ?? []).filter(item => item.personId === personId && item.status === 'open').flatMap(item => item.sourceIds) : []);
     if (!Array.isArray(v.messageIds) || !v.messageIds.length || new Set(v.messageIds).size !== v.messageIds.length
-      || v.messageIds.some(id => typeof id !== 'string' || !allowed.has(id) || allowed.get(id)!.role !== 'user')) throw new Error('人物事实必须引用有效原始真人消息。');
-    const human = v.messageIds.map(id => allowed.get(id)!);
+      || v.messageIds.some(id => typeof id !== 'string' || (!allowed.has(id) && !observationSourceIds.has(id))
+        || (allowed.has(id) && allowed.get(id)!.role !== 'user'))) throw new Error('人物事实必须引用有效原始真人消息。');
+    const human = v.messageIds.flatMap(id => allowed.has(id) ? [allowed.get(id)!] : []);
     if (!human.length || (v.sourceType === 'self' && human.some(message => message.personId !== personId))) {
       throw new Error('人物事实缺少本人自述或有效原始依据。');
     }
+    if (v.sourceType === 'self' && v.messageIds.some(id => !allowed.has(id))) throw new Error('不能把旧观察推断升级成本人自述。');
     if (input.profileProtocol === 2 && profileFact && !inherited) {
       assertProfileEvidenceStrength(v as unknown as ProfileFact, people.get(personId)!, input);
     }
@@ -188,13 +202,21 @@ function validateExtractProposal(value: unknown, input: AutoMemoryTaskInput, mer
       || updated.has(profile.personId) || profile.baseVersion !== people.get(profile.personId)!.baseVersion
       || !Array.isArray(profile.facts) || (!mergedProfile && profile.facts.length > 200)) throw new Error('人物画像版本或结构无效。');
     updated.add(profile.personId);
-    validateProfileUpdates(profile as unknown as PersonProfile,people.get(profile.personId)!,input);
-    profile.facts.forEach(item => fact(item, profile.personId as string, true));
+    const parsedProfile = profile as unknown as PersonProfile;
+    const baseline = people.get(profile.personId)!;
+    validateProfileUpdates(parsedProfile,baseline,input,
+      Array.isArray(value.profileObservations) ? value.profileObservations as NonNullable<ValidatedExtract['profileObservations']> : []);
+    parsedProfile.facts.forEach((item,index) => fact(item,profile.personId as string,true,
+      inheritsBaselineInference(item,parsedProfile.updates?.find(update=>update.factIndex===index),baseline)));
     if (input.profileProtocol !== 2 && profile.pendingIds !== undefined && (!Array.isArray(profile.pendingIds) || new Set(profile.pendingIds).size !== profile.pendingIds.length
       || profile.pendingIds.some(id => {
         const pending = people.get(profile.personId as string)!.pending?.find(item => item.id === id);
         return !pending || !(profile.facts as ProfileFact[]).some(item => item.messageIds.includes(pending.sourceMessageId));
       }))) throw new Error('只能归档已捕获且保留来源的人物待整理条目。');
+  }
+  if (value.profileObservations !== undefined) {
+    if (input.memoryVersion !== 2 || input.mode !== 'profiles') throw new Error('待观察操作只能出现在新版单人物画像步骤。');
+    validateProfileObservationOperations(value.profileObservations as NonNullable<ValidatedExtract['profileObservations']>, input);
   }
   if (input.profileProtocol === 2 && input.mode !== 'messages' && input.mode !== 'self') for (const baseline of input.profiles) {
     const capacity = profileCapacity(baseline);
@@ -207,7 +229,14 @@ function validateExtractProposal(value: unknown, input: AutoMemoryTaskInput, mer
     ...value.topics.flatMap(topic => (topic as { messageIds: string[] }).messageIds),
     ...value.fragments.flatMap(fragment => (fragment as { messageIds: string[] }).messageIds)]);
   if (!compact && input.mode !== 'profiles' && input.messages.some(message => message.role === 'user' && !covered.has(message.id))) throw new Error('整理遗漏了真人消息。');
-  if (input.pipeline !== 'materials' && (input.roomType === 'private' || input.contextProtocol === 1) && input.mode !== 'profiles' && input.mode !== 'self') {
+  if (modernCompression) {
+    const known = new Set([...(input.previousContextSummary?.items.flatMap(item => item.messageIds) ?? []), ...input.messages.map(message => message.id)]);
+    validateCompressionOutput(value.contextSummary, value.retiredTopics, known, {
+      maxCharacters: input.outputBudget?.summaryCharacters ?? 2000,
+      ...(mergedProfile ? { counts:value.retiredTopicCounts,
+        steps:Array.isArray(value.processedRanges) ? value.processedRanges.length : 0 } : {}),
+    });
+  } else if (input.pipeline !== 'materials' && (input.roomType === 'private' || input.contextProtocol === 1) && input.mode !== 'profiles' && input.mode !== 'self') {
     text(value.continuationSummary);
     if (compact && [...String(value.continuationSummary)].length > (input.outputBudget?.summaryCharacters ?? 2000)) throw new Error('续聊摘要超过本步骤输出预算。');
   }
@@ -279,6 +308,7 @@ interface Progress {
   extract: ValidatedExtract;
   profiles: PersonProfile[];
   summary?: string;
+  contextSummary?: AutoMemoryTaskInput['previousContextSummary'];
   capacityRecovery?: { version: 1; workKey: string; result: ValidatedExtract; attemptedPersonIds: string[] };
 }
 
@@ -315,6 +345,20 @@ export class BackgroundMemory {
   private readonly provider: MemoryProvider;
   private readonly budget: Budget;
   private lastError: string | undefined;
+  private archiveError: string | undefined;
+  private archiveRetryAt = 0;
+
+  private flushArchive(): void {
+    if (this.scope || this.archiveRetryAt > Date.now()) return;
+    try {
+      const more = this.store.flushTopicArchive?.(this.conversationId);
+      this.archiveRetryAt = more ? Date.now() + 1_000 : 0;
+      this.archiveError = undefined;
+    } catch {
+      this.archiveRetryAt = Date.now() + 30_000;
+      this.archiveError = '部分历史话题尚未索引，后台将只重试本地写入。';
+    }
+  }
   private timer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly config: PaConfig, private readonly store: AutoMemoryStore,
@@ -361,6 +405,7 @@ export class BackgroundMemory {
         }
       }
     }
+    if (this.archiveRetryAt && this.mayRun()) delay = Math.min(delay, Math.max(1, this.archiveRetryAt - Date.now()));
     this.timer = setTimeout(() => {
       this.timer = undefined;
       try { this.start(); } catch (error) {
@@ -384,19 +429,21 @@ export class BackgroundMemory {
     return { enabled: this.config.memory?.enabled === true, ...status, hasSummary: Boolean(summary),
       ...(status.deferred ? { deferredRanges: this.store.deferredRanges(this.conversationId) } : {}),
       calls: this.budget.calls,
+      ...(this.archiveError ? { archiveError: this.archiveError } : {}),
       ...(pipeline || this.scope ? {} : { compression: this.store.status(this.conversationId, 'compression'),
         materials: { ...this.store.status(this.conversationId, 'materials'), ...this.store.materialSchedule(this.conversationId) } }),
       ...(lastError ? { lastError } : {}) };
   }
 
-  start(reason?: 'count' | 'capacity', excludeMessageId?: string): void {
+  start(reason?: 'count' | 'capacity', excludeMessageId?: string, hardLimit = false): void {
     if (this.closed || this.diagnosticFailed || !this.config.memory?.enabled) return;
     if (!this.mayRun()) { this.scheduleNext(); return; }
     if (this.scope && (reason !== undefined || excludeMessageId !== undefined)) throw new Error('回填执行不能预约新的整理或压缩任务。');
     if (!this.scope) {
       try {
+        this.flushArchive();
         this.store.reserveRecoveryJobs(this.conversationId);
-        if (reason === 'capacity') this.store.reserveCompressionBatch(this.conversationId, excludeMessageId);
+        if (reason === 'capacity') this.store.reserveCompressionBatch(this.conversationId, excludeMessageId, !hardLimit);
         if (typeof this.store.reserveCompressionIfDue === 'function') {
           this.store.reserveCompressionIfDue(this.conversationId, Date.now(), this.compressionPolicy());
         }
@@ -503,7 +550,7 @@ export class BackgroundMemory {
         const captured = this.store.taskInput(job);
         compactTask = captured.extractionProtocol === 2;
         const input: AutoMemoryTaskInput = { ...captured, selfProfileBudgetBytes: selfProfileBudget(this.config.contextWindow),
-          ...(captured.extractionProtocol === 2 ? { outputBudget: memoryOutputBudget(this.config, captured.pipeline) } : {}) };
+          ...(captured.extractionProtocol === 2 ? { outputBudget: memoryOutputBudget(this.config, captured.pipeline, captured.memoryVersion === 2) } : {}) };
         assertCurrentMemoryProtocol(input);
         assertLiveProfileProtocol(input);
         this.store.assertProfileEvidenceCurrent(input);
@@ -643,6 +690,13 @@ export class BackgroundMemory {
             progress.summary = result.continuationSummary;
             progress.extract.continuationSummary = result.continuationSummary;
           }
+          if (result.contextSummary) {
+            progress.contextSummary = result.contextSummary;
+            progress.summary = renderContextSummary(result.contextSummary);
+            progress.extract.contextSummary = result.contextSummary;
+            (progress.extract.retiredTopics ??= []).push(...(result.retiredTopics ?? []));
+            (progress.extract.retiredTopicCounts ??= []).push(result.retiredTopics?.length ?? 0);
+          }
           if (result.selfProfile) {
             const pendingIds = [...new Set([...(progress.extract.selfProfile?.pendingIds ?? []), ...result.selfProfile.pendingIds])];
             const archivedSources = input.selfProfile?.pending.filter(item => pendingIds.includes(item.id)).map(item => item.sourceMessageId) ?? [];
@@ -674,6 +728,7 @@ export class BackgroundMemory {
         this.diagnostics?.event(context, phase, 'started', undefined, callId);
         this.store.commit(job.id, lease, completed, input.selfProfileBudgetBytes);
         committed = true;
+        if (completed.retiredTopics?.length) this.flushArchive();
         this.diagnostics?.event(context, phase, 'completed', undefined, callId);
         if (callId) this.diagnostics?.finishCall(callId, 'completed', phase);
         this.pipelineErrors.delete(pipeline);
@@ -783,8 +838,11 @@ export class BackgroundMemory {
     const allSources = new Map([...(input.profileSources ?? []), ...input.messages].map(message => [message.id, message]));
     const chunk: AutoMemoryTaskInput = { ...input, ...(item.mode ? { mode: item.mode } : {}),
       messages: input.messages.filter(message => ids.has(message.id)), profiles,
+      ...(input.memoryVersion===2 ? { profileObservations: item.mode==='profiles'
+        ? (input.profileObservations??[]).filter(observation=>people.has(observation.personId)) : [] } : {}),
       profileFragments: fragments, profileSources: [...allSources.values()].filter(message => sourceIds.has(message.id)),
-      ...(progress.summary ? { previousSummary: progress.summary } : {}) };
+      ...(progress.summary ? { previousSummary: progress.summary } : {}),
+      ...(progress.contextSummary ? { previousContextSummary: progress.contextSummary } : {}) };
     if (input.extractionProtocol === 2) {
       if (item.mode === 'messages' || item.mode === 'self') {
         chunk.profiles = []; chunk.profileFragments = []; chunk.profileSources = [];
@@ -807,10 +865,14 @@ export class BackgroundMemory {
     }
     if (input.extractionProtocol === 2 && item.mode === 'self') {
       delete chunk.previousSummary;
+      delete chunk.recoveryReviewMessages;
+      delete chunk.recoveryProfileFactSources;
+      delete chunk.profileSubjects;
+      delete chunk.profileObservations;
       if (chunk.selfProfile) chunk.selfProfile = { ...chunk.selfProfile,
         pending: chunk.selfProfile.pending.filter(pending => !item.pendingIds || item.pendingIds.includes(pending.id)) };
       const sources = new Set(chunk.selfProfile?.pending.map(pending => pending.sourceMessageId));
-      chunk.messages = chunk.messages.filter(message => sources.has(message.id));
+      chunk.messages = chunk.messages.filter(message => message.conversationId === input.job.conversationId && sources.has(message.id));
     }
     if (input.extractionProtocol === 2 && item.mode === 'messages') delete chunk.selfProfile;
     if (input.pipeline === 'materials') delete chunk.previousSummary;
@@ -891,6 +953,10 @@ export class BackgroundMemory {
       const people = new Set(input.profiles.map(profile => profile.personId));
       const pendingIds = new Set([...input.profiles.flatMap(profile => (profile.pending ?? []).map(pending => pending.id)),
         ...(input.extractionProtocol === 2 ? input.selfProfile?.pending.map(pending => pending.id) ?? [] : [])]);
+      if (input.memoryVersion === 2 && input.pipeline === 'materials'
+        && existing.remaining.some(item => !record(item) || !['profiles', 'self'].includes(String(item.mode)))) {
+        throw new MemoryStatePersistenceError('新版资料任务不能恢复旧话题提取步骤。');
+      }
       if (existing.remaining.some(item => !record(item) || ![undefined, 'messages', 'profiles', ...(input.extractionProtocol === 2 ? ['self'] : [])].includes(item.mode as WorkItem['mode'])
         || !Array.isArray(item.messageIds) || new Set(item.messageIds).size !== item.messageIds.length || item.messageIds.some(id => !available.has(id))
         || !Array.isArray(item.personIds) || new Set(item.personIds).size !== item.personIds.length || item.personIds.some(id => !people.has(id))
@@ -906,7 +972,7 @@ export class BackgroundMemory {
     const completedMessages=new Set(input.completedMaterialMessageIds??[]),completed=new Set(input.completedComponents??[]);
     const messageGroups:string[][]=[];
     let group:string[]=[];
-    for(const id of messageIds) {
+    for(const id of input.memoryVersion === 2 ? [] : messageIds) {
       if(completedMessages.has(id)) {if(group.length) messageGroups.push(group);group=[];}
       else group.push(id);
     }
@@ -929,13 +995,15 @@ export class BackgroundMemory {
       ...(separateMaterialSteps ? { separateMaterialSteps: true as const } : {}),
       remaining, profiles: input.profiles,
       extract: { topics: [], fragments: [], profiles: [], ignoredMessageIds: [], ...(input.extractionProtocol === 2 ? { processedRanges: [] } : {}) },
-      ...(input.previousSummary ? { summary: input.previousSummary } : {}) };
+      ...(input.previousSummary ? { summary: input.previousSummary } : {}),
+      ...(input.previousContextSummary ? { contextSummary: input.previousContextSummary } : {}) };
   }
 
-  async retrieve(query: string, signal?: AbortSignal, options?: { excludeMessageIds?: readonly string[] }) {
+  async retrieve(query: string, signal?: AbortSignal, options?: { excludeMessageIds?: readonly string[]; beforeMessageId?: string }) {
     if (!this.config.memory?.enabled || signal?.aborted) return { status: 'unavailable' as const, topics: [] };
     return this.store.searchTopics(this.conversationId, {
       text: query, limit: 5,
+      ...(options?.beforeMessageId ? { beforeMessageId: options.beforeMessageId } : {}),
       ...(options?.excludeMessageIds?.length ? { excludeActiveContextMessageIds: options.excludeMessageIds } : {}),
     });
   }

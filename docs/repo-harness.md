@@ -18,9 +18,9 @@
 | 已确认并发与本地效率回归 | `web-search.ts`、`research-service.ts`、`auto-memory-store.ts`、`context-tokens.ts` | [效率修复](efficiency.md) | `efficiency`；只覆盖本轮确认问题 |
 | 拉取仓库、对齐线上版本、只读状态巡检 | `scripts/ops/sync-and-check.mjs`、`scripts/ops/server-status.mjs` | [同步与巡检](operations.md) | 脚本修改用 `ops`；日常巡检不启动产品或跑全套回归 |
 | 对话、单阶段工具循环与按需记忆 | `runtime.ts`、`turn-plan.ts`、`channel-harness.ts`、`cli.ts` | [模块与边界](development.md#模块与边界)、[循环流程](design/companion-tool-loop.md) | `chat` |
-| 人物/AI 画像、Topic、资料失败恢复 | `auto-memory.ts`、`auto-memory-store.ts`、`material-profile-wire.ts`、`profile-*.ts`、`self-profile-store.ts` | [记忆](memory.md) | `memory` |
+| 画像、待观察与话题归档 | `auto-memory.ts`、`auto-memory-store.ts`、`profile-observations.ts`、`profile-history.ts`、`material-profile-wire.ts`、`memory-topic-archive.ts` | [记忆](memory.md) | `memory` |
 | AI性格表达、画像归属及真实对话回放 | `runtime.ts`、`turn-plan.ts`、`profile-policy.ts`、`context-people.ts` | [画像与表达验证](profile-behavior.md)、[缓存契约](context-cache.md)、[对话实测Skill](../.agents/skills/companion-prompt-eval/SKILL.md) | 先 `cache` 及受影响的画像/归属回归；真实调用按本次授权，预览不自动部署 |
-| 历史投影、人物标签、token 校准、容量压缩 | `conversation.ts`、`context-people.ts`、`context-tokens.ts`、`runtime.ts`、`image-context.ts` | [记忆](memory.md)、[存储](storage.md) | `context` |
+| 引用、压缩、历史线索及工具回查 | `conversation.ts`、`context-references.ts`、`context-compaction.ts`、`context-builder.ts`、`runtime.ts` | [存储](storage.md)、[缓存](context-cache.md) | `context`、`cache`，改动渠道时加 `delivery` |
 | 缓存前缀、命中骤降、提示/工具投影或 Pi 升级 | `runtime.ts`、`scripts/ops/server-status.mjs` | [缓存契约与故障检查](context-cache.md) | `cache`；按实际 HTTP 请求核对前缀，巡检读取真实用量及指纹 |
 | 队列、分段、重复或未知投递 | `channel-harness.ts`、`store.ts`、`markdown-chunks.ts`、`qq-channel.ts` | [QQ 长回答](qq-long-replies.md)、[恢复边界](robustness-review.md) | `delivery` |
 | 研究清单、材料、报告和清理 | `research-*.ts`、`scripts/deployment/research-retention.mjs` | [研究](research.md)、[正文保留](research-retention.md) | `research` |
@@ -29,7 +29,7 @@
 | 登记项目的 Codex 只读分析 | `codex-read-service.ts`、`task-coordinator/` | [配置与限制](codex-project-read.md) | `node scripts/verify-pa-tasks.mjs run CODEX-READ` |
 | 旧 Codex 与发布退役兼容 | `codex-service.ts`、`publish-inbox.ts`、`pa-publisher.mjs` | [退役与历史读取](codex-tasks.md) | `delegation`；工具投影变动另跑 `cache` |
 | 搜索、抓网页、代理、图片 | `web-search.ts`、`web-fetch*.ts`、`image-assets.ts`、`image-context.ts` | [开发说明](development.md)、[网页代理](deployment.md#pa-网页读取代理) | `web` |
-| SQLite 工具、schema v34、迁移与任务状态 | `sqlite-utils.ts`、`migrations/store-migrations.ts`、`store.ts`、`auto-memory-store.ts`、`research-store.ts` | [存储](storage.md) | `storage`，再加受影响业务范围 |
+| SQLite 工具、schema v36、迁移与任务状态 | `sqlite-utils.ts`、`migrations/store-migrations.ts`、`store.ts`、`auto-memory-store.ts`、`research-store.ts` | [存储](storage.md) | `storage`，再加受影响业务范围 |
 | 每日晨报聚合与推送 | `briefing-service.ts`、`briefing-store.ts`、`channel-harness.ts` | [运行机制清单](runtime-state.md) | `briefing`、`delivery` |
 | 私聊文档收件箱与 `/doc` 分页 | `document-assets.ts`、`channel-harness.ts` | [运行机制清单](runtime-state.md) | `documents`、`delivery` |
 | 本机只读 Web 控制台 | `console-server.ts`、`console-cli.ts`、`console-data*.ts` | [运行机制清单](runtime-state.md) | `console` |
@@ -38,7 +38,7 @@
 | GitHub Trending 群日报、定时生成与投递 | `trending-*.ts`、`channel-harness.ts` | [Trending日报](trending.md) | `trending`；改网页下载时加`web`，改输出队列时加`delivery` |
 | 诊断与离线解析重放 | `diagnostics.ts`、`logs.ts`、`logs-cli.ts` | [统一日志](logging.md) | 对应业务范围；整理诊断用 `memory` |
 | 幂等发布、备份、轮换、回退 | `scripts/ops/deploy-release.mjs`、`scripts/deployment/` | [部署](deployment.md)、[同步与巡检](operations.md#幂等发布编排deploy-releasemjs) | `ops`；生产操作按本次授权执行 |
-| 核心链路端到端离线验证（思考/输出/周期压缩/部署回滚/harness） | `runtime.ts`、`memory-schedule.ts`、`scripts/ops/deploy-release.mjs` | [端到端验证Skill](../.agents/skills/verify-pa/SKILL.md) | `node .agents/skills/verify-pa/scripts/verify-pa.mjs`（先 `doctor` 再 `drive all`） |
+| 离线验收与故障复现 | `runtime.ts`、`context-builder.ts`、`profile-observations.ts`、`context-compaction.ts`、`memory-topic-archive.ts` | [端到端验证](../.agents/skills/verify-pa/SKILL.md) | 用仓库外的独立目录按顺序运行 `doctor`、`drive all`、`cleanup`，保留脱敏产物 |
 
 代码路径相对于 `src/`，明确以 `scripts/` 开头的除外。新增/修改验收也可使用 `node scripts/repo-check.mjs --changed src/文件.ts test/新增.test.mjs --list`；它合并相关分组和本次新增/修改测试，未知源码选全量。scope 是已有回归文件的集合，可重叠；文件分组与实际执行清单由 [repo-check.mjs](../scripts/repo-check.mjs) 统一维护。它们用于选择检查，不承诺该功能已全面覆盖。
 
@@ -67,7 +67,8 @@ node scripts/repo-check.mjs all
 
 现有例子可直接复用：
 
-- **一个画像失败不拖垮整批**：`test/material-components-e2e.test.mjs` 验证 Alice/Topic 成功、Bob 失败，重启后只补 Bob；同时检查同条消息的其他 pending 不被顺带归档。
+- **一个画像失败不拖垮整批**。`test/material-components-e2e.test.mjs` 验证 Alice 成功、Bob 失败时只补 Bob，并检查同一条消息上的其他待归档建议仍在。新批次不再单独提取话题。
+- **压缩与索引独立恢复**。`test/memory-recovery-e2e.test.mjs` 分别模拟暂存、索引写入失败，核验检查点、原始来源、房间隔离和零模型补写。
 - **真实 @ 和文本伪 @**：`test/channel-async.test.mjs` 检查渠道入库、重启、旧元数据修复和权限差异。
 - **补齐不打乱时间**：`test/memory-recovery-e2e.test.mjs` 检查恢复来源、较新纠正和基线合并后的来源继承。
 

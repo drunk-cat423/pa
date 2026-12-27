@@ -20,7 +20,6 @@ AI设定与个人偏好的纳入范围、模式与性格的关系及隔离回放
 | src/sqlite-utils.ts / src/migrations/store-migrations.ts | 统一 WAL/只读/事务/BUSY 重试封装与 Schema v34 迁移表定义 |
 | src/store.ts | schema v34、原文/run/投递、独立失败回执、旧长回答回退读取、显式记忆、迁移备份、去重和上下文水位 |
 | src/context-people.ts | 稳定人物展示标签（`speakerLabel` / `replyToLabel` / `personLabel`），标签不用于鉴权 |
-| src/session-integrity.ts / src/session-integrity-store.ts | schema v34 已卸载热路径触发器的旧 Pi 离线审计模块，保留历史表只读兼容 |
 | src/briefing-service.ts / src/briefing-store.ts | 每日晨报（默认 09:00）只读聚合三端数据与手动 `/briefing` 入口 |
 | src/document-assets.ts | 私聊文档附件提取（.txt/.md/.pdf）与 `/doc` 分页检索 |
 | src/trending-*.ts | GitHub Trending 日报采集、AI 总结、08:50 定时推群与纯文本降级 |

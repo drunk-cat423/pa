@@ -131,6 +131,16 @@ export function withReadOnlyDatabase<T>(
   }
 }
 
+export function inReadSnapshot<T>(db: DatabaseSync, read: () => T): T {
+  if (db.isTransaction) return read();
+  db.exec('BEGIN DEFERRED');
+  try {
+    return read();
+  } finally {
+    db.exec('ROLLBACK');
+  }
+}
+
 /** Execute `operation` inside an immediate SQLite transaction with safe rollback on error. */
 export function inImmediateTransaction<T>(db: DatabaseSync, operation: () => T): T {
   db.exec('BEGIN IMMEDIATE');
@@ -157,6 +167,20 @@ export function tableExists(db: DatabaseSync, tableName: string): boolean {
     .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?")
     .get(tableName);
   return Boolean(row);
+}
+
+export function safeCount(db: DatabaseSync, tableName: string): number {
+  if (!tableExists(db, tableName)) return 0;
+  return Number(db.prepare(`SELECT COUNT(*) AS count FROM ${tableName}`).get()?.count ?? 0);
+}
+
+export function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string') return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
 }
 
 /** Return the set of column names for `tableName`, or an empty set if the table does not exist. */

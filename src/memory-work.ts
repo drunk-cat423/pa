@@ -11,11 +11,11 @@ export class MemoryOutputBudgetError extends Error {
   }
 }
 
-export function memoryOutputBudget(config: PaConfig, pipeline?: AutoMemoryTaskInput['pipeline']): NonNullable<AutoMemoryTaskInput['outputBudget']> {
+export function memoryOutputBudget(config: PaConfig, pipeline?: AutoMemoryTaskInput['pipeline'], modern = false): NonNullable<AutoMemoryTaskInput['outputBudget']> {
   const tokens = Math.min(config.memory?.maxOutputTokens ?? config.maxOutputTokens ?? 8192, Math.floor(config.contextWindow / 4));
   const summaryCharacters = pipeline === 'materials' ? 0
     : pipeline === 'compression'
-      ? Math.max(16, Math.min(8000, tokens))
+      ? Math.max(16, Math.min(8000, Math.floor(tokens * (modern ? 0.68 : 1))))
       : Math.max(16, Math.min(2000, Math.floor(tokens * 0.23)));
   const topicTotalCharacters = pipeline === 'compression' ? 0 : Math.max(0, Math.min(COMPACT_TOPIC_LIMITS.totalCharacters, Math.floor(tokens * 0.16)));
   return { summaryCharacters, topicCount: Math.min(COMPACT_TOPIC_LIMITS.count, Math.floor(topicTotalCharacters / 120)),
@@ -46,6 +46,7 @@ export function assertMemoryOutputFits(input: AutoMemoryTaskInput, config: PaCon
     estimate += Math.ceil(input.outputBudget.summaryCharacters * summaryMultiplier)
       + input.outputBudget.topicTotalCharacters * 2
       + input.outputBudget.topicCount * 32;
+    if (input.pipeline === 'compression' && input.memoryVersion === 2) estimate += 500;
   }
   if (input.mode === 'self' && input.selfProfile) {
     estimate += selfEstimate;

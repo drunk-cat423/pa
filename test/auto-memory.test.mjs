@@ -22,7 +22,7 @@ function wait(signal, gate) {
 }
 function extracted(input) {
   if (input.pipeline === 'compression') return { topics: [], fragments: [], profiles: [], ignoredMessageIds: [],
-    continuationSummary: '已经讨论测试计划，下一步继续执行。' };
+    contextSummary: { overview:'已经讨论测试计划，下一步继续执行。', items:[] }, retiredTopics:[] };
   if (input.mode === 'profiles') return { profiles: input.profiles.map(profile => ({ personId: profile.personId,
     baseVersion: profile.baseVersion, facts: profile.facts, pendingResults: (profile.pending ?? []).map(pending => ({ pendingId: pending.id, status: 'deferred' })) })) };
   const ids = input.messages.filter(message => message.role === 'user').map(message => message.id);

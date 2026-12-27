@@ -35,7 +35,7 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 
 ## Features
 
-- [Chat thinking and output](./chat-thinking-and-output.md) covers `PA_CHAT_THINKING=low`, unlimited chat output tokens, tool-continuation `reasoning_content` preservation, empty-body `length` error handling, and immutable Beijing-time `sentAt` / `time_gap` history prefixes.
-- [Memory schedule and compaction](./memory-schedule-and-compaction.md) covers the 30-message material threshold, 4-hour fallback, 7-day periodic compression, `8000`-char summary budget, and `PA_MEMORY_COMPRESSION_INTERVAL_DAYS` upper-bound validation.
+- [Chat thinking and output](./chat-thinking-and-output.md) covers `PA_CHAT_THINKING=low`, unlimited chat output tokens, tool-continuation `reasoning_content` preservation, empty-body `length` error handling, immutable Beijing-time `sentAt` / `time_gap` history prefixes, and room-local historical topic recall with turn-scoped `topicRef` validation.
+- [Memory schedule and compaction](./memory-schedule-and-compaction.md) covers profile-only batches, observation and correction across rooms, recent dialogue retention, and local topic indexing.
 - [Deploy switch and rollback](./deploy-switch-and-rollback.md) covers `status.json`-based readiness checking, `staged_release_missing` exit `3` non-rollback guard, and automatic `runRollback` on ready timeout or `sync-and-check` failure.
 - [Repo harness check](./repo-harness-check.md) covers `scripts/repo-check.mjs --changed --json` scope resolution and regression file selection.

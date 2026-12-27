@@ -3,6 +3,18 @@
   "baseCommit": "eae4ba71c21ecd01f7c283bb2d76c74449739c21",
   "tests": [
     {
+      "file": "test/memory-v35-migration.test.mjs",
+      "name": "v34 升级保留全部画像版本与来源，复用相同条目，重开幂等并拒绝坏外键和未来版本",
+      "basis": "critical",
+      "reason": "升级或重开若重建旧记录或遗失新引用、观察与未完成归档，会丢失用户原文依据或重复入库。遇到损坏关系和未来结构必须拒绝。"
+    },
+    {
+      "file": "test/context-people.test.mjs",
+      "name": "父投递未完成时仍可引用自身已确认送达的分段",
+      "basis": "critical",
+      "reason": "部分投递只能展开收到确认的分段，展开未送达正文会错误披露历史内容。"
+    },
+    {
       "file": "test/answer-grounding.test.mjs",
       "name": "普通问答 1 次模型调用完成，群聊跨人引用不触发额外审稿且不抹杀正文",
       "basis": "incident",
@@ -124,9 +136,45 @@
     },
     {
       "file": "test/material-components-e2e.test.mjs",
-      "name": "单人物简化提案接受自然表达，无关字段不拖垮Topic；失败画像跨重启只补自身",
+      "name": "资料批次仅整理人物，失败画像跨重启只补自身，全部成功才记覆盖",
       "basis": "incident",
-      "reason": "线上提案被多余字段或单个人物错误拒绝，整批整理随之受阻；验证其他组件提交且只补失败部分。"
+      "reason": "线上资料曾因多余字段或一人的提案错误阻塞整批。保留其他人的结果，只恢复未完成组件。"
+    },
+    {
+      "file": "test/material-profile-delta.test.mjs",
+      "name": "观察推断要有不同场景的本人依据，不能覆盖明确自述",
+      "basis": "critical",
+      "reason": "共享画像若用一次玩笑、伪造短号或同场重复发言覆盖本人陈述，会在所有绑定房间持续误用。"
+    },
+    {
+      "file": "test/person-profile-policy.test.mjs",
+      "name": "待观察项不得改动有效待归档建议或克隆空画像",
+      "basis": "critical",
+      "reason": "候选混入有效待归档会立即改变回复，或错误消费同一来源的明确要求。"
+    },
+    {
+      "file": "test/context-timestamps-1214-compaction.test.mjs",
+      "name": "结构化摘要只接受本批和上一版保留的来源短号",
+      "basis": "critical",
+      "reason": "越界的来源短号会使归档与回查关联到不存在或未授权的原话。"
+    },
+    {
+      "file": "test/context-timestamps-1214-compaction.test.mjs",
+      "name": "交错回复与尚在作答的问题不能被压缩切断，近期问答能自然到期",
+      "basis": "user_issue",
+      "reason": "群聊并行话题发生串人串话，后到的回答必须保留与最初提问的对应关系。"
+    },
+    {
+      "file": "test/context-people.test.mjs",
+      "name": "压缩后明确引用只补一份有界原文，重复目标保留单一分段定位",
+      "basis": "user_issue",
+      "reason": "旧原话离开窗口后仍需保留明确引用的对象，多次引用不能把同一份正文反复放大。"
+    },
+    {
+      "file": "test/memory-recovery-e2e.test.mjs",
+      "name": "话题归档中断保留摘要与原始依据，重启只补本地索引且不重提旧批次",
+      "basis": "critical",
+      "reason": "索引异常不能推进未提交的摘要、丢失消息来源或重复调用模型。"
     },
     {
       "file": "test/material-profile-delta.test.mjs",
@@ -145,13 +193,19 @@
       "file": "test/memory-recovery-e2e.test.mjs",
       "name": "资料失败退出队列，重启后按原时间补旧事实且不能覆盖跨房间新画像",
       "basis": "incident",
+      "reason": "跨房间同一人的更新必须按原始时间排序，恢复 AI 画像不能附入另一房间的原话和引文。"
+    },
+    {
+      "file": "test/memory-recovery-e2e.test.mjs",
+      "name": "压缩失败保留旧摘要和水位，恢复仅处理冻结范围且保留新增原文",
+      "basis": "incident",
       "reason": "用户反复报告一次整理失败阻塞后续，要求原文不跳过、时间顺序不乱、重启可补齐且重试不无限收费。"
     },
     {
       "file": "test/memory-recovery-e2e.test.mjs",
-      "name": "压缩失败保留旧摘要和水位，新快照按可见顺序覆盖失败原文及后续消息",
-      "basis": "incident",
-      "reason": "用户反复报告一次整理失败阻塞后续，要求原文不跳过、时间顺序不乱、重启可补齐且重试不无限收费。"
+      "name": "超窗拆成两步后，每步独立核验归档预算，已核验结果不再次计入单次模型上限",
+      "basis": "critical",
+      "reason": "单次预算误用于整批会让多个已完成的模型步骤全部丢失并触发重复付费。"
     },
     {
       "file": "test/memory-recovery-e2e.test.mjs",

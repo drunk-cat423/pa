@@ -104,9 +104,12 @@ function normalizeQuote(data: JsonObject): MessageQuote | undefined {
   const messageId = object(data.message_reference) ? referenceId(data.message_reference.message_id) : undefined;
   const ext = object(data.message_scene) && Array.isArray(data.message_scene.ext) ? data.message_scene.ext : [];
   // ref_msg_idx is an opaque index, never a message.id. Do not copy auth_token or other scene data.
-  const indexEntry = ext.find(value => typeof value === 'string' && value.startsWith('ref_msg_idx='));
-  const referenceIndex = typeof indexEntry === 'string' ? referenceId(indexEntry.slice('ref_msg_idx='.length)) : undefined;
+  const referenceIndexes = [...new Set(ext.flatMap(value => typeof value === 'string' && value.startsWith('ref_msg_idx=')
+    ? [referenceId(value.slice('ref_msg_idx='.length))].filter((item): item is string => item !== undefined) : []))];
+  const referenceIndex = referenceIndexes.length === 1 ? referenceIndexes[0] : undefined;
+  const referenceConflict = referenceIndexes.length > 1;
   let seenQuote = data.message_type === 103 || Boolean(referenceIndex);
+  let quotedImage = false;
   let visited = 0, bytes = 0, truncated = false;
   const inlineMessages: NonNullable<MessageQuote['inlineMessages']> = [];
   function walk(elements: unknown, depth: number, quoted: boolean): void {
@@ -119,6 +122,8 @@ function normalizeQuote(data: JsonObject): MessageQuote | undefined {
         || Boolean(referenceIndex && String(element.msg_idx) === referenceIndex)
         || (depth === 1 && data.message_type === 103 && index === 0);
       if (isQuote) seenQuote = true;
+      if(isQuote&&Array.isArray(element.attachments)&&element.attachments.some(attachment=>object(attachment)
+        &&typeof attachment.content_type==='string'&&attachment.content_type.startsWith('image/'))) quotedImage=true;
       if (isQuote && typeof element.content === 'string' && element.content.trim()) {
         if (inlineMessages.length >= 8 || bytes >= 8000) { truncated = true; return; }
         let text = '';
@@ -129,7 +134,9 @@ function normalizeQuote(data: JsonObject): MessageQuote | undefined {
         }
         const author = object(element.author) ? element.author : undefined;
         const senderId = referenceId(author?.member_openid ?? author?.user_openid ?? author?.id);
+        const inlineReferenceIndex = referenceId(element.msg_idx);
         if (text) inlineMessages.push({ text, ...(senderId ? { senderId } : {}),
+          ...(inlineReferenceIndex ? { referenceIndex: inlineReferenceIndex } : {}),
           ...(typeof author?.username === 'string' ? { senderName: author.username.slice(0, 100) } : {}) });
       }
       walk(element.msg_elements, depth + 1, isQuote);
@@ -137,8 +144,8 @@ function normalizeQuote(data: JsonObject): MessageQuote | undefined {
   }
   walk(data.msg_elements, 1, seenQuote);
   if (!seenQuote && !messageId) return undefined;
-  return { ...(messageId ? { messageId } : {}), ...(referenceIndex ? { referenceIndex } : {}),
-    ...(inlineMessages.length ? { inlineMessages } : {}), ...(truncated ? { truncated } : {}) };
+  return { ...(messageId ? { messageId } : {}), ...(referenceIndex ? { referenceIndex } : {}), ...(referenceConflict ? { referenceConflict: true } : {}),
+    ...(inlineMessages.length ? { inlineMessages } : {}), ...(quotedImage?{image:true}:{}), ...(truncated ? { truncated } : {}) };
 }
 
 export function normalizeQQMessage(event: unknown, accountId: string, botId: string): InboundMessage | undefined {

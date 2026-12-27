@@ -171,7 +171,7 @@ test('多库联调验证所有 7 个只读 API、HTML 安全头与 XSS 转义、
 
   const nowMs = Date.now();
   paDb.exec(`
-    PRAGMA user_version = 34;
+    PRAGMA user_version = 36;
     CREATE TABLE rooms (id TEXT PRIMARY KEY, channel TEXT NOT NULL, account TEXT NOT NULL, external_chat_id TEXT NOT NULL, room_type TEXT NOT NULL);
     CREATE TABLE conversations (id TEXT PRIMARY KEY, room_id TEXT NOT NULL, pi_session_file TEXT NOT NULL);
     CREATE TABLE actors (id TEXT PRIMARY KEY, kind TEXT NOT NULL, room_id TEXT, external_user_id TEXT);
@@ -359,7 +359,7 @@ test('多库联调验证所有 7 个只读 API、HTML 安全头与 XSS 转义、
 
   // 2. /api/overview
   const overview = await (await fetch(`${server.url}/api/overview`)).json();
-  assert.equal(overview.schemaVersion, 34);
+  assert.equal(overview.schemaVersion, 36);
   assert.equal(overview.databases.length, 6);
   assert.ok(overview.databases.every(d => d.exists && d.bytes > 0));
   assert.deepEqual(overview.counts, {

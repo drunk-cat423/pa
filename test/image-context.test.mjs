@@ -135,6 +135,8 @@ test('QQ引用原图只进入当前请求，历史与容量摘要保留引用并
   const rawMessages=store.listMessages(channelConversationKey(route),100,route);
   const quoteMessage=rawMessages.find(message=>message.eventId==='quote-1');
   assert.equal(quoteMessage.text,'这张图是什么？');
+  assert.equal(store.messageReferences(room.id,quoteMessage.id)[0].kind,'platform_fragment');
+  assert.equal(store.messageReferences(room.id,quoteMessage.id)[0].image,true);
   assert.equal(store.messageImages(room.id,quoteMessage.id)[0].referenceHash.length,64);
   assert.doesNotMatch(JSON.stringify(store.listChannelTasks(room.id)),/PRIVATE_SIGNED|PRIVATE_AUTH|imageSources/);
   const job=store.autoMemory.reserveBatch(room.id,'capacity');assert.ok(job);

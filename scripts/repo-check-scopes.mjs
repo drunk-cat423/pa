@@ -90,6 +90,7 @@ export const scopeFiles = {
     'web-fetch-tolerant.test.mjs',
   ],
   storage: [
+    'memory-v35-migration.test.mjs',
     'storage-efficiency.test.mjs',
     'channel-admission-atomic.test.mjs',
     'channel-task-store.test.mjs',
@@ -108,6 +109,7 @@ export const scopeFiles = {
 const sourceScopes = [
   [/^task-coordinator\//, ['coordinator', 'codex-read']],
   [/^runtime\.ts$/, ['chat', 'context', 'cache', 'research', 'web', 'delegation']],
+  [/^context-(?:references|builder|compaction)\.ts$/, ['memory', 'context', 'cache', 'delivery']],
   [/^(?:runtime|conversation|turn-plan|context-|config|model|output-length|request-time)/, ['chat', 'context', 'cache', 'research']],
   [/^(?:image-|web-|plain-text|markdown-chunks)/, ['web', 'delivery', 'cache']],
   [/^reply-chunks\.ts$/, ['delivery']],
@@ -116,7 +118,7 @@ const sourceScopes = [
   [/^briefing-/, ['briefing', 'chat', 'delivery']],
   [/^document-assets\.ts$/, ['documents', 'chat', 'delivery']],
   [/^console-/, ['console']],
-  [/^(?:sqlite-utils\.ts|migrations\/)/, ['storage', 'memory', 'research', 'briefing', 'documents', 'console']],
+  [/^(?:sqlite-utils\.ts|migrations\/)/, ['storage', 'memory', 'research', 'briefing', 'documents', 'console', 'ops']],
   [/^publish-inbox\.ts$/, ['delegation', 'delivery']],
   [/^cli\.ts$/, ['chat', 'memory', 'storage']],
   [/^(?:reminder|work-ledger)/, ['chat', 'delivery', 'storage']],

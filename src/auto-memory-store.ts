@@ -1,17 +1,25 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { MemoryError, type PrimaryPerson } from './memory-types.js';
-import type { AutoMemoryJob, AutoMemoryMessage, AutoMemoryPipeline, AutoMemoryReason, AutoMemoryTaskInput, MaterialBackfillBatch, MaterialBackfillLimits, MaterialBackfillPlan, MaterialBackfillRun, PersonProfile, PersonProfilePending, ProfileFact, SummaryCorrections, TopicRecord, ValidatedExtract } from './auto-memory-types.js';
+import type { AutoMemoryJob, AutoMemoryMessage, AutoMemoryPipeline, AutoMemoryReason, AutoMemoryTaskInput, MaterialBackfillBatch, MaterialBackfillLimits, MaterialBackfillPlan, MaterialBackfillRun, PersonProfile, PersonProfilePending, ProfileFact, ProfileObservation, ProfileObservationOperation, TopicRecord, ValidatedExtract } from './auto-memory-types.js';
 import { SelfProfileStore } from './self-profile-store.js';
+import { archiveProfileRevision, readProfileRevision } from './profile-history.js';
+import { inReadSnapshot } from './sqlite-utils.js';
+import { flushRetiredTopics, stageRetiredTopics } from './memory-topic-archive.js';
 import { memoryWords, rawMemoryWords, STOP_WORDS } from './memory-text.js';
-import { assertProfileCapacity, profileCapacity } from './profile-limits.js';
+import { assertProfileCapacity, PERSON_PROFILE_OBSERVATION_LIMITS, PROFILE_OBSERVATION_SCENE_GAP_MS, profileCapacity } from './profile-limits.js';
 import { assertProfileEvidenceStrength, assertLiveProfileProtocol, assertProfileProtocol, validateProfilePendingResults } from './profile-pending.js';
 import { assertMemorySourceRange, assertProcessedRanges, COMPACT_TOPIC_LIMITS } from './memory-work.js';
 import { memoryScheduleDue, memoryScheduleNextAt, noteMemoryContent, type MemoryScheduleActivity, type MemorySchedulePolicy } from './memory-schedule.js';
-import { inferPersonProfileEvidence, resolveProfileSubject, type ProfileSubjectCandidate, type ProfileSubjectEvidence } from './profile-attribution.js';
-import { validateProfileUpdates } from './profile-updates.js';
+import { inferPersonProfileEvidence, isVerifiedOwnProfileSource, resolveProfileSubject, type ProfileSubjectCandidate, type ProfileSubjectEvidence } from './profile-attribution.js';
+import { inheritsBaselineInference, validateProfileUpdates } from './profile-updates.js';
 import { materialProfileSources } from './material-profile-wire.js';
+import { normalizeProfileObservationContent, sameObservationContent, validateProfileObservationOperations } from './profile-observations.js';
 import { MemoryProposalRejectedError, MemoryStatePersistenceError } from './memory-diagnostics.js';
+import { parseContextReferences, type ContextReference } from './context-references.js';
+import { messagePeople } from './context-people.js';
+import { CONTEXT_COMPACTION_LIMITS, selectCompressionBoundary, renderContextSummary,
+  validateCompressionOutput } from './context-compaction.js';
 
 const timestamp = () => new Date().toISOString();
 const DEFAULT_COMPRESSION_INTERVAL_MS = 7 * 86_400_000;
@@ -68,6 +76,7 @@ export function assertCurrentMemoryProtocol(value: unknown): void {
   if (!value || typeof value !== 'object') return;
   if (Array.isArray(value)) { value.forEach(assertCurrentMemoryProtocol); return; }
   const object = value as Record<string, unknown>;
+  if (object.memoryVersion !== undefined && object.memoryVersion !== 2) throw new Error('未知记忆任务协议。');
   if (object.materialsProtocol !== undefined && object.materialsProtocol !== 3) throw new Error('未知资料组件协议。');
   if (object.profileProposalProtocol !== undefined && (object.profileProposalProtocol !== 'delta-v1' || object.materialsProtocol !== 3)) {
     throw new Error('未知人物增量提案协议；固定输入与进度保持不变。');
@@ -149,8 +158,24 @@ export class AutoMemoryStore {
           this.db.prepare('UPDATE person_profile_pending SET person_id=? WHERE person_id=? AND archived_revision IS NULL').run(next,previous);
           this.db.prepare('UPDATE person_fragments SET person_id=? WHERE person_id=?').run(next,previous);
           const old=this.profile(previous); const target=this.profile(next);
-          const transferable=old.facts.filter(f=>!target.facts.some(current=>sameFact(current,f)));
-          if(transferable.length) this.writeProfile({...target,facts:[...target.facts,...transferable]},null);
+          const original = readProfileRevision(this.db,previous,old.baseVersion);
+          if (old.facts.length && original) {
+            const prior = readProfileRevision(this.db,next,target.baseVersion);
+            const merged = mergeProfileFacts([...target.facts,...old.facts]);
+            const links = old.facts.map(fact=>{
+              const source = original.facts.findIndex(value=>sameFact(value,fact));
+              const destination = merged.findIndex(value=>sameFactContent(value,fact));
+              const existing = prior?.facts.findIndex(value=>sameFactContent(value,fact)) ?? -1;
+              const known = new Set(prior?.sources[existing] ?? []);
+              return {destination, ids:original.sources[source]!.filter(id=>!known.has(id))};
+            });
+            if (links.some(link=>link.ids.length) || old.facts.some(f=>!target.facts.some(current=>sameFact(current,f)))) {
+              this.writeProfile({...target,facts:merged},null);
+              const add = this.db.prepare('INSERT OR IGNORE INTO person_profile_revision_sources VALUES (?,?,?,?)');
+              for (const link of links) for (const source of link.ids) add.run(next,target.baseVersion+1,link.destination,source);
+              archiveProfileRevision(this.db,target.personId,target.baseVersion);
+            }
+          }
         }
       }
       const seen=new Set<string>();
@@ -223,7 +248,17 @@ export class AutoMemoryStore {
         WHERE covered.message_id=jm.message_id AND done.status='done')`)
       .all(conversationId,conversationId).map(row=>String(row.message_id)));
   }
-  private reserveContextBatch(conversationId:string,beforeMessageId?:string,pipeline:AutoMemoryPipeline='legacy',recovery=false,reason:AutoMemoryReason='capacity'): AutoMemoryJob | undefined {
+  private hasMemoryV2(jobId: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM memory_v2_jobs WHERE job_id=?').get(jobId));
+  }
+  private markMemoryV2(jobId: string): void {
+    this.db.prepare('INSERT INTO memory_v2_jobs(job_id) VALUES(?)').run(jobId);
+  }
+  private reserveContextBatch(conversationId: string, beforeMessageId?: string, options: {
+    pipeline?: AutoMemoryPipeline; recovery?: boolean; reason?: AutoMemoryReason; now?: number;
+    preserveRecent?: boolean; modern?: boolean; recoveryEnd?: number;
+  } = {}): AutoMemoryJob | undefined {
+    const { pipeline = 'legacy', recovery = false, reason = 'capacity', now = Date.now(), modern = true } = options;
     const state=this.contextState(conversationId);
     const boundary=this.contextBoundary(conversationId,beforeMessageId);
     // A pending snapshot owns its whole immutable suffix. Repeated capacity signals
@@ -232,37 +267,54 @@ export class AutoMemoryStore {
     if(pipeline==='compression'&&this.db.prepare(`SELECT 1 FROM auto_memory_jobs WHERE conversation_id=? AND pipeline='compression'
       AND status='failed' AND (instr(error,'[state_persistence]')>0 OR instr(error,'[diagnostic_persistence]')>0) LIMIT 1`).get(conversationId)) return undefined;
     const deferred=this.deferredContextIds(conversationId);
-    const rebuild=pipeline==='compression'&&this.db.prepare('SELECT message_id FROM conversation_context_messages WHERE conversation_id=? AND seq<=?')
+    const rebuild=pipeline==='compression'&&deferred.size>0&&this.db.prepare('SELECT message_id FROM conversation_context_messages WHERE conversation_id=? AND seq<=?')
       .all(conversationId,Number(state.cursor)).some(row=>deferred.has(String(row.message_id)));
-    const rows=this.db.prepare(`SELECT seq,message_id FROM conversation_context_messages WHERE conversation_id=? AND seq>?
-      AND (? IS NULL OR seq<?) ORDER BY seq`).all(conversationId,rebuild?0:Number(state.cursor),boundary??null,boundary??null);
-    const selected=rows;
+    const rows = this.compressionRows(conversationId, rebuild ? 0 : Number(state.cursor),
+      boundary ?? (options.recoveryEnd === undefined ? Number.MAX_SAFE_INTEGER : options.recoveryEnd + 1));
+    const selected = options.preserveRecent ? rows.slice(0, selectCompressionBoundary(rows, now)) : rows;
     if(!selected.length) return undefined;
-    if(pipeline==='compression'&&!recovery) {
-      const unresolved=this.db.prepare(`SELECT r.attempt,j.id,c.end_cursor FROM auto_memory_recoveries r
-        JOIN auto_memory_jobs j ON j.id=r.failed_job_id JOIN auto_memory_context_jobs c ON c.job_id=j.id
-        WHERE j.conversation_id=? AND j.pipeline='compression' AND r.replacement_job_id IS NULL`).all(conversationId)
-        .filter(row=>this.job(this.db.prepare('SELECT * FROM auto_memory_jobs WHERE id=?').get(String(row.id))!).messageIds.some(id=>deferred.has(id)));
-      // The retry cap belongs to a frozen snapshot. Only a new explicit capacity signal
-      // with additional visible text can start a new chain after that snapshot exhausted retries.
-      if(unresolved.some(row=>Number(row.attempt)<3)
-        ||(unresolved.length&&Number(selected.at(-1)!.seq)<=Math.max(...unresolved.map(row=>Number(row.end_cursor))))) return undefined;
-    }
-    const ids=selected.map(row=>String(row.message_id));
-    const messages=this.messages(ids); const id=randomUUID();
-    const start=messages.reduce((seq,message)=>Math.min(seq,message.ingestSeq),Infinity);
-    const end=messages.reduce((seq,message)=>Math.max(seq,message.ingestSeq),0);
+    if (pipeline === 'compression' && !recovery &&
+      selected.at(-1)!.seq <= this.blockedCompressionThrough(conversationId, deferred)) return undefined;
+    const ids = selected.map(row => row.id);
+    const id = randomUUID();
+    const start = selected.reduce((seq,row) => Math.min(seq, row.ingestSeq), Infinity);
+    const end = selected.reduce((seq,row) => Math.max(seq, row.ingestSeq), 0);
     this.db.prepare(`INSERT INTO auto_memory_jobs(id,conversation_id,reason,status,start_seq,end_seq,created_at,pipeline) VALUES (?,?,?,'queued',?,?,?,?)`)
       .run(id,conversationId,reason,start,end,timestamp(),pipeline);
+    if (pipeline === 'compression' && modern) this.markMemoryV2(id);
     this.db.prepare('INSERT INTO auto_memory_context_jobs VALUES (?,?,?,?,?)')
-      .run(id,Number(state.revision),Number(state.cursor),Number(rows.at(-1)!.seq),rebuild||state.summary==null?null:String(state.summary));
-    ids.forEach((messageId,index)=>this.db.prepare('INSERT INTO auto_memory_context_job_messages VALUES (?,?,?)').run(id,messageId,index));
+      .run(id,Number(state.revision),Number(state.cursor),Number(selected.at(-1)!.seq),rebuild||state.summary==null?null:String(state.summary));
+    const insert = this.db.prepare('INSERT INTO auto_memory_context_job_messages VALUES (?,?,?)');
+    ids.forEach((messageId,index)=>insert.run(id,messageId,index));
     return this.job(this.db.prepare('SELECT * FROM auto_memory_jobs WHERE id=?').get(id)!);
   }
-  reserveCompressionBatch(conversationId:string,beforeMessageId?:string): AutoMemoryJob | undefined {
-    return this.atomic(()=>this.reserveContextBatch(conversationId,beforeMessageId,'compression'));
+  private compressionRows(conversationId: string, cursor: number, boundary = Number.MAX_SAFE_INTEGER) {
+    return this.db.prepare(`SELECT c.seq,c.message_id,m.ingest_seq,m.role,length(m.text) AS text_length,m.created_at,m.sent_at,
+        reply.input_message_id, active.status
+      FROM conversation_context_messages c JOIN messages m ON m.id=c.message_id
+      LEFT JOIN agent_runs reply ON m.role='assistant' AND reply.response_message_id=m.id
+      LEFT JOIN agent_runs active ON m.role='user' AND active.input_message_id=m.id AND active.status='running'
+      WHERE c.conversation_id=? AND c.seq>? AND c.seq<? ORDER BY c.seq`).all(conversationId, cursor, boundary).map(row => ({
+        id: String(row.message_id), seq: Number(row.seq), ingestSeq: Number(row.ingest_seq), role: String(row.role),
+        textLength: Number(row.text_length), createdAt: String(row.created_at),
+        ...(row.sent_at == null ? {} : {sentAt: String(row.sent_at)}),
+        ...(row.input_message_id == null ? {} : {replyToMessageId: String(row.input_message_id)}),
+        ...(row.status == null ? {} : {runStatus: String(row.status)}),
+      }));
   }
-  nextPeriodicCompressionAt(conversationId:string,policy?:CompressionSchedulePolicy): number | undefined {
+  private blockedCompressionThrough(conversationId: string, deferred: ReadonlySet<string>): number {
+    if (!deferred.size) return 0;
+    const rows = this.db.prepare(`SELECT r.attempt,c.end_cursor FROM auto_memory_recoveries r
+      JOIN auto_memory_jobs j ON j.id=r.failed_job_id JOIN auto_memory_context_jobs c ON c.job_id=j.id
+      WHERE j.conversation_id=? AND j.pipeline='compression' AND r.replacement_job_id IS NULL
+        AND EXISTS (SELECT 1 FROM auto_memory_context_job_messages m WHERE m.job_id=j.id
+          AND m.message_id IN (SELECT value FROM json_each(?)))`).all(conversationId,JSON.stringify([...deferred]));
+    return rows.reduce((cursor,row) => Number(row.attempt)<3 ? Infinity : Math.max(cursor,Number(row.end_cursor)), 0);
+  }
+  reserveCompressionBatch(conversationId:string,beforeMessageId?:string,preserveRecent=false): AutoMemoryJob | undefined {
+    return this.atomic(()=>this.reserveContextBatch(conversationId,beforeMessageId,{pipeline:'compression',preserveRecent}));
+  }
+  nextPeriodicCompressionAt(conversationId:string,policy?:CompressionSchedulePolicy,now=Date.now()): number | undefined {
     const intervalMs=policy?.intervalMs??DEFAULT_COMPRESSION_INTERVAL_MS;
     const idleMs=policy?.idleMs??DEFAULT_COMPRESSION_IDLE_MS;
     if(!Number.isSafeInteger(intervalMs)||intervalMs<=0) return undefined;
@@ -273,37 +325,34 @@ export class AutoMemoryStore {
     const stateRow=this.db.prepare('SELECT cursor FROM conversation_context_state WHERE conversation_id=?').get(conversationId);
     const cursor=stateRow?Number(stateRow.cursor):0;
     const deferred=this.deferredContextIds(conversationId);
-    const rebuild=this.db.prepare('SELECT message_id FROM conversation_context_messages WHERE conversation_id=? AND seq<=?')
+    const rebuild=deferred.size>0&&this.db.prepare('SELECT message_id FROM conversation_context_messages WHERE conversation_id=? AND seq<=?')
       .all(conversationId,cursor).some(row=>deferred.has(String(row.message_id)));
     const startSeq=rebuild?0:cursor;
-    const firstRow=this.db.prepare(`SELECT c.seq,m.sent_at,m.created_at FROM conversation_context_messages c
-      JOIN messages m ON m.id=c.message_id WHERE c.conversation_id=? AND c.seq>? ORDER BY c.seq ASC LIMIT 1`).get(conversationId,startSeq);
-    if(!firstRow) return undefined;
-    const lastRow=this.db.prepare(`SELECT c.seq,m.sent_at,m.created_at FROM conversation_context_messages c
-      JOIN messages m ON m.id=c.message_id WHERE c.conversation_id=? AND c.seq>? ORDER BY c.seq DESC LIMIT 1`).get(conversationId,startSeq)!;
-    const unresolved=this.db.prepare(`SELECT r.attempt,j.id,c.end_cursor FROM auto_memory_recoveries r
-      JOIN auto_memory_jobs j ON j.id=r.failed_job_id JOIN auto_memory_context_jobs c ON c.job_id=j.id
-      WHERE j.conversation_id=? AND j.pipeline='compression' AND r.replacement_job_id IS NULL`).all(conversationId)
-      .filter(row=>this.job(this.db.prepare('SELECT * FROM auto_memory_jobs WHERE id=?').get(String(row.id))!).messageIds.some(id=>deferred.has(id)));
-    if(unresolved.some(row=>Number(row.attempt)<3)
-      ||(unresolved.length&&Number(lastRow.seq)<=Math.max(...unresolved.map(row=>Number(row.end_cursor))))) return undefined;
-    const parseTs=(row:Record<string,unknown>)=>{
-      const s=row.sent_at==null?NaN:Date.parse(String(row.sent_at));
-      return Number.isFinite(s)?s:Date.parse(String(row.created_at));
-    };
-    const earliestMs=parseTs(firstRow);
-    const latestMs=parseTs(lastRow);
-    if(!Number.isFinite(earliestMs)) return undefined;
-    const effectiveLatest=Number.isFinite(latestMs)&&latestMs>=earliestMs?latestMs:earliestMs;
-    return Math.max(earliestMs+intervalMs,effectiveLatest+idleMs);
+    const activity=this.db.prepare(`SELECT ROUND(MIN((julianday(CASE WHEN julianday(m.sent_at) IS NOT NULL THEN m.sent_at ELSE m.created_at END)-2440587.5)*86400000)) AS oldest,
+      ROUND(MAX((julianday(CASE WHEN julianday(m.sent_at) IS NOT NULL THEN m.sent_at ELSE m.created_at END)-2440587.5)*86400000)) AS newest,MAX(c.seq) AS end_cursor
+      FROM conversation_context_messages c JOIN messages m ON m.id=c.message_id
+      WHERE c.conversation_id=? AND c.seq>?`).get(conversationId,startSeq);
+    if (!activity || activity.end_cursor == null || activity.oldest == null || activity.newest == null) return undefined;
+    const dueAt=Math.max(Number(activity.oldest)+intervalMs,Number(activity.newest)+idleMs);
+    const blocked = this.blockedCompressionThrough(conversationId,deferred);
+    if (Number(activity.end_cursor) <= blocked) return undefined;
+    if(now<dueAt) return dueAt;
+    const metadata=this.compressionRows(conversationId,startSeq);
+    const cut = selectCompressionBoundary(metadata,now);
+    if (cut > 0 && metadata[cut - 1]!.seq > blocked) return dueAt;
+    const nextCutAt=metadata.reduce((earliest,row) => {
+      const at = Date.parse(row.sentAt ?? row.createdAt) + CONTEXT_COMPACTION_LIMITS.recentMs + 1;
+      return at > now ? Math.min(earliest,at) : earliest;
+    }, Infinity);
+    return Number.isFinite(nextCutAt) ? nextCutAt : undefined;
   }
   reserveCompressionIfDue(conversationId:string,now=Date.now(),policy?:CompressionSchedulePolicy): AutoMemoryJob | undefined {
-    const dueAt=this.nextPeriodicCompressionAt(conversationId,policy);
+    const dueAt=this.nextPeriodicCompressionAt(conversationId,policy,now);
     if(dueAt===undefined||!Number.isSafeInteger(now)||now<dueAt) return undefined;
     return this.atomic(()=>{
-      const recheck=this.nextPeriodicCompressionAt(conversationId,policy);
+      const recheck=this.nextPeriodicCompressionAt(conversationId,policy,now);
       if(recheck===undefined||now<recheck) return undefined;
-      return this.reserveContextBatch(conversationId,undefined,'compression',false,'interval');
+      return this.reserveContextBatch(conversationId,undefined,{pipeline:'compression',reason:'interval',now,preserveRecent:true});
     });
   }
   private materialState(conversationId:string): Record<string,unknown> {
@@ -417,6 +466,7 @@ export class AutoMemoryStore {
         this.db.prepare(`INSERT INTO auto_memory_jobs(id,conversation_id,reason,status,start_seq,end_seq,created_at,pipeline)
           VALUES (?,?,'backfill','queued',?,?,?,'materials')`).run(id,conversationId,start,end,createdAt);
         this.db.prepare('INSERT INTO auto_memory_material_jobs VALUES (?)').run(id);
+        this.markMemoryV2(id);
         this.db.prepare('INSERT INTO material_backfill_jobs VALUES (?,?,?,?)').run(runId,id,batch.summary.ordinal,JSON.stringify(batch.summary));
         batch.messages.forEach((message,index)=>this.db.prepare('INSERT INTO auto_memory_material_job_messages VALUES (?,?,?)').run(id,message.id,index));
         for(const item of batch.pending) {
@@ -535,7 +585,7 @@ export class AutoMemoryStore {
       const window = { firstContentAt: Number(mat.first_content_at), lastContentAt: Number(mat.last_content_at) };
       consider(memoryScheduleNextAt(window, this.materialActivity(conversationId), schedule));
     }
-    consider(this.nextPeriodicCompressionAt(conversationId, compressionPolicy));
+    consider(this.nextPeriodicCompressionAt(conversationId, compressionPolicy, now));
     const rec = this.db.prepare(`SELECT MIN(r.due_at) AS due_at FROM auto_memory_recoveries r JOIN auto_memory_jobs j ON j.id=r.failed_job_id
       WHERE j.conversation_id=? AND r.replacement_job_id IS NULL AND r.attempt<3
       AND instr(COALESCE(j.error,''),'[state_persistence]')=0 AND instr(COALESCE(j.error,''),'[diagnostic_persistence]')=0`).get(conversationId);
@@ -601,6 +651,7 @@ export class AutoMemoryStore {
       this.db.prepare(`INSERT INTO auto_memory_jobs(id,conversation_id,reason,status,start_seq,end_seq,created_at,pipeline)
         VALUES (?,?,?,'queued',?,?,?,'materials')`).run(id,conversationId,reason,start,end,timestamp());
       this.db.prepare('INSERT INTO auto_memory_material_jobs VALUES (?)').run(id);
+      this.markMemoryV2(id);
       members.forEach((row,index)=>this.db.prepare('INSERT INTO auto_memory_material_job_messages VALUES (?,?,?)').run(id,String(row.message_id),index));
       for(const item of captured) {
         this.db.prepare('INSERT INTO auto_memory_material_job_pending VALUES (?,?,?,?)').run(id,item.kind,item.id,JSON.stringify(item.payload));
@@ -691,8 +742,11 @@ export class AutoMemoryStore {
     const chunkSize=400, uniqueIds=[...new Set(ids)], rowsById=new Map<string,Record<string,unknown>>();
     const imagesById=new Map<string,import('./image-context.js').MessageImage[]>();
     const contextById=new Map<string,string>();
-    const baseSql=`SELECT m.*,p.person_id,coalesce(coalesce(r_in.status,r_out.status),CASE WHEN cf.status='sent' THEN 'failed' WHEN rd.status='sent' THEN 'completed' END) AS run_status,coalesce(d.status,rd.status,cf.status) AS delivery_status,input.ingest_seq AS turn_input_seq,
+    const referencesById=new Map<string,ContextReference[]>();
+    const targetIds=new Set<string>();
+    const baseSql=`SELECT m.*,q.quote_json,p.person_id,coalesce(coalesce(r_in.status,r_out.status),CASE WHEN cf.status='sent' THEN 'failed' WHEN rd.status='sent' THEN 'completed' END) AS run_status,coalesce(d.status,rd.status,cf.status) AS delivery_status,input.ingest_seq AS turn_input_seq,
         context.seq AS context_seq,a.external_user_id AS sender_id,inputa.external_user_id AS reply_sender_id,inputp.person_id AS reply_person_id,coalesce(r_in.input_message_id,r_out.input_message_id,rd.source_message_id,failed_task.message_id) AS input_message_id FROM messages m
+        LEFT JOIN message_quotes q ON q.message_id=m.id
         LEFT JOIN actor_person_bindings p ON p.actor_id=m.actor_id
         LEFT JOIN agent_runs r_in ON m.role='user' AND r_in.input_message_id=m.id
         LEFT JOIN agent_runs r_out ON m.role='assistant' AND r_out.response_message_id=m.id
@@ -708,6 +762,12 @@ export class AutoMemoryStore {
         const key=String(row.id);
         // The old get() returned one row for a join with multiple matches.
         if(!rowsById.has(key))rowsById.set(key,row);
+        if (row.quote_json != null) {
+          const references = parseContextReferences(parseFrozen<unknown>(row.quote_json));
+          if (!references) throw new MemoryStatePersistenceError('持久引用格式无效。');
+          referencesById.set(key, references);
+          for (const ref of references) if (ref.kind === 'message') targetIds.add(ref.messageId);
+        }
       }
       for(const row of this.db.prepare(`SELECT message_id,metadata_json FROM message_images WHERE message_id IN (${marks}) ORDER BY message_id,ordinal`).all(...chunk)){
         const key=String(row.message_id),images=imagesById.get(key)??[];
@@ -716,11 +776,35 @@ export class AutoMemoryStore {
       for(const row of this.db.prepare(`SELECT message_id,mentioned_sender_ids_json FROM message_profile_context WHERE message_id IN (${marks})`).all(...chunk))
         contextById.set(String(row.message_id),String(row.mentioned_sender_ids_json));
     }
+    const externalTargets=new Map<string,Record<string,unknown>>();
+    const targetList=[...targetIds].filter(id => !rowsById.has(id));
+    for(let offset=0;offset<targetList.length;offset+=chunkSize) {
+      const chunk=targetList.slice(offset,offset+chunkSize),marks=chunk.map(()=>'?').join(',');
+      const targets = this.db.prepare(`SELECT m.id,m.conversation_id,m.role,m.ingest_seq,COALESCE(m.sent_at,m.created_at) AS sent_at,
+          speaker.person_id,recipient.person_id AS reply_person_id
+        FROM messages m LEFT JOIN actor_person_bindings speaker ON speaker.actor_id=m.actor_id
+        LEFT JOIN agent_runs r ON r.response_message_id=m.id LEFT JOIN messages source ON source.id=r.input_message_id
+        LEFT JOIN actor_person_bindings recipient ON recipient.actor_id=source.actor_id
+        WHERE m.message_kind='chat' AND m.id IN (${marks})`).all(...chunk);
+      for (const row of targets) externalTargets.set(String(row.id),row);
+    }
     return ids.map(id=>{
       const r=rowsById.get(id)!;
       const images=imagesById.get(id)??[];
       const context=contextById.get(id);
+      const contextReferences=(referencesById.get(id)??[]).map(reference => {
+        if (reference.kind !== 'message') return reference;
+        const target = rowsById.get(reference.messageId) ?? externalTargets.get(reference.messageId);
+        if (target?.conversation_id !== r.conversation_id || Number(target?.ingest_seq) >= Number(r.ingest_seq)) {
+          return {kind:'missing',reason:'not_visible'} satisfies ContextReference;
+        }
+        if (!target || rowsById.has(reference.messageId)) return reference;
+        return {...reference, origin:{role:String(target.role),sentAt:String(target.sent_at),
+          ...messagePeople({role:String(target.role),personId:target.person_id == null ? undefined : String(target.person_id),
+            replyToPersonId:target.reply_person_id == null ? undefined : String(target.reply_person_id)})}};
+      });
       return {id:String(r.id),conversationId:String(r.conversation_id),role:r.role as 'user'|'assistant',text:String(r.text),ingestSeq:Number(r.ingest_seq),createdAt:String(r.created_at),
+        ...(contextReferences.length?{contextReferences}:{}),
         ...(images.length?{images}:{}),
         ...(context===undefined?{}:{mentionedSenderIds:parse<string[]>(context)}),
         ...(r.image_failure==null?{}:{imageFailure:String(r.image_failure)}),
@@ -735,10 +819,12 @@ export class AutoMemoryStore {
     });
   }
   profile(personId:string): PersonProfile {
-    const person=this.db.prepare('SELECT revision FROM persons WHERE id=?').get(personId);
-    if(!person) throw new Error('人物不存在。');
-    const baseVersion=Number(person.revision); const row=this.db.prepare('SELECT facts_json FROM person_profile_revisions WHERE person_id=? AND revision=?').get(personId,baseVersion);
-    const facts=row?parse<ProfileFact[]>(row.facts_json):[];
+    const person = this.db.prepare(`SELECT p.revision,r.facts_json FROM persons p
+      LEFT JOIN person_profile_revisions r ON r.person_id=p.id AND r.revision=p.revision WHERE p.id=?`).get(personId);
+    if (!person) throw new Error('人物不存在。');
+    const baseVersion = Number(person.revision);
+    const facts = person.facts_json == null ? [] : parseFrozen<ProfileFact[]>(person.facts_json);
+    if (!Array.isArray(facts) || (baseVersion>0 && person.facts_json==null)) throw new MemoryStatePersistenceError('当前人物画像快照不完整。');
     const at=timestamp();
     const pending = this.pendingTableReady()
       ? this.db.prepare("SELECT id,content,source_message_id,source_type,subject_json FROM person_profile_pending WHERE person_id=? AND archived_revision IS NULL AND purpose='profile' ORDER BY rowid").all(personId)
@@ -747,8 +833,39 @@ export class AutoMemoryStore {
     return {personId,baseVersion,facts:facts.filter(f=>!f.expiresAt||f.expiresAt>at),pending};
   }
   profileForActors(currentActorId:string,mentionedActorIds:readonly string[]=[]): PersonProfile[] {
-    const people=new Set([currentActorId,...mentionedActorIds].map(id=>this.personForActor(id)).filter((id):id is string=>id!==undefined));
-    return [...people].map(id=>this.profile(id));
+    return inReadSnapshot(this.db, () => {
+      const people=new Set([currentActorId,...mentionedActorIds].map(id=>this.personForActor(id)).filter((id):id is string=>id!==undefined));
+      return [...people].map(id=>this.profile(id));
+    });
+  }
+  private profileObservationSnapshot(personId: string): ProfileObservation[] {
+    const now = timestamp();
+    const rows = this.db.prepare(`SELECT id,person_id,content,source_ids_json,created_at,updated_at,expires_at,status,revision
+      FROM profile_observations WHERE person_id=? AND status='open' AND expires_at>? ORDER BY created_at,id LIMIT ?`)
+      .all(personId, now, PERSON_PROFILE_OBSERVATION_LIMITS.maxActive).map(row=>{
+        const sourceIds=parseFrozen<string[]>(row.source_ids_json);
+        if(!Array.isArray(sourceIds)||sourceIds.some(id=>typeof id!=='string')||new Set(sourceIds).size!==sourceIds.length) {
+          throw new MemoryStatePersistenceError('待观察来源记录结构损坏。');
+        }
+        return {row,sourceIds};
+      });
+    const messages=new Map(this.messages([...new Set(rows.flatMap(item=>item.sourceIds))]).map(message=>[message.id,message]));
+    return rows.flatMap(({row,sourceIds})=>{
+        const verified = sourceIds.flatMap(id=>{const message=messages.get(id);return message&&message.role==='user'&&message.personId===personId?[message]:[];});
+        if (!verified.length) return [];
+        const ordered = [...verified].sort((left,right)=>Date.parse(left.createdAt)-Date.parse(right.createdAt)||left.ingestSeq-right.ingestSeq);
+        const sceneIds:string[]=[];
+        let lastAt=Number.NaN,lastConversation:string|undefined;
+        for(const message of ordered) {
+          const messageAt=Date.parse(message.createdAt);
+          if(!Number.isFinite(lastAt)||message.conversationId!==lastConversation||messageAt-lastAt>=PROFILE_OBSERVATION_SCENE_GAP_MS) sceneIds.push(`${message.conversationId}:${message.id}`);
+          if(!Number.isFinite(lastAt)||messageAt>lastAt) {lastAt=messageAt;lastConversation=message.conversationId;}
+        }
+        const latest=ordered.at(-1)!;
+        return [{ id:String(row.id),personId:String(row.person_id),content:String(row.content),sourceIds:verified.map(message=>message.id),
+          createdAt:String(row.created_at),updatedAt:String(row.updated_at),expiresAt:String(row.expires_at),
+          status:'open' as const,revision:Number(row.revision),sceneIds,lastEvidenceAt:latest.createdAt,lastSceneConversationId:latest.conversationId }];
+      });
   }
   profileSubjectCandidates(conversationId: string): ProfileSubjectCandidate[] {
     return this.db.prepare(`SELECT b.person_id,a.external_user_id,
@@ -768,27 +885,10 @@ export class AutoMemoryStore {
     const file=this.db.prepare("SELECT file FROM pragma_database_list WHERE name='main'").get()?.file;
     return file ? String(file) : undefined;
   }
-  /** Stable lineage through expired/revised notes; never equate wall time with coverage. */
-  summaryCorrections(conversationId:string,cutoffContextSeq:number): SummaryCorrections {
-    const rows=this.db.prepare(`SELECT v.memory_id,v.revision,v.content,v.source_message_id,
-      a.subject_actor_ids_json,a.excluded_actor_ids_json,a.corrected_message_ids_json
-      FROM memory_fact_attributions a JOIN memory_revisions v ON v.memory_id=a.memory_id AND v.revision=a.revision
-      JOIN memories m ON m.id=v.memory_id
-      JOIN conversation_context_messages c ON c.message_id=v.source_message_id AND c.conversation_id=m.conversation_id
-      WHERE m.conversation_id=? AND m.status='active' AND a.kind='correction' AND c.seq<=?
-      ORDER BY c.seq,v.memory_id,v.revision`).all(conversationId,cutoffContextSeq);
-    const corrections:SummaryCorrections['corrections']=rows.map(row=>({memoryId:String(row.memory_id),revision:Number(row.revision),
-      content:String(row.content),source:this.messages([String(row.source_message_id)])[0]!,
-      subjectActorIds:parse<string[]>(row.subject_actor_ids_json),excludedActorIds:parse<string[]>(row.excluded_actor_ids_json),
-      correctedMessages:this.messages(parse<string[]>(row.corrected_message_ids_json).filter(id=>Boolean(this.db.prepare(
-        'SELECT 1 FROM conversation_context_messages WHERE conversation_id=? AND message_id=? AND seq<=?').get(conversationId,id,cutoffContextSeq))))}));
-    // Hash only evidence, attribution and revision. Delivery status, timestamps and
-    // unrelated new messages must not invalidate a previously corrected summary.
-    const identity=(message:AutoMemoryMessage)=>({id:message.id,text:message.text,actorId:message.actorId,senderId:message.senderId,role:message.role});
-    return {hash:hash(JSON.stringify({conversationId,corrections:corrections.map(item=>({...item,
-      source:identity(item.source),correctedMessages:item.correctedMessages.map(identity)}))})),corrections};
-  }
   taskInput(job:AutoMemoryJob): AutoMemoryTaskInput {
+    return this.db.isTransaction ? this.captureTaskInput(job) : this.atomic(()=>this.captureTaskInput(job));
+  }
+  private captureTaskInput(job:AutoMemoryJob): AutoMemoryTaskInput {
     if(!job.leaseToken) throw new Error('整理任务尚未领取。');
     const row=this.active(job.id,job.leaseToken);
     if(row.input_json!==null) {
@@ -803,11 +903,17 @@ export class AutoMemoryStore {
       }
       return {...input,job:this.job(row)};
     }
+    const modern=this.hasMemoryV2(job.id);
     const canonical=this.job(row); const messages=this.messages(canonical.messageIds); const cp=this.checkpoint(canonical.conversationId);
     const contextJob=this.db.prepare('SELECT * FROM auto_memory_context_jobs WHERE job_id=?').get(job.id);
     const previousSummary=contextJob?contextJob.previous_summary:cp.summary;
     if(canonical.pipeline==='compression') {
+      const baseRevision=Number(contextJob?.base_revision??0);
+      const versionRow=modern&&previousSummary!=null?this.db.prepare('SELECT structure_json FROM context_summary_versions WHERE conversation_id=? AND revision=?')
+        .get(canonical.conversationId,baseRevision):undefined;
       const input:AutoMemoryTaskInput={pipeline:'compression',contextProtocol:1,extractionProtocol:2,profileProtocol:2,
+        ...(modern ? { memoryVersion: 2 as const,
+          ...(versionRow ? { previousContextSummary: parseFrozen<NonNullable<AutoMemoryTaskInput['previousContextSummary']>>(String(versionRow.structure_json))! } : {}) } : {}),
         job:canonical,roomType:this.roomType(canonical.conversationId),messages,profiles:[],
         ...(previousSummary==null?{}:{previousSummary:String(previousSummary)})};
       this.db.prepare('UPDATE auto_memory_jobs SET input_json=? WHERE id=? AND lease_token=?').run(JSON.stringify(input),job.id,job.leaseToken);
@@ -857,12 +963,13 @@ export class AutoMemoryStore {
     const selfProfile=this.selfProfile.snapshot();
     if(canonical.pipeline==='materials') selfProfile.pending=materialPending.filter(item=>item.kind==='self').map(item=>({
       id:item.payload.id,content:item.payload.content,sourceMessageId:item.payload.sourceMessageId}));
-    const input:AutoMemoryTaskInput={...(canonical.pipeline==='materials'?{pipeline:'materials' as const,extractionProtocol:2 as const,profileBaselineProtocol:1 as const,
+    const input:AutoMemoryTaskInput={...(modern ? { memoryVersion: 2 as const } : {}),...(canonical.pipeline==='materials'?{pipeline:'materials' as const,extractionProtocol:2 as const,profileBaselineProtocol:1 as const,
       materialsProtocol:3 as const,profileProposalProtocol:'delta-v1' as const,profileAttributionProtocol:1 as const,selfProfileProtocol:2 as const,profileSubjects:this.profileSubjectCandidates(canonical.conversationId)}
       :contextJob?{contextProtocol:1 as const,extractionProtocol:2 as const}:{}),profileProtocol:2,profileSources,profileFragments,
       ...(excludedProfileSourceIds.length?{excludedProfileSourceIds}:{}),...(deferredRanges.length?{deferredRanges}:{}),roomRules:this.roomRules(canonical.conversationId),
       job:canonical,roomType:this.roomType(canonical.conversationId),messages,profiles,selfProfile,
       ...(canonical.pipeline==='materials'||previousSummary==null?{}:{previousSummary:String(previousSummary)})};
+    if(input.memoryVersion===2) input.profileObservations=profiles.flatMap(profile=>this.profileObservationSnapshot(profile.personId));
     if(canonical.pipeline==='materials') {
       input.recoveryProfileFactSources=profiles.flatMap(profile=>{
         const revision=this.db.prepare('SELECT facts_json FROM person_profile_revisions WHERE person_id=? AND revision=?')
@@ -902,7 +1009,7 @@ export class AutoMemoryStore {
     return input;
   }
   /** Resolve preserved legacy purpose rows, including archived rows, before reusing profile evidence. */
-  assertProfileEvidenceCurrent(input: AutoMemoryTaskInput, extract?: Pick<ValidatedExtract, 'profiles'> & Partial<Pick<ValidatedExtract, 'fragments'>>): void {
+  assertProfileEvidenceCurrent(input: AutoMemoryTaskInput, extract?: Pick<ValidatedExtract, 'profiles'> & Partial<Pick<ValidatedExtract, 'fragments'|'profileObservations'>>): void {
     const ids = new Set([
       ...input.messages.map(message => message.id), ...(input.profileSources ?? []).map(message => message.id),
       ...(input.profileFragments ?? []).flatMap(fragment => fragment.messageIds),
@@ -910,11 +1017,13 @@ export class AutoMemoryStore {
         ...(profile.pending ?? []).map(pending => pending.sourceMessageId)]),
       ...(extract?.profiles ?? []).flatMap(profile => profile.facts.flatMap(fact => fact.messageIds)),
       ...(extract?.fragments ?? []).flatMap(fragment => fragment.messageIds),
+      ...(extract?.profileObservations ?? []).flatMap(operation => operation.sourceIds),
     ]);
     const excluded = this.excludedProfileSources([...ids]);
     if ((input.profileFragments ?? []).some(fragment => fragment.messageIds.some(id => excluded.has(id)))
       || input.profiles.some(profile => (profile.pending ?? []).some(pending => excluded.has(pending.sourceMessageId)))
       || (extract?.fragments ?? []).some(fragment => fragment.messageIds.some(id => excluded.has(id)))
+      || (extract?.profileObservations ?? []).some(operation => operation.sourceIds.some(id => excluded.has(id)))
       || (extract?.profiles ?? []).some(profile => profile.facts.some(fact =>
         !input.profiles.find(baseline => baseline.personId === profile.personId)?.facts.some(old => sameFact(old, fact))
         && fact.messageIds.some(id => excluded.has(id))))) throw new ObsoletePersonalMemoryError();
@@ -993,6 +1102,9 @@ export class AutoMemoryStore {
       const replacements=new Map(rewrites.map(item=>[item.factIndex,item.content]));
       const facts=mergeProfileFacts(before.flatMap((fact,index)=>retained.has(index)
         ?[{...fact,content:replacements.get(index)??fact.content}]:[]));
+      if (facts.length === before.length && facts.every((entry,i) => sameFact(entry,before[i]!))) {
+        return {beforeVersion,afterVersion:beforeVersion,beforeCount:before.length,afterCount:facts.length};
+      }
       this.writeProfile({personId,baseVersion:beforeVersion,facts},null);
       // Rewording changes the content key, but not the original provenance or
       // chronology. Keep supplementary confirmations as well as primary IDs.
@@ -1004,6 +1116,7 @@ export class AutoMemoryStore {
           WHERE person_id=? AND revision=? AND fact_index=?`)
           .run(beforeVersion+1,next,personId,beforeVersion,index);
       });
+      archiveProfileRevision(this.db,personId,beforeVersion);
       return {beforeVersion,afterVersion:beforeVersion+1,beforeCount:before.length,afterCount:facts.length};
     });
   }
@@ -1035,9 +1148,71 @@ export class AutoMemoryStore {
   private evidenceSequence(ids:readonly string[]):number {
     return ids.reduce((highest,id)=>Math.max(highest,Number(this.db.prepare('SELECT ingest_seq FROM messages WHERE id=?').get(id)?.ingest_seq??0)),0);
   }
+  private commitProfileObservations(profile: PersonProfile, input: AutoMemoryTaskInput, operations: ProfileObservationOperation[]): void {
+    const { personId } = profile;
+    const now=new Date();
+    const at=now.toISOString(),expires=new Date(now.getTime()+PERSON_PROFILE_OBSERVATION_LIMITS.expiresAfterMs).toISOString();
+    this.db.prepare("UPDATE profile_observations SET status='expired',updated_at=?,revision=revision+1 WHERE person_id=? AND status='open' AND expires_at<=?")
+      .run(at,personId,at);
+    if(!operations.length) return;
+    const current=new Map((input.profileObservations??[]).map(item=>[item.id,item]));
+    const sourceMessages=new Map(this.messages([...new Set(operations.flatMap(operation=>operation.sourceIds))]).map(message=>[message.id,message]));
+    const proposedContents=[...new Set(operations.flatMap(operation=>operation.kind==='observe'?[normalizeProfileObservationContent(operation.content)]:[]))];
+    const terminal=proposedContents.length?this.db.prepare(`SELECT content FROM profile_observations WHERE person_id=?
+      AND status IN ('promoted','dismissed') AND content IN (${proposedContents.map(()=>'?').join(',')})`)
+      .all(personId,...proposedContents).map(row=>String(row.content)):[];
+    for(const operation of operations) {
+      const sources=operation.sourceIds.map(id=>sourceMessages.get(id));
+      if(sources.some(message=>!message||!isVerifiedOwnProfileSource(message,personId,input.job.conversationId)
+        ||input.excludedProfileSourceIds?.includes(message.id))) {
+        throw new Error('待观察来源在提交前已失效。');
+      }
+      if(operation.kind==='observe') {
+        if(terminal.some(content=>sameObservationContent(content,operation.content))) continue;
+        const existing=this.db.prepare("SELECT id,content,revision,source_ids_json FROM profile_observations WHERE person_id=? AND status='open' AND expires_at>? ORDER BY created_at LIMIT ?")
+          .all(personId,at,PERSON_PROFILE_OBSERVATION_LIMITS.maxActive)
+          .find(row=>sameObservationContent(String(row.content),operation.content));
+        if(existing) {
+          const old=parseFrozen<string[]>(existing.source_ids_json); const merged=[...new Set([...old,...operation.sourceIds])];
+          if(merged.length!==old.length) this.db.prepare('UPDATE profile_observations SET source_ids_json=?,updated_at=?,expires_at=?,revision=revision+1 WHERE id=? AND revision=? AND status=\'open\'')
+            .run(JSON.stringify(merged),at,expires,String(existing.id),Number(existing.revision));
+          continue;
+        }
+        const count=Number(this.db.prepare("SELECT count(*) AS count FROM profile_observations WHERE person_id=? AND status='open' AND expires_at>?").get(personId,at)?.count??0);
+        if(count>=PERSON_PROFILE_OBSERVATION_LIMITS.maxActive) continue;
+        this.db.prepare(`INSERT INTO profile_observations(id,person_id,content,source_ids_json,created_at,updated_at,expires_at,status,revision)
+          VALUES (?,?,?,?,?,?,?,'open',1)`).run(randomUUID(),personId,normalizeProfileObservationContent(operation.content),JSON.stringify(operation.sourceIds),at,at,expires);
+        continue;
+      }
+      if (operation.kind === 'denyInference') continue;
+      const baseline=current.get(operation.observationId);
+      const row=this.db.prepare('SELECT person_id,source_ids_json,status,revision FROM profile_observations WHERE id=?').get(operation.observationId);
+      if(!baseline||!row||String(row.person_id)!==personId||String(row.status)!=='open'||Number(row.revision)!==baseline.revision) {
+        throw new Error('待观察版本冲突，请重读后重试。');
+      }
+      const sourceIds=[...new Set([...baseline.sourceIds,...operation.sourceIds])];
+      const accepted = operation.kind === 'support' && profile.facts.some(fact => fact.sourceType === 'inference'
+        && sourceIds.every(id => fact.messageIds.includes(id)));
+      const status = operation.kind === 'confirm' || accepted ? 'promoted' : operation.kind === 'support' ? 'open' : 'dismissed';
+      const content=baseline.content;
+      const result=this.db.prepare('UPDATE profile_observations SET content=?,source_ids_json=?,updated_at=?,expires_at=?,status=?,revision=revision+1 WHERE id=? AND revision=? AND status=\'open\'')
+        .run(content,JSON.stringify(sourceIds),at,expires,status,operation.observationId,baseline.revision);
+      if(result.changes!==1) throw new Error('待观察版本冲突，请重读后重试。');
+    }
+  }
   commit(jobId:string,leaseToken:string,extract:ValidatedExtract,selfBudget?:number,component?:{key:string;messageIds:string[]}): void {
     this.atomic(()=>{
       const row=this.active(jobId,leaseToken); const job=this.job(row); const capturedInput=this.taskInput(job);
+      const modernCompression = job.pipeline === 'compression' && this.hasMemoryV2(jobId);
+      if (modernCompression !== (job.pipeline === 'compression' && capturedInput.memoryVersion === 2)) {
+        throw new MemoryStatePersistenceError('压缩协议与原预约不一致。');
+      }
+      if (!modernCompression && (extract.contextSummary !== undefined || extract.retiredTopics !== undefined)) {
+        throw new Error('只有新版压缩任务能提交结构化摘要和退场话题。');
+      }
+      if (capturedInput.memoryVersion === 2 && job.pipeline === 'materials' && (component?.key.startsWith('messages:') || extract.topics?.length)) {
+        throw new Error('新版资料任务只整理人物和 AI 画像。');
+      }
       if(component && (capturedInput.materialsProtocol!==3 || job.pipeline!=='materials')) throw new Error('组件提交协议无效。');
       if(component && this.completedMaterialComponents(jobId).some(row=>row.component===component.key)) return;
       if(component) {
@@ -1048,8 +1223,10 @@ export class AutoMemoryStore {
           if(component.messageIds.some(id=>done.has(id))) throw new Error('已成功的消息组件不能重复提交。');
         } else if(component.messageIds.length) throw new Error('画像组件不能提交消息覆盖。');
       }
-      const input=component?{...capturedInput, profiles: component.key.startsWith('profile:')
-        ? capturedInput.profiles.filter(profile=>component.key==='profile:'+profile.personId):[]}:capturedInput;
+      const input=component?{...capturedInput, ...(component.key.startsWith('profile:')?{mode:'profiles' as const}:{}), profiles: component.key.startsWith('profile:')
+        ? capturedInput.profiles.filter(profile=>component.key==='profile:'+profile.personId):[],
+        profileObservations: component.key.startsWith('profile:')
+          ? (capturedInput.profileObservations??[]).filter(item=>component.key==='profile:'+item.personId) : []}:capturedInput;
       if(component) {
         const person=input.profiles[0];
         const sourceIds=new Set(person ? [...person.facts.flatMap(fact=>fact.messageIds),...(person.pending??[]).map(item=>item.sourceMessageId),
@@ -1063,8 +1240,8 @@ export class AutoMemoryStore {
       }
       if(component && (component.key.startsWith('profile:') ? input.profiles.length!==1 || extract.profiles.length!==1
         || extract.profiles[0]!.personId!==input.profiles[0]!.personId || extract.topics.length>0 || extract.selfProfile!==undefined
-        : component.key==='self' ? extract.profiles.length>0 || extract.topics.length>0 || extract.selfProfile===undefined
-        : !component.key.startsWith('messages:') || extract.profiles.length>0 || extract.selfProfile!==undefined)) throw new Error('组件提交目标无效。');
+        : component.key==='self' ? extract.profiles.length>0 || extract.topics.length>0 || extract.selfProfile===undefined || extract.profileObservations!==undefined
+        : !component.key.startsWith('messages:') || extract.profiles.length>0 || extract.selfProfile!==undefined || extract.profileObservations!==undefined)) throw new Error('组件提交目标无效。');
       assertCurrentMemoryProtocol(input); assertProfileProtocol(input); assertCurrentMemoryProtocol(extract); this.assertProfileEvidenceCurrent(input,extract); const owned=new Set(job.messageIds);
       assertLiveProfileProtocol(input);
       if([...(input.profileSources??[]),...input.messages,...(input.materialsProtocol===3?input.recoveryReviewMessages??[]:[])].some(m=>m.actorId!==undefined&&this.personForActor(m.actorId)!==m.personId)) throw new Error('人物绑定版本冲突，请重读后重试。');
@@ -1073,6 +1250,19 @@ export class AutoMemoryStore {
       if(!Array.isArray(extract.topics)||!Array.isArray(extract.fragments)||!Array.isArray(extract.profiles)) throw new Error('整理产物结构无效。');
       if(job.pipeline==='compression'&&(input.pipeline!=='compression'||extract.topics.length||extract.fragments.length||extract.profiles.length
         ||extract.selfProfile!==undefined)) throw new Error('上下文压缩只能提交续聊摘要和完成回执。');
+      if (modernCompression) {
+        if(!extract.contextSummary||extract.continuationSummary!==undefined||!Array.isArray(extract.retiredTopics)) throw new Error('新版压缩必须提交结构化摘要和归档回执。');
+        const known=new Set([...(input.previousContextSummary?.items.flatMap(item=>item.messageIds)??[]),...input.messages.map(message=>message.id)]);
+        validateCompressionOutput(extract.contextSummary, extract.retiredTopics, known, {
+          counts:extract.retiredTopicCounts, steps:extract.processedRanges?.length ?? 0,
+        });
+        const ids = [...new Set([...extract.contextSummary.items, ...extract.retiredTopics].flatMap(item=>item.messageIds))];
+        const matched = this.db.prepare(`SELECT COUNT(*) AS n FROM conversation_context_messages c
+          JOIN auto_memory_context_jobs j ON j.job_id=? AND c.seq<=j.end_cursor
+          WHERE c.conversation_id=? AND c.message_id IN (SELECT value FROM json_each(?))`)
+          .get(job.id, job.conversationId, JSON.stringify(ids));
+        if (Number(matched?.n) !== ids.length) throw new Error('结构化摘要来源不在当前会话的压缩边界内。');
+      }
       if(job.pipeline==='materials'&&(input.pipeline!=='materials'||extract.continuationSummary!==undefined))
         throw new Error('资料整理不能提交上下文压缩摘要。');
       const sourceRooms = new Map([...input.messages,...(input.profileSources??[])].map(message=>[message.id,message.conversationId]));
@@ -1105,6 +1295,7 @@ export class AutoMemoryStore {
         if(input.messages.some(m=>m.role==='user'&&!covered.has(m.id))) throw new Error('整理结果未覆盖所有真人消息。');
       }
       if(input.pipeline==='materials') { /* Materials never update conversation context. */ }
+      else if(modernCompression) content(renderContextSummary(extract.contextSummary!));
       else if(input.roomType==='private'||input.contextProtocol===1) content(extract.continuationSummary!);
       else if(extract.continuationSummary!==undefined) throw new Error('群聊不能提交私聊续聊摘要。');
       const topicIds=extract.topics.map(topic=>{
@@ -1144,24 +1335,31 @@ export class AutoMemoryStore {
         if(updated.has(profile.personId)||!Array.isArray(profile.facts)) throw new Error('人物画像产物无效。'); updated.add(profile.personId);
         const baseline=input.profiles.find(p=>p.personId===profile.personId);
         if(!baseline||baseline.baseVersion!==profile.baseVersion) throw new Error('人物画像输入版本不匹配。');
-        validateProfileUpdates(profile,baseline,input);
+        const observationOperations=extract.profileObservations??[];
+        if (input.memoryVersion === 2 && observationOperations.length) validateProfileObservationOperations(observationOperations, input);
+        else if(observationOperations.length) throw new Error('旧任务不能提交待观察操作。');
+        validateProfileUpdates(profile,baseline,input,observationOperations);
         const captured=baseline.pending??[];
         const priorIds = new Set([...(input.profileFragments ?? []).filter(fragment => fragment.personId === profile.personId).flatMap(fragment => fragment.messageIds),
           ...baseline.facts.flatMap(old => old.messageIds)]);
         const priorMessages = priorIds.size ? this.messages([...priorIds]) : [];
         const allowed=new Map([...input.messages,...(input.materialsProtocol===3?materialProfileSources(input,baseline).values():[]),...(input.profileSources??[]).filter(message=>captured.some(item=>item.sourceMessageId===message.id)||priorIds.has(message.id)),
           ...priorMessages].map(message=>[message.id,message]));
-        for(const fact of profile.facts) {
+        const observedIds=new Set((input.profileObservations??[]).filter(item=>item.personId===profile.personId&&item.status==='open').flatMap(item=>item.sourceIds));
+        const observedMessages=new Map(this.messages([...observedIds]).map(message=>[message.id,message]));
+        for(const [factIndex,fact] of profile.facts.entries()) {
           content(fact.content);
           if(!['self','third_party','inference'].includes(fact.sourceType)||!Array.isArray(fact.messageIds)) throw new Error('画像事实证据无效。');
-          const inherited=baseline.facts.some(old=>sameFact(old,fact));
+          const update=profile.updates?.find(item=>item.factIndex===factIndex);
+          const inherited=baseline.facts.some(old=>sameFact(old,fact))||inheritsBaselineInference(fact,update,baseline);
           if(!inherited) {
             assertProfileEvidenceStrength(fact,baseline,input);
             if(fact.field!==undefined) throw new Error('新画像事实不能输出旧分类字段。');
           }
           if(!fact.messageIds.length||new Set(fact.messageIds).size!==fact.messageIds.length
-            ||fact.messageIds.some(id=>!allowed.has(id)||allowed.get(id)!.role!=='user')
-            ||(fact.sourceType==='self'&&fact.messageIds.some(id=>allowed.get(id)!.personId!==profile.personId))) throw new Error('人物画像必须引用有效真人来源，且自述必须属于本人。');
+            ||fact.messageIds.some(id=>(!allowed.has(id)&&(!observedIds.has(id)||observedMessages.get(id)?.role!=='user'||observedMessages.get(id)?.personId!==profile.personId))
+              ||(allowed.has(id)&&allowed.get(id)!.role!=='user'))
+            ||(fact.sourceType==='self'&&fact.messageIds.some(id=>!allowed.has(id)||allowed.get(id)!.personId!==profile.personId))) throw new Error('人物画像必须引用有效真人来源，且自述必须属于本人。');
         }
         const current=this.profile(profile.personId);
         if(current.baseVersion!==baseline.baseVersion||JSON.stringify(current.facts)!==JSON.stringify(baseline.facts)) throw new Error('人物画像版本冲突，请重读后重试。');
@@ -1176,20 +1374,26 @@ export class AutoMemoryStore {
         assertProfileCapacity({...profile,facts:normalizedFacts});
         const previousRow=this.db.prepare('SELECT facts_json FROM person_profile_revisions WHERE person_id=? AND revision=?')
           .get(profile.personId,profile.baseVersion);
-        const previousFacts=previousRow?mergeProfileFacts(parseFrozen<ProfileFact[]>(previousRow.facts_json)):[];
+        const fullPrevious=previousRow?parseFrozen<ProfileFact[]>(previousRow.facts_json):[];
+        const previousFacts=mergeProfileFacts(fullPrevious);
         const hasFactChanges=normalizedFacts.length!==previousFacts.length
           ||normalizedFacts.some((fact,index)=>!sameFact(fact,previousFacts[index]!)||(fact.field??null)!==(previousFacts[index]!.field??null));
         const hasPendingMutation=pendingResults.some(result=>result.status!=='deferred');
         const hasSubjectUpdates=(profile.updates??[]).some(update=>update.evidence.length>0);
-        if(!hasFactChanges&&!hasPendingMutation&&!hasSubjectUpdates) continue;
+        const hasProfileMutation=hasFactChanges||hasPendingMutation||hasSubjectUpdates;
+        for(const operation of observationOperations) if(operation.kind==='confirm'||operation.kind==='correct') {
+          if(!profile.facts.some(fact=>fact.sourceType==='self'&&operation.sourceIds.every(id=>fact.messageIds.includes(id)))) {
+            throw new Error('本人确认或纠正必须在同一提交中形成有当前本人原文支持的明确画像。');
+          }
+        }
+        if (input.memoryVersion === 2) this.commitProfileObservations(profile, input, observationOperations);
+        if(!hasProfileMutation) continue;
         this.writeProfile(profile,jobId);
         if(input.materialsProtocol===3) {
           // Pure baseline consolidation changes wording, but keeps the baseline's
           // confirmed chronology. Locate sources in the full stored revision;
           // the visible baseline may have filtered expired facts out of its array.
-          const previous=this.db.prepare('SELECT facts_json FROM person_profile_revisions WHERE person_id=? AND revision=?')
-            .get(profile.personId,profile.baseVersion);
-          const previousFacts=previous?parseFrozen<ProfileFact[]>(previous.facts_json):[];
+          const previousFacts=fullPrevious;
           for(const update of profile.updates??[]) if(update.evidence.length===0) {
             const target=normalizedFacts.findIndex(fact=>sameFactContent(fact,profile.facts[update.factIndex]!));
             for(const index of update.baselineFactIndexes??[]) {
@@ -1233,6 +1437,7 @@ export class AutoMemoryStore {
             if(removed.changes!==1) throw new Error('人物待整理队列发生并发变更。');
           }
         }
+        archiveProfileRevision(this.db,profile.personId,profile.baseVersion);
       }
       if(input.profiles.some(profile=>(profileCapacity(profile).needsConsolidation||profileCapacity(profile).exceedsLimits||(profile.pending?.length??0)>0)
         &&!updated.has(profile.personId))) throw new Error('本批次遗漏了需要收敛或处理待整理条目的人物画像。');
@@ -1253,13 +1458,19 @@ export class AutoMemoryStore {
         const state=this.contextState(job.conversationId);
         if(Number(state.revision)!==Number(contextJob.base_revision)||Number(state.cursor)!==Number(contextJob.start_cursor))
           throw new Error('续聊摘要输入版本冲突。');
+        if (extract.retiredTopics?.length) stageRetiredTopics(this.db, input, extract.retiredTopics, Number(contextJob.end_cursor));
         const deferred=this.deferredContextIds(job.conversationId);
-        const gap=this.db.prepare('SELECT seq,message_id FROM conversation_context_messages WHERE conversation_id=? AND seq<=? ORDER BY seq')
+        const gap=deferred.size>0&&this.db.prepare('SELECT seq,message_id FROM conversation_context_messages WHERE conversation_id=? AND seq<=? ORDER BY seq')
           .all(job.conversationId,Number(contextJob.end_cursor)).find(row=>deferred.has(String(row.message_id))&&!owned.has(String(row.message_id)));
         const completed=gap?Number(this.db.prepare('SELECT COALESCE(MAX(seq),0) AS seq FROM conversation_context_messages WHERE conversation_id=? AND seq<?')
           .get(job.conversationId,Number(gap.seq))!.seq):Number(contextJob.end_cursor);
-        this.db.prepare('UPDATE conversation_context_state SET cursor=?,completed_seq=?,revision=revision+1,summary=?,summary_correction_hash=? WHERE conversation_id=?')
-          .run(Number(contextJob.end_cursor),completed,extract.continuationSummary!,input.summaryCorrections?.hash??null,job.conversationId);
+        const nextRevision=Number(state.revision)+1;
+        const summary=modernCompression
+          ? renderContextSummary(extract.contextSummary!) : extract.continuationSummary!;
+        this.db.prepare('UPDATE conversation_context_state SET cursor=?,completed_seq=?,revision=?,summary=?,summary_correction_hash=? WHERE conversation_id=?')
+          .run(Number(contextJob.end_cursor),completed,nextRevision,summary,input.summaryCorrections?.hash??null,job.conversationId);
+        if(modernCompression) this.db.prepare('INSERT INTO context_summary_versions VALUES (?,?,?)')
+          .run(job.conversationId,nextRevision,JSON.stringify(extract.contextSummary));
       }
       this.db.prepare("UPDATE auto_memory_jobs SET status='done',completed_at=?,lease_token=NULL,lease_owner=NULL,lease_until=NULL WHERE id=?").run(timestamp(),jobId);
       if(job.pipeline==='materials') {
@@ -1281,6 +1492,25 @@ export class AutoMemoryStore {
       if(!contextJob&&extract.continuationSummary!==undefined) this.db.prepare(`UPDATE conversation_context_state SET summary=?
         WHERE conversation_id=? AND revision=0`).run(extract.continuationSummary,job.conversationId);
     });
+  }
+  topicArchiveStatus() {
+    const pending = this.db.prepare(`SELECT conversation_id AS conversationId, COUNT(*) AS count,
+      MIN(created_at) AS oldest FROM memory_topic_outbox WHERE topic_id IS NULL GROUP BY conversation_id`).all();
+    const legacyReview = this.db.prepare(`WITH unassigned AS (
+      SELECT j.conversation_id, j.id, cm.ordinal,
+        cm.ordinal - row_number() OVER (PARTITION BY j.id ORDER BY cm.ordinal) AS span
+      FROM auto_memory_jobs j JOIN auto_memory_context_job_messages cm ON cm.job_id=j.id
+      WHERE j.pipeline='compression' AND j.status='done'
+        AND NOT EXISTS (SELECT 1 FROM memory_v2_jobs v WHERE v.job_id=j.id)
+        AND NOT EXISTS (SELECT 1 FROM auto_memory_material_legacy_messages l WHERE l.message_id=cm.message_id)
+        AND NOT EXISTS (SELECT 1 FROM auto_memory_material_job_messages m WHERE m.message_id=cm.message_id
+          AND NOT EXISTS (SELECT 1 FROM memory_v2_jobs v WHERE v.job_id=m.job_id))
+    ) SELECT conversation_id AS conversationId, id AS jobId, MIN(ordinal) AS startOrdinal, MAX(ordinal) AS endOrdinal
+      FROM unassigned GROUP BY conversation_id,id,span ORDER BY conversation_id,id,startOrdinal`).all();
+    return { pending, legacyReview };
+  }
+  flushTopicArchive(conversationId: string): boolean {
+    return flushRetiredTopics(this.db, conversationId);
   }
   materialComponentDone(jobId:string,component:string): boolean {
     return this.completedMaterialComponents(jobId).some(row=>row.component===component);
@@ -1309,13 +1539,18 @@ export class AutoMemoryStore {
       const messageIds=new Set(done.flatMap(row=>parseFrozen<string[]>(row.message_ids_json)));
       const failures=this.db.prepare("SELECT component,error FROM auto_memory_component_results WHERE job_id=? AND status='failed'").all(jobId)
         .filter(row=>!keys.has(String(row.component)));
-      const complete=job.messageIds.every(id=>messageIds.has(id))&&input.profiles.every(profile=>keys.has('profile:'+profile.personId))
+      const complete=(input.memoryVersion===2 || job.messageIds.every(id=>messageIds.has(id)))
+        &&input.profiles.every(profile=>keys.has('profile:'+profile.personId))
         &&(!input.selfProfile?.pending.length||keys.has('self'))&&failures.length===0;
       if(!complete) {
         const error='资料组件未全部完成；成功组件已独立保存，失败来源与pending保留。'+failures.map(row=>` ${String(row.component)}: ${String(row.error)}`).join('');
         this.db.prepare("UPDATE auto_memory_jobs SET status='failed',error=?,lease_token=NULL,lease_owner=NULL,lease_until=NULL WHERE id=?").run(error,jobId);
         this.registerRecovery(jobId,Date.now());
       } else {
+        if (input.memoryVersion === 2 && job.messageIds.length) {
+          this.db.prepare(`INSERT INTO auto_memory_component_results VALUES (?,'coverage','done',NULL,?,?)`)
+            .run(jobId, timestamp(), JSON.stringify(job.messageIds));
+        }
         this.db.prepare("UPDATE auto_memory_jobs SET status='done',completed_at=?,lease_token=NULL,lease_owner=NULL,lease_until=NULL WHERE id=?").run(timestamp(),jobId);
         this.advanceMaterialCheckpoint(job.conversationId);
       }
@@ -1403,7 +1638,11 @@ export class AutoMemoryStore {
         .all(conversationId,authorization?.jobId??null,now,authorization?.jobId??null)) {
         let id:string|undefined;
         if(failure.pipeline==='compression') {
-          id=this.reserveContextBatch(conversationId,undefined,'compression',true)?.id;
+          const modern = this.hasMemoryV2(String(failure.root_job_id));
+          const original = this.db.prepare('SELECT end_cursor FROM auto_memory_context_jobs WHERE job_id=?').get(String(failure.root_job_id));
+          if (!original) throw new MemoryStatePersistenceError('缺少压缩任务的冻结边界。');
+          const recoveryEnd = Math.max(Number(original.end_cursor), Number(this.contextState(conversationId).cursor));
+          id=this.reserveContextBatch(conversationId, undefined, { pipeline:'compression', recovery:true, modern, now, recoveryEnd })?.id;
           if(!id) continue;
         } else {
           const original=this.job(this.db.prepare('SELECT * FROM auto_memory_jobs WHERE id=?').get(String(failure.root_job_id))!);
@@ -1413,6 +1652,7 @@ export class AutoMemoryStore {
           this.db.prepare(`INSERT INTO auto_memory_jobs(id,conversation_id,reason,status,start_seq,end_seq,created_at,pipeline)
             VALUES (?,?,'backfill','queued',?,?,?,'materials')`).run(id,conversationId,original.startSeq,original.endSeq,timestamp());
           this.db.prepare('INSERT INTO auto_memory_material_jobs VALUES (?)').run(id);
+          if (this.hasMemoryV2(original.id)) this.markMemoryV2(id);
           members.forEach((message,index)=>this.db.prepare('INSERT INTO auto_memory_material_job_messages VALUES (?,?,?)').run(id!,message.id,index));
           const captured=this.db.prepare('SELECT kind,pending_id FROM auto_memory_material_job_pending WHERE job_id=?').all(original.id);
           for(const pending of this.activeMaterialPending(conversationId).filter(item=>captured.some(old=>old.kind===item.kind&&old.pending_id===item.id))) {
@@ -1622,49 +1862,74 @@ export class AutoMemoryStore {
     return {state,canUseSummary,cursor,rows};
   }
   conversationContext(conversationId:string,beforeMessageId?:string): {
-    summary?:string; checkpoint:number; summaryCursor:number; summaryVersion:number;
+    summary?:string; contextSummary?:AutoMemoryTaskInput['previousContextSummary']; checkpoint:number; summaryCursor:number; summaryVersion:number;
     messages:AutoMemoryMessage[]; deferredRanges?:{startSeq:number;endSeq:number}[];
   } {
     return this.atomic(()=>{
       const {state,canUseSummary,cursor,rows}=this.activeContextRows(conversationId,beforeMessageId);
       const ranges=this.deferredRanges(conversationId);
+      const structure=canUseSummary?this.db.prepare('SELECT structure_json FROM context_summary_versions WHERE conversation_id=? AND revision=?')
+        .get(conversationId,Number(state.revision)):undefined;
       return {checkpoint:canUseSummary?Number(state.completed_seq):0,summaryCursor:cursor,summaryVersion:canUseSummary?Number(state.revision):0,
         ...(canUseSummary&&state.summary!=null?{summary:String(state.summary)}:{}),
+        ...(structure?{contextSummary:parseFrozen<NonNullable<AutoMemoryTaskInput['previousContextSummary']>>(String(structure.structure_json))!}:{}),
         messages:this.messages(rows.map(row=>String(row.message_id))),...(ranges.length?{deferredRanges:ranges}:{})};
     });
   }
-  private topic(row:Record<string,unknown>):TopicRecord {
-    const scope = this.db.prepare('SELECT start_ordinal,end_ordinal FROM memory_topic_scopes WHERE topic_id=?').get(String(row.id));
+  private topic(row:Record<string,unknown>, sourceRange:TopicRecord['sourceRange'], messageIds:string[]):TopicRecord {
     return {id:String(row.id),conversationId:String(row.conversation_id),jobId:String(row.job_id),summary:String(row.summary),version:Number(row.version),contentHash:String(row.content_hash),
       ...(row.created_at != null ? { createdAt: String(row.created_at) } : {}),
-      ...(scope ? { sourceRange: { startOrdinal: Number(scope.start_ordinal), endOrdinal: Number(scope.end_ordinal) } } : {}),
-      messageIds:this.db.prepare('SELECT message_id FROM memory_topic_messages WHERE topic_id=?').all(String(row.id)).map(r=>String(r.message_id))};
+      ...(sourceRange ? { sourceRange } : {}), messageIds};
   }
-  /** A range is coarse provenance, not evidence that every message supports the Topic. */
-  topicTouchesSources(topic: TopicRecord, messageIds: readonly string[]): boolean {
-    if (!messageIds.length) return false;
-    if (!topic.sourceRange) return topic.messageIds.some(id => messageIds.includes(id));
-    return Boolean(this.db.prepare(`SELECT 1 FROM (SELECT * FROM auto_memory_context_job_messages UNION ALL SELECT * FROM auto_memory_material_job_messages) jm
-      WHERE jm.job_id=? AND jm.ordinal BETWEEN ? AND ? AND jm.message_id IN (SELECT value FROM json_each(?)) LIMIT 1`)
-      .get(topic.jobId, topic.sourceRange.startOrdinal, topic.sourceRange.endOrdinal, JSON.stringify(messageIds)));
-  }
-  activeContextMessageIds(conversationId: string, beforeMessageId?: string): string[] {
-    return this.atomic(() => this.activeContextRows(conversationId, beforeMessageId).rows.map(row => String(row.message_id)));
-  }
-  topicInActiveContext(topic: Pick<TopicRecord, 'jobId' | 'sourceRange' | 'messageIds'>, activeMessageIds: ReadonlySet<string>): boolean {
-    if (!activeMessageIds.size) return false;
-    if (!topic.sourceRange) {
-      return topic.messageIds.length > 0 && topic.messageIds.every(id => activeMessageIds.has(id));
+  private topicEvidence(conversationId:string, ids:readonly string[], beforeMessageId?:string) {
+    const byTopic = new Map<string, { range?:TopicRecord['sourceRange']; exactEvidence:string[]; contextIds:string[]; visible:boolean }>();
+    if (!ids.length) return byTopic;
+    // Restrict joins to the small FTS shortlist before expanding any legacy ranges.
+    const sourceRows = this.db.prepare(`WITH candidates AS MATERIALIZED (
+        SELECT t.id,t.conversation_id,t.job_id,s.start_ordinal,s.end_ordinal
+        FROM json_each(?) requested CROSS JOIN memory_topics t ON requested.value=t.id
+        LEFT JOIN memory_topic_scopes s ON s.topic_id=t.id
+        WHERE t.conversation_id=?
+      ), members AS (
+        SELECT c.id AS topic_id,tm.message_id,'exact' AS source_kind FROM candidates c
+          CROSS JOIN memory_topic_messages tm ON tm.topic_id=c.id
+        UNION ALL
+        SELECT c.id AS topic_id,jm.message_id,'range' AS source_kind FROM candidates c
+          CROSS JOIN auto_memory_context_job_messages jm ON jm.job_id=c.job_id AND jm.ordinal BETWEEN c.start_ordinal AND c.end_ordinal
+        UNION ALL
+        SELECT c.id AS topic_id,jm.message_id,'range' AS source_kind FROM candidates c
+          CROSS JOIN auto_memory_material_job_messages jm ON jm.job_id=c.job_id AND jm.ordinal BETWEEN c.start_ordinal AND c.end_ordinal
+      )
+      SELECT c.id AS topic_id,c.start_ordinal,c.end_ordinal,m.message_id,m.source_kind,visible.seq AS visible_seq,
+        (SELECT boundary.seq FROM conversation_context_messages boundary
+          WHERE boundary.conversation_id=c.conversation_id AND boundary.message_id=?) AS boundary_seq
+      FROM candidates c LEFT JOIN members m ON m.topic_id=c.id
+      LEFT JOIN conversation_context_messages visible ON visible.conversation_id=c.conversation_id AND visible.message_id=m.message_id
+      ORDER BY c.id,m.source_kind,m.message_id`)
+      .all(JSON.stringify(ids),conversationId,beforeMessageId??null);
+    for (const row of sourceRows) {
+      const id = String(row.topic_id);
+      let source = byTopic.get(id);
+      if (!source) {
+        source = { exactEvidence:[], contextIds:[], visible:true };
+        if (row.start_ordinal != null) source.range = {startOrdinal:Number(row.start_ordinal),endOrdinal:Number(row.end_ordinal)};
+        byTopic.set(id,source);
+      }
+      if (row.message_id == null) continue;
+      if (row.source_kind === 'exact') source.exactEvidence.push(String(row.message_id));
+      source.contextIds.push(String(row.message_id));
+      if (beforeMessageId && (row.boundary_seq == null || row.visible_seq == null || Number(row.visible_seq) >= Number(row.boundary_seq))) {
+        source.visible = false;
+      }
     }
-    const rows = this.db.prepare(`SELECT jm.message_id FROM (
-      SELECT job_id, message_id, ordinal FROM auto_memory_context_job_messages
-      UNION ALL
-      SELECT job_id, message_id, ordinal FROM auto_memory_material_job_messages
-    ) jm WHERE jm.job_id=? AND jm.ordinal BETWEEN ? AND ?`)
-      .all(topic.jobId, topic.sourceRange.startOrdinal, topic.sourceRange.endOrdinal);
-    return rows.length > 0 && rows.every(row => activeMessageIds.has(String(row.message_id)));
+    return byTopic;
   }
-  searchTopics(conversationId: string, query: { text: string; limit?: number; excludeActiveContextMessageIds?: readonly string[] }):
+  topicSources(conversationId: string, topicId: string, beforeMessageId: string): string[] {
+    if (!beforeMessageId) return [];
+    const source = this.topicEvidence(conversationId,[topicId],beforeMessageId).get(topicId);
+    return source?.visible ? source.contextIds : [];
+  }
+  searchTopics(conversationId: string, query: { text: string; limit?: number; excludeActiveContextMessageIds?: readonly string[]; beforeMessageId?: string }):
     { status: 'ready'; topics: (TopicRecord & { score: number })[] } {
     const limit = query.limit ?? 5;
     if (typeof query.text !== 'string' || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('Topic查询参数无效。');
@@ -1680,11 +1945,15 @@ export class AutoMemoryStore {
     const rawCandidates = this.db.prepare(`SELECT t.*,bm25(memory_topic_fts) AS lexical_score
       FROM memory_topic_fts JOIN memory_topics t ON t.id=memory_topic_fts.topic_id
       WHERE t.conversation_id=? AND memory_topic_fts MATCH ?
-      ORDER BY lexical_score,t.id LIMIT ?`).all(conversationId, match, candidateLimit)
-      .map(row => ({ ...this.topic(row), score: -Number(row.lexical_score) }));
-    const candidates = activeSet
-      ? rawCandidates.filter(topic => !this.topicInActiveContext(topic, activeSet))
-      : rawCandidates;
+      ORDER BY lexical_score,t.id LIMIT ?`).all(conversationId, match, candidateLimit);
+    const sources = this.topicEvidence(conversationId,rawCandidates.map(row=>String(row.id)),query.beforeMessageId);
+    const candidates:(TopicRecord & {score:number})[]=[];
+    for (const row of rawCandidates) {
+      const source = sources.get(String(row.id));
+      if (!source?.visible || (query.beforeMessageId && !source.contextIds.length)) continue;
+      if (activeSet && source.contextIds.length && source.contextIds.every(id=>activeSet.has(id))) continue;
+      candidates.push({...this.topic(row,source.range,source.exactEvidence),score:-Number(row.lexical_score)});
+    }
     if (!candidates.length) return { status: 'ready', topics: [] };
     const topicCount = words.length >= 5
       ? Number(this.db.prepare('SELECT COUNT(*) AS count FROM memory_topics WHERE conversation_id=?').get(conversationId)?.count ?? 0)
@@ -1697,6 +1966,7 @@ export class AutoMemoryStore {
       if (words.length >= 5 && topicCount >= 4 && matched < 2 && topic.score < 1.0) return false;
       return true;
     }).slice(0, limit);
+    if (query.beforeMessageId) return { status: 'ready', topics: lexical };
     const topics = lexical.map(topic => {
       if (topic.sourceRange) return { ...topic, facts: [] };
       const facts = this.db.prepare(`SELECT DISTINCT f.id,f.person_id,f.content,f.source_type FROM person_fragments f

@@ -16,6 +16,7 @@ function main(): void {
     const recoveryJob=action==='recover'?store.autoMemory.recover(id!,reason!):undefined;
     const retired = action === 'retire-count' ? store.autoMemory.retireLegacyCountJobs(id!, reason!) : undefined;
     console.log(JSON.stringify({ jobs: store.autoMemory.listJobs(),
+      ...(action === 'status' ? { topicArchive: store.autoMemory.topicArchiveStatus() } : {}),
       ...(recoveryJob?{queued:recoveryJob,note:'已授权一次独立恢复；原失败现场保留，自动恢复预算不重置。'}:{}),
       ...(action === 'retry' ? { queued: id, note: '已重新排队；启用后台记忆的服务巡检或下次启动时执行。' } : {}),
       ...(action === 'defer' ? { deferred: id, note: '已搁置，未标为完成；原文、输入与进度保留。启用后台整理时，后续队列可产生模型费用。' } : {}),
