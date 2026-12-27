@@ -212,6 +212,16 @@ test('父投递未完成时仍可引用自身已确认送达的分段', async t 
     assert.equal(part.text,'已确认送达的第一段');
     assert.equal(part.segmentIndex,0);
     assert.equal(store.quotedMessage(conversation,'partial-index',true).text,'已确认送达的第一段');
+    const visibleParts = ['第一条讨论数据库','第二条讨论备份'];
+    const visibleRun=store.beginRun(conversation,'现在发两条结论','test','fixture',[],{
+      eventId:'visible-question', senderId:'a', modelInputText:'现在发两条结论',
+    });
+    const answer=store.completeRun(visibleRun.id,visibleParts.join(''));
+    store.prepareDeliveryParts(conversation,answer.deliveryId,visibleParts);
+    for (const index of [0,1]) {
+      store.beginDeliveryPart(conversation,answer.deliveryId,index,'active');
+      store.ackDeliveryPart(conversation,answer.deliveryId,index,'sent','visible-out-'+index);
+    }
   } finally { store.close(); }
   assert.equal(await harness.handle(f.message('partial-quote', '只引用已送达片段', 'b', { quote: {
     messageId:'partial-out-0',referenceIndex:'partial-index',
@@ -225,6 +235,12 @@ test('父投递未完成时仍可引用自身已确认送达的分段', async t 
   const quotePayload=JSON.stringify(currentTurnInput(f.requests.at(-1)).currentMessage.quotedMessage);
   assert.equal(quotePayload.includes('A说B以前用的免费插件，花了八个小时才写了几行代码。'),false);
   assert.equal(quotePayload.includes('未确认送达的后续段'),false);
+  assert.equal(await harness.handle(f.message('quote-visible','转述刚才引用的那一段','b',{
+    quote:{messageId:'visible-out-1'},
+  })),'sent');
+  const inWindow=currentTurnInput(f.requests.at(-1)).currentMessage.quotedMessage.references[0];
+  assert.equal(inWindow.segmentIndex,1);
+  assert.equal(inWindow.text,'第二条讨论备份');
 });
 
 test('压缩后明确引用只补一份有界原文，重复目标保留单一分段定位', async t => {

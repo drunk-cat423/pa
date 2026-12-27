@@ -11,7 +11,6 @@ const evidenceKey=(value:ProfileSubjectEvidence):string=>JSON.stringify([value.m
 const unique = (values: ProfileSubjectEvidence[]): ProfileSubjectEvidence[] => [...new Map(values.map(value => [evidenceKey(value), value])).values()];
 function invalid(): never { throw new Error('人物画像更新缺少有效的对象依据或已授权更新来源。'); }
 
-/** An unchanged inference or wording-only rewrite keeps one exact baseline fact and all its evidence. */
 export function inheritsBaselineInference(fact: ProfileFact, update: ProfileFactUpdate | undefined,
   baseline: PersonProfile): boolean {
   if (fact.sourceType !== 'inference' || !Array.isArray(fact.messageIds)) return false;

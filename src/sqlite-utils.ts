@@ -131,6 +131,16 @@ export function withReadOnlyDatabase<T>(
   }
 }
 
+export function inReadSnapshot<T>(db: DatabaseSync, read: () => T): T {
+  if (db.isTransaction) return read();
+  db.exec('BEGIN DEFERRED');
+  try {
+    return read();
+  } finally {
+    db.exec('ROLLBACK');
+  }
+}
+
 /** Execute `operation` inside an immediate SQLite transaction with safe rollback on error. */
 export function inImmediateTransaction<T>(db: DatabaseSync, operation: () => T): T {
   db.exec('BEGIN IMMEDIATE');

@@ -137,14 +137,13 @@ export function selectCompressionBoundary(messages: readonly BoundaryMessage[], 
 
   const positions = new Map(messages.map((message,index) => [message.id,index]));
   let cut = messages.length;
-  let parent = cut;
+  let earliestQuestionForRetainedAnswers = cut;
   let estimate = 0;
-  // An answer may arrive after another user's question. Never cut through either pair.
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index]!;
     estimate += message.textLength + 96;
-    if (message.replyToMessageId) parent = Math.min(parent, positions.get(message.replyToMessageId) ?? index);
-    if (message.role !== 'user' || index > parent) continue;
+    if (message.replyToMessageId) earliestQuestionForRetainedAnswers = Math.min(earliestQuestionForRetainedAnswers, positions.get(message.replyToMessageId) ?? index);
+    if (message.role !== 'user' || index > earliestQuestionForRetainedAnswers) continue;
     if (cut < messages.length && estimate > CONTEXT_COMPACTION_LIMITS.recentEstimatedTokens) break;
     cut = index;
     if (index <= earliest) break;

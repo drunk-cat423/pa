@@ -381,7 +381,7 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
                 content.push(loaded.content);
               }
             };
-            const quoteContext = buildCurrentQuote(references, new Set(snapshot.messages.map(message=>message.id)),
+            const quoteContext = buildCurrentQuote(references, new Map(snapshot.messages.map(message=>[message.id,message.text])),
               ref => persist(() => openedStore.referencedMessage(conversation.id, ref.messageId, ingestSeq, ref.segmentIndex, ref.pageId)),
               currentImages.filter(image => image.quoted), Boolean(inputExternal?.quote?.truncated));
             modelInput = '[本轮明确输入]\n'

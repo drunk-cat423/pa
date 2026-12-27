@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ProfileFact } from './auto-memory-types.js';
+import { inReadSnapshot } from './sqlite-utils.js';
 
 type ProfileRevision = { facts: ProfileFact[]; sources: string[][] };
 type Manifest = { objects: number[]; checksum: string };
@@ -56,7 +57,7 @@ function readRevision(db: DatabaseSync, personId: string, revision: number): (Pr
 
 export function readProfileRevision(db: DatabaseSync, personId: string, revision: number): ProfileRevision | undefined {
   if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('画像版本号无效。');
-  const value=readRevision(db,personId,revision);
+  const value = inReadSnapshot(db, () => readRevision(db,personId,revision));
   return value && {facts:value.facts,sources:value.sources};
 }
 

@@ -3,7 +3,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { MemoryError, type PrimaryPerson } from './memory-types.js';
 import type { AutoMemoryJob, AutoMemoryMessage, AutoMemoryPipeline, AutoMemoryReason, AutoMemoryTaskInput, MaterialBackfillBatch, MaterialBackfillLimits, MaterialBackfillPlan, MaterialBackfillRun, PersonProfile, PersonProfilePending, ProfileFact, ProfileObservation, ProfileObservationOperation, TopicRecord, ValidatedExtract } from './auto-memory-types.js';
 import { SelfProfileStore } from './self-profile-store.js';
-import { archiveProfileRevision } from './profile-history.js';
+import { archiveProfileRevision, readProfileRevision } from './profile-history.js';
+import { inReadSnapshot } from './sqlite-utils.js';
 import { flushRetiredTopics, stageRetiredTopics } from './memory-topic-archive.js';
 import { memoryWords, rawMemoryWords, STOP_WORDS } from './memory-text.js';
 import { assertProfileCapacity, PERSON_PROFILE_OBSERVATION_LIMITS, PROFILE_OBSERVATION_SCENE_GAP_MS, profileCapacity } from './profile-limits.js';
@@ -157,10 +158,23 @@ export class AutoMemoryStore {
           this.db.prepare('UPDATE person_profile_pending SET person_id=? WHERE person_id=? AND archived_revision IS NULL').run(next,previous);
           this.db.prepare('UPDATE person_fragments SET person_id=? WHERE person_id=?').run(next,previous);
           const old=this.profile(previous); const target=this.profile(next);
-          const transferable=old.facts.filter(f=>!target.facts.some(current=>sameFact(current,f)));
-          if (transferable.length) {
-            this.writeProfile({...target,facts:[...target.facts,...transferable]},null);
-            archiveProfileRevision(this.db,target.personId,target.baseVersion);
+          const original = readProfileRevision(this.db,previous,old.baseVersion);
+          if (old.facts.length && original) {
+            const prior = readProfileRevision(this.db,next,target.baseVersion);
+            const merged = mergeProfileFacts([...target.facts,...old.facts]);
+            const links = old.facts.map(fact=>{
+              const source = original.facts.findIndex(value=>sameFact(value,fact));
+              const destination = merged.findIndex(value=>sameFactContent(value,fact));
+              const existing = prior?.facts.findIndex(value=>sameFactContent(value,fact)) ?? -1;
+              const known = new Set(prior?.sources[existing] ?? []);
+              return {destination, ids:original.sources[source]!.filter(id=>!known.has(id))};
+            });
+            if (links.some(link=>link.ids.length) || old.facts.some(f=>!target.facts.some(current=>sameFact(current,f)))) {
+              this.writeProfile({...target,facts:merged},null);
+              const add = this.db.prepare('INSERT OR IGNORE INTO person_profile_revision_sources VALUES (?,?,?,?)');
+              for (const link of links) for (const source of link.ids) add.run(next,target.baseVersion+1,link.destination,source);
+              archiveProfileRevision(this.db,target.personId,target.baseVersion);
+            }
           }
         }
       }
@@ -805,10 +819,12 @@ export class AutoMemoryStore {
     });
   }
   profile(personId:string): PersonProfile {
-    const person=this.db.prepare('SELECT revision FROM persons WHERE id=?').get(personId);
-    if(!person) throw new Error('人物不存在。');
-    const baseVersion=Number(person.revision); const row=this.db.prepare('SELECT facts_json FROM person_profile_revisions WHERE person_id=? AND revision=?').get(personId,baseVersion);
-    const facts=row?parse<ProfileFact[]>(row.facts_json):[];
+    const person = this.db.prepare(`SELECT p.revision,r.facts_json FROM persons p
+      LEFT JOIN person_profile_revisions r ON r.person_id=p.id AND r.revision=p.revision WHERE p.id=?`).get(personId);
+    if (!person) throw new Error('人物不存在。');
+    const baseVersion = Number(person.revision);
+    const facts = person.facts_json == null ? [] : parseFrozen<ProfileFact[]>(person.facts_json);
+    if (!Array.isArray(facts) || (baseVersion>0 && person.facts_json==null)) throw new MemoryStatePersistenceError('当前人物画像快照不完整。');
     const at=timestamp();
     const pending = this.pendingTableReady()
       ? this.db.prepare("SELECT id,content,source_message_id,source_type,subject_json FROM person_profile_pending WHERE person_id=? AND archived_revision IS NULL AND purpose='profile' ORDER BY rowid").all(personId)
@@ -817,8 +833,10 @@ export class AutoMemoryStore {
     return {personId,baseVersion,facts:facts.filter(f=>!f.expiresAt||f.expiresAt>at),pending};
   }
   profileForActors(currentActorId:string,mentionedActorIds:readonly string[]=[]): PersonProfile[] {
-    const people=new Set([currentActorId,...mentionedActorIds].map(id=>this.personForActor(id)).filter((id):id is string=>id!==undefined));
-    return [...people].map(id=>this.profile(id));
+    return inReadSnapshot(this.db, () => {
+      const people=new Set([currentActorId,...mentionedActorIds].map(id=>this.personForActor(id)).filter((id):id is string=>id!==undefined));
+      return [...people].map(id=>this.profile(id));
+    });
   }
   private profileObservationSnapshot(personId: string): ProfileObservation[] {
     const now = timestamp();
@@ -868,6 +886,9 @@ export class AutoMemoryStore {
     return file ? String(file) : undefined;
   }
   taskInput(job:AutoMemoryJob): AutoMemoryTaskInput {
+    return this.db.isTransaction ? this.captureTaskInput(job) : this.atomic(()=>this.captureTaskInput(job));
+  }
+  private captureTaskInput(job:AutoMemoryJob): AutoMemoryTaskInput {
     if(!job.leaseToken) throw new Error('整理任务尚未领取。');
     const row=this.active(job.id,job.leaseToken);
     if(row.input_json!==null) {
@@ -1860,9 +1881,8 @@ export class AutoMemoryStore {
       ...(row.created_at != null ? { createdAt: String(row.created_at) } : {}),
       ...(sourceRange ? { sourceRange } : {}), messageIds};
   }
-  /** Scope ranges describe a discussion, not per-message proof of its conclusions. */
   private topicEvidence(conversationId:string, ids:readonly string[], beforeMessageId?:string) {
-    const byTopic = new Map<string, { range?:TopicRecord['sourceRange']; exact:string[]; members:string[]; visible:boolean }>();
+    const byTopic = new Map<string, { range?:TopicRecord['sourceRange']; exactEvidence:string[]; contextIds:string[]; visible:boolean }>();
     if (!ids.length) return byTopic;
     // Restrict joins to the small FTS shortlist before expanding any legacy ranges.
     const sourceRows = this.db.prepare(`WITH candidates AS MATERIALIZED (
@@ -1891,13 +1911,13 @@ export class AutoMemoryStore {
       const id = String(row.topic_id);
       let source = byTopic.get(id);
       if (!source) {
-        source = { exact:[], members:[], visible:true };
+        source = { exactEvidence:[], contextIds:[], visible:true };
         if (row.start_ordinal != null) source.range = {startOrdinal:Number(row.start_ordinal),endOrdinal:Number(row.end_ordinal)};
         byTopic.set(id,source);
       }
       if (row.message_id == null) continue;
-      if (row.source_kind === 'exact') source.exact.push(String(row.message_id));
-      source.members.push(String(row.message_id));
+      if (row.source_kind === 'exact') source.exactEvidence.push(String(row.message_id));
+      source.contextIds.push(String(row.message_id));
       if (beforeMessageId && (row.boundary_seq == null || row.visible_seq == null || Number(row.visible_seq) >= Number(row.boundary_seq))) {
         source.visible = false;
       }
@@ -1907,7 +1927,7 @@ export class AutoMemoryStore {
   topicSources(conversationId: string, topicId: string, beforeMessageId: string): string[] {
     if (!beforeMessageId) return [];
     const source = this.topicEvidence(conversationId,[topicId],beforeMessageId).get(topicId);
-    return source?.visible ? source.members : [];
+    return source?.visible ? source.contextIds : [];
   }
   searchTopics(conversationId: string, query: { text: string; limit?: number; excludeActiveContextMessageIds?: readonly string[]; beforeMessageId?: string }):
     { status: 'ready'; topics: (TopicRecord & { score: number })[] } {
@@ -1930,9 +1950,9 @@ export class AutoMemoryStore {
     const candidates:(TopicRecord & {score:number})[]=[];
     for (const row of rawCandidates) {
       const source = sources.get(String(row.id));
-      if (!source?.visible || (query.beforeMessageId && !source.members.length)) continue;
-      if (activeSet && source.members.length && source.members.every(id=>activeSet.has(id))) continue;
-      candidates.push({...this.topic(row,source.range,source.exact),score:-Number(row.lexical_score)});
+      if (!source?.visible || (query.beforeMessageId && !source.contextIds.length)) continue;
+      if (activeSet && source.contextIds.length && source.contextIds.every(id=>activeSet.has(id))) continue;
+      candidates.push({...this.topic(row,source.range,source.exactEvidence),score:-Number(row.lexical_score)});
     }
     if (!candidates.length) return { status: 'ready', topics: [] };
     const topicCount = words.length >= 5

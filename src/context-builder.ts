@@ -12,7 +12,7 @@ type VerifiedReference = Extract<ContextReference, {kind:'message'}>;
 
 export function buildCurrentQuote(
   references: readonly ContextReference[],
-  visible: ReadonlySet<string>,
+  visible: ReadonlyMap<string,string>,
   sourceOf: (ref: VerifiedReference) => ReturnType<ConversationStore['referencedMessage']>,
   images: readonly MessageImage[],
   truncated: boolean,
@@ -32,7 +32,9 @@ export function buildCurrentQuote(
       ...messagePeople(source), ...(source.senderId ? {senderId:source.senderId} : {}),
       ...(source.sentAt ? {sentAt:formatBeijingTime(source.sentAt)} : {}),
       ...(reference.segmentIndex === undefined ? {} : {segmentIndex:reference.segmentIndex})};
-    if (visible.has(reference.messageId)) return link;
+    const inContext = visible.get(reference.messageId);
+    if (inContext !== undefined && (source.text === inContext
+      || (reference.segmentIndex === undefined && reference.pageId === undefined))) return link;
     const text = Array.from(source.text.slice(0,4_000)).slice(0,Math.min(remaining,2_000)).join('');
     remaining -= [...text].length;
     return {...link, text, truncated: text.length < source.text.length,

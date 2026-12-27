@@ -8,7 +8,7 @@ import {
   readSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { isRegularNonSymlinkFile, safeCount, safeJsonParse, tableColumns, tableExists, withReadOnlyDatabase as withReadOnlyDb } from './sqlite-utils.js';
+import { inReadSnapshot, isRegularNonSymlinkFile, safeCount, safeJsonParse, tableColumns, tableExists, withReadOnlyDatabase as withReadOnlyDb } from './sqlite-utils.js';
 
 const MAX_TOPIC_LIMIT = 100;
 const MAX_RESEARCH_LIMIT = 100;
@@ -191,7 +191,7 @@ export function getProfiles(dataDir: string): ProfilesResult {
   };
 
   return (
-    withReadOnlyDb(paPath, db => {
+    withReadOnlyDb(paPath, db => inReadSnapshot(db, () => {
       const selfProfile: ProfilesResult['selfProfile'] = {
         content: '',
         version: 0,
@@ -366,7 +366,7 @@ export function getProfiles(dataDir: string): ProfilesResult {
       }
 
       return { selfProfile, personProfiles };
-    }) ?? empty
+    })) ?? empty
   );
 }
 
