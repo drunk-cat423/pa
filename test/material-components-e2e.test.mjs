@@ -27,26 +27,26 @@ function fixture(t) {
     }});workers.push(worker);worker.start();try{await worker.wait(undefined,5000,'materials');}finally{await worker.close();}} };
 }
 
-test('单人物简化提案接受自然表达，无关字段不拖垮Topic；失败画像跨重启只补自身',async t=>{
+test('资料批次仅整理人物，失败画像跨重启只补自身，全部成功才记覆盖',async t=>{
   const f=fixture(t),alice=f.add('alice','我觉得回答简短一点比较好；我也喜欢阅读'),bob=f.add('bob','我喜欢咖啡');
   f.store.autoMemory.addProfilePending('alice',alice,'我觉得回答简短一点比较好','self');
   f.store.autoMemory.addProfilePending('alice',alice,'我也喜欢阅读','self');
   const root=f.reserve(),calls=[];
   await f.run(async(input,payload,wire)=>{
     calls.push(input.mode==='profiles'?input.profiles[0].personId:input.mode);
-    if(input.mode==='messages')return {topics:[{summary:'讨论偏好和交流方式',summaryExtra:'无关说明'}],profiles:[]};
     assert.equal(input.mode,'profiles');assert.equal(input.profiles.length,1);
     assert.doesNotMatch(wire.systemPrompt,/factIndex:|baselineFactIndexes:/);
     if(input.profiles[0].personId==='bob')return {changes:[{content:'喜欢咖啡',evidenceType:'self',sources:['m999999']}]};
     const source=payload.pending.find(pending=>pending.content==='我觉得回答简短一点比较好');
     return {changes:[{content:'喜欢简短回答',evidenceType:'self',sources:[source.id],explanation:'额外注释'}],discardPending:[],summaryExtra:'不影响保存'};
   });
-  assert.ok(calls.includes('messages'));assert.ok(calls.includes('alice'));assert.ok(calls.includes('bob'));
+  assert.deepEqual(calls.sort(), ['alice','bob']);
   assert.equal(f.store.autoMemory.profile('alice').facts[0].content,'喜欢简短回答');
   assert.deepEqual(f.store.autoMemory.profile('alice').pending.map(item=>item.content),['我也喜欢阅读'],
     'handling one pending must not archive another suggestion from the same original message');
   assert.deepEqual(f.store.autoMemory.profile('bob').facts,[]);
-  assert.equal(f.inspect(db=>db.prepare('SELECT COUNT(*) n FROM memory_topics').get().n),1);
+  assert.equal(f.inspect(db=>db.prepare('SELECT COUNT(*) n FROM memory_topics').get().n),0);
+  assert.equal(f.inspect(db=>db.prepare("SELECT COUNT(*) n FROM auto_memory_component_results WHERE component='coverage'").get().n),0);
   assert.equal(f.store.autoMemory.listJobs().find(job=>job.id===root.id).status,'failed','partial results must not masquerade as a complete batch');
   const version=f.store.autoMemory.profile('alice').baseVersion,due=f.store.autoMemory.recoveryInfo(root.id).dueAt;
   f.restart();f.store.autoMemory.reserveRecoveryJobs(f.room.id,due+1);
@@ -59,7 +59,9 @@ test('单人物简化提案接受自然表达，无关字段不拖垮Topic；失
   });
   assert.deepEqual(repeated,['bob']);assert.equal(f.store.autoMemory.profile('alice').baseVersion,version);
   assert.equal(f.store.autoMemory.profile('bob').facts[0].content,'喜欢咖啡');
-  assert.equal(f.inspect(db=>db.prepare('SELECT COUNT(*) n FROM memory_topics').get().n),1);
+  assert.equal(f.inspect(db=>db.prepare('SELECT COUNT(*) n FROM memory_topics').get().n),0);
+  const coverage = f.inspect(db=>db.prepare("SELECT message_ids_json FROM auto_memory_component_results WHERE component='coverage'").all());
+  assert.deepEqual(coverage.map(row=>JSON.parse(row.message_ids_json)), [[alice,bob]]);
   assert.equal(f.inspect(db=>db.prepare('SELECT COUNT(*) n FROM messages').get().n),2);
   assert.deepEqual(f.inspect(db=>db.prepare('PRAGMA foreign_key_check').all()),[]);
 });

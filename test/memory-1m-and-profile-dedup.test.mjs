@@ -11,7 +11,7 @@ import { contextCalibrationKey, contextFootprint, ContextTokenEstimator } from '
 import { prepareMemoryExtraction, parseMemoryResponse } from '../dist/memory-provider.js';
 import { prepareMemoryWireExtraction } from '../dist/memory-wire.js';
 import { ConversationStore } from '../dist/store.js';
-import { emptyExtraction } from './fixtures/memory-output.mjs';
+import { emptyExtraction, legacyMaterialReservation } from './fixtures/memory-output.mjs';
 
 function makeStoreFixture(t, roomType = 'group') {
   const dir = mkdtempSync(join(tmpdir(), 'pa-pr3-memory-'));
@@ -270,6 +270,7 @@ test('1M 64KB记忆注入预算、活跃历史Topic去重与searchTopics噪声�
       store.autoMemory.reserveMaterialsIfDue(convId, t, { minMessages: 1 });
       const j = store.autoMemory.reserveMaterialsIfDue(convId, t + 600_001, { minMessages: 1 });
       assert.ok(j);
+      legacyMaterialReservation(store, j);
       const claimed = store.autoMemory.claimNext(convId, { owner: 'seed', leaseMs: 60000, pipeline: 'materials' });
       const input = store.autoMemory.taskInput(claimed);
       const facts = Array.from({ length: 30 }, (_, i) => ({

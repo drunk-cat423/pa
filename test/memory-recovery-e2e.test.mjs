@@ -8,7 +8,7 @@ import test from 'node:test';
 import { ConversationStore } from '../dist/store.js';
 import { BackgroundMemory } from '../dist/auto-memory.js';
 import { AutoMemoryStore } from '../dist/auto-memory-store.js';
-import { emptyExtraction } from './fixtures/memory-output.mjs';
+import { emptyExtraction, legacyMaterialReservation } from './fixtures/memory-output.mjs';
 import { parseMemoryResponse } from '../dist/memory-provider.js';
 
 function fixture(t) {
@@ -141,6 +141,65 @@ test('资料失败退出队列，重启后按原时间补旧事实且不能覆�
   assert.deepEqual(f.inspect(db=>db.prepare('PRAGMA foreign_key_check').all()),[]);
 });
 
+test('话题归档中断保留摘要与原始依据，重启只补本地索引且不重提旧批次', async t => {
+  const f = fixture(t);
+  const prior = f.inbound(f.a, '旧资料已处理过花园的安排');
+  legacyMaterialReservation(f.store, f.reserve(f.a));
+  const old = f.claim(f.a, 'materials');
+  const oldInput = f.store.autoMemory.taskInput(old);
+  assert.equal(oldInput.memoryVersion, undefined);
+  f.store.autoMemory.commit(old.id, old.leaseToken, emptyExtraction(oldInput));
+
+  const source = f.inbound(f.a, '苏州行程定在周六出发');
+  const mem = f.store.autoMemory;
+  mem.reserveCompressionBatch(f.a.id);
+  const first = f.claim(f.a, 'compression');
+  const { processedRanges } = emptyExtraction(mem.taskInput(first));
+  const proposal = {
+    processedRanges, topics: [], fragments: [], profiles: [], ignoredMessageIds: [],
+    contextSummary: { overview: '刚确定出发日期', items: [{kind:'decision',text:'周六出发',messageIds:[source]}] },
+    retiredTopics: [{summary:'旧花园安排',messageIds:[prior]}],
+  };
+  mem.commit(first.id, first.leaseToken, proposal);
+  assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_topic_outbox').get().n, 0);
+  const end = f.inbound(f.a, '苏州行程已经结束');
+  const cursor = mem.conversationContext(f.a.id).summaryCursor;
+  mem.reserveCompressionBatch(f.a.id);
+  const second = f.claim(f.a, 'compression');
+  const input = mem.taskInput(second);
+  assert.deepEqual(input.previousContextSummary.items[0].messageIds, [source]);
+  const output = { ...proposal, processedRanges:emptyExtraction(input).processedRanges,
+    contextSummary: {overview:'暂无未完事项',items:[]},
+    retiredTopics: [{summary:'苏州行程周六出发，已经结束',messageIds:[source,end]}] };
+  f.store.db.exec(`CREATE TEMP TRIGGER block_stage BEFORE INSERT ON memory_topic_outbox
+    BEGIN SELECT RAISE(ABORT,'stage failed'); END`);
+  assert.throws(() => mem.commit(second.id, second.leaseToken, output), /stage failed/);
+  assert.equal(mem.conversationContext(f.a.id).summaryCursor, cursor);
+  f.store.db.exec('DROP TRIGGER block_stage');
+  mem.commit(second.id, second.leaseToken, output);
+  const committed = mem.conversationContext(f.a.id);
+  assert.ok(committed.summaryCursor > cursor);
+  assert.equal(mem.searchTopics(f.a.id, {text:'苏州行程'}).topics.length, 0);
+
+  f.restart();
+  f.store.db.exec(`CREATE TEMP TRIGGER block_source BEFORE INSERT ON memory_topic_messages
+    BEGIN SELECT RAISE(ABORT,'source failed'); END`);
+  assert.throws(() => f.store.autoMemory.flushTopicArchive(f.a.id), /归档/);
+  assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_topics').get().n, 0);
+  assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_topic_outbox WHERE topic_id IS NULL').get().n, 1);
+  f.restart();
+  let calls = 0;
+  await f.run(f.a, 'compression', async () => { calls++; throw new Error('unexpected model call'); });
+  f.store.autoMemory.flushTopicArchive(f.a.id);
+  assert.equal(calls, 0);
+  assert.equal(f.store.autoMemory.conversationContext(f.a.id).summaryCursor, committed.summaryCursor);
+  const topics = f.store.autoMemory.searchTopics(f.a.id, {text:'苏州行程'}).topics;
+  assert.equal(topics.length, 1);
+  assert.deepEqual(new Set(topics[0].messageIds), new Set([source,end]));
+  assert.equal(f.store.autoMemory.searchTopics(f.b.id, {text:'苏州行程'}).topics.length, 0);
+  assert.deepEqual(f.inspect(db => db.prepare('PRAGMA foreign_key_check').all()), []);
+});
+
 test('压缩失败保留旧摘要和水位，新快照按可见顺序覆盖失败原文及后续消息',async t=>{
   const f=fixture(t);f.inbound(f.a,'最初的话题');f.store.autoMemory.reserveCompressionBatch(f.a.id);
   await f.run(f.a,'compression',async input=>emptyExtraction(input,'第一次成功摘要'));
@@ -200,7 +259,7 @@ test('重复失败的恢复次数与退避跨重启保留，耗尽不堵新资�
   await f.run(f.a,'materials',async input=>emptyExtraction(input));
   assert.equal(f.store.autoMemory.status(f.a.id,'materials').completed,1);
   assert.equal(f.store.autoMemory.materialSchedule(f.a.id).completedSeq,0);
-  assert.equal(calls,2);assert.equal(f.inspect(db=>db.prepare('SELECT COUNT(*) n FROM messages').get().n),2);
+  assert.equal(calls,1,'一次失败仅来自人物整理，不再有话题调用');assert.equal(f.inspect(db=>db.prepare('SELECT COUNT(*) n FROM messages').get().n),2);
   const authorized=f.store.autoMemory.recover(latest.id,'explicit offline recovery');
   const manual=f.claim(f.a,'materials');assert.equal(manual.id,authorized);
   f.store.autoMemory.fail(manual.id,manual.leaseToken,'fixture manual attempt also failed');

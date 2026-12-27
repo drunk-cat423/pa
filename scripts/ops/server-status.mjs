@@ -137,6 +137,9 @@ function sqliteReport(path, hours, findings, now, system) {
     report.active.sort((a,b)=>({running:0,blocked:1,queued:2}[a.status]??3)-({running:0,blocked:1,queued:2}[b.status]??3)
       || String(a.createdAt??'').localeCompare(String(b.createdAt??'')));
     report.active=report.active.slice(0,20);
+    if (expected && available.has('memory_topic_outbox') && columns(db,'memory_topic_outbox').has('topic_id')) {
+      report.pendingTopicCount = Number(db.prepare('SELECT COUNT(*) AS n FROM memory_topic_outbox WHERE topic_id IS NULL').get().n);
+    }
     const memoryCols=columns(db,'auto_memory_jobs');
     if(memoryCols.has('pipeline')) {
       const classes=db.prepare(`SELECT CASE

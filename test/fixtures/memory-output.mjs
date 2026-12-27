@@ -21,6 +21,14 @@ export function emptyExtraction(input, summary = '继续对话') {
   return result;
 }
 
+export function legacyMaterialReservation(store, job) {
+  const result = store.db.prepare(`DELETE FROM memory_v2_jobs WHERE job_id=? AND EXISTS (
+    SELECT 1 FROM auto_memory_jobs WHERE id=job_id AND status='queued' AND pipeline='materials' AND input_json IS NULL
+  )`).run(job.id);
+  if (result.changes !== 1) throw new Error('旧协议样例需要一条尚未领取的资料预约');
+  return job;
+}
+
 /** Build an actual old frozen snapshot in a temporary test database, never in production. */
 export function legacyFrozenInput(store, path, job) {
   const input = store.autoMemory.taskInput(job);

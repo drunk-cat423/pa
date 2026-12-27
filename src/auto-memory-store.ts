@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { MemoryError, type PrimaryPerson } from './memory-types.js';
 import type { AutoMemoryJob, AutoMemoryMessage, AutoMemoryPipeline, AutoMemoryReason, AutoMemoryTaskInput, MaterialBackfillBatch, MaterialBackfillLimits, MaterialBackfillPlan, MaterialBackfillRun, PersonProfile, PersonProfilePending, ProfileFact, ProfileObservation, ProfileObservationOperation, SummaryCorrections, TopicRecord, ValidatedExtract } from './auto-memory-types.js';
 import { SelfProfileStore } from './self-profile-store.js';
+import { flushRetiredTopics, stageRetiredTopics } from './memory-topic-archive.js';
 import { memoryWords, rawMemoryWords, STOP_WORDS } from './memory-text.js';
 import { assertProfileCapacity, PERSON_PROFILE_OBSERVATION_LIMITS, PROFILE_OBSERVATION_SCENE_GAP_MS, profileCapacity } from './profile-limits.js';
 import { assertProfileEvidenceStrength, assertLiveProfileProtocol, assertProfileProtocol, validateProfilePendingResults } from './profile-pending.js';
@@ -1189,6 +1190,9 @@ export class AutoMemoryStore {
       if (!modernCompression && (extract.contextSummary !== undefined || extract.retiredTopics !== undefined)) {
         throw new Error('只有新版压缩任务能提交结构化摘要和退场话题。');
       }
+      if (capturedInput.memoryVersion === 2 && job.pipeline === 'materials' && (component?.key.startsWith('messages:') || extract.topics?.length)) {
+        throw new Error('新版资料任务只整理人物和 AI 画像。');
+      }
       if(component && (capturedInput.materialsProtocol!==3 || job.pipeline!=='materials')) throw new Error('组件提交协议无效。');
       if(component && this.completedMaterialComponents(jobId).some(row=>row.component===component.key)) return;
       if(component) {
@@ -1441,6 +1445,7 @@ export class AutoMemoryStore {
         const state=this.contextState(job.conversationId);
         if(Number(state.revision)!==Number(contextJob.base_revision)||Number(state.cursor)!==Number(contextJob.start_cursor))
           throw new Error('续聊摘要输入版本冲突。');
+        if (extract.retiredTopics?.length) stageRetiredTopics(this.db, input, extract.retiredTopics, Number(contextJob.end_cursor));
         const deferred=this.deferredContextIds(job.conversationId);
         const gap=deferred.size>0&&this.db.prepare('SELECT seq,message_id FROM conversation_context_messages WHERE conversation_id=? AND seq<=? ORDER BY seq')
           .all(job.conversationId,Number(contextJob.end_cursor)).find(row=>deferred.has(String(row.message_id))&&!owned.has(String(row.message_id)));
@@ -1475,6 +1480,25 @@ export class AutoMemoryStore {
         WHERE conversation_id=? AND revision=0`).run(extract.continuationSummary,job.conversationId);
     });
   }
+  topicArchiveStatus() {
+    const pending = this.db.prepare(`SELECT conversation_id AS conversationId, COUNT(*) AS count,
+      MIN(created_at) AS oldest FROM memory_topic_outbox WHERE topic_id IS NULL GROUP BY conversation_id`).all();
+    const legacyReview = this.db.prepare(`WITH unassigned AS (
+      SELECT j.conversation_id, j.id, cm.ordinal,
+        cm.ordinal - row_number() OVER (PARTITION BY j.id ORDER BY cm.ordinal) AS span
+      FROM auto_memory_jobs j JOIN auto_memory_context_job_messages cm ON cm.job_id=j.id
+      WHERE j.pipeline='compression' AND j.status='done'
+        AND NOT EXISTS (SELECT 1 FROM memory_v2_jobs v WHERE v.job_id=j.id)
+        AND NOT EXISTS (SELECT 1 FROM auto_memory_material_legacy_messages l WHERE l.message_id=cm.message_id)
+        AND NOT EXISTS (SELECT 1 FROM auto_memory_material_job_messages m WHERE m.message_id=cm.message_id
+          AND NOT EXISTS (SELECT 1 FROM memory_v2_jobs v WHERE v.job_id=m.job_id))
+    ) SELECT conversation_id AS conversationId, id AS jobId, MIN(ordinal) AS startOrdinal, MAX(ordinal) AS endOrdinal
+      FROM unassigned GROUP BY conversation_id,id,span ORDER BY conversation_id,id,startOrdinal`).all();
+    return { pending, legacyReview };
+  }
+  flushTopicArchive(conversationId: string): boolean {
+    return flushRetiredTopics(this.db, conversationId);
+  }
   materialComponentDone(jobId:string,component:string): boolean {
     return this.completedMaterialComponents(jobId).some(row=>row.component===component);
   }
@@ -1502,13 +1526,18 @@ export class AutoMemoryStore {
       const messageIds=new Set(done.flatMap(row=>parseFrozen<string[]>(row.message_ids_json)));
       const failures=this.db.prepare("SELECT component,error FROM auto_memory_component_results WHERE job_id=? AND status='failed'").all(jobId)
         .filter(row=>!keys.has(String(row.component)));
-      const complete=job.messageIds.every(id=>messageIds.has(id))&&input.profiles.every(profile=>keys.has('profile:'+profile.personId))
+      const complete=(input.memoryVersion===2 || job.messageIds.every(id=>messageIds.has(id)))
+        &&input.profiles.every(profile=>keys.has('profile:'+profile.personId))
         &&(!input.selfProfile?.pending.length||keys.has('self'))&&failures.length===0;
       if(!complete) {
         const error='资料组件未全部完成；成功组件已独立保存，失败来源与pending保留。'+failures.map(row=>` ${String(row.component)}: ${String(row.error)}`).join('');
         this.db.prepare("UPDATE auto_memory_jobs SET status='failed',error=?,lease_token=NULL,lease_owner=NULL,lease_until=NULL WHERE id=?").run(error,jobId);
         this.registerRecovery(jobId,Date.now());
       } else {
+        if (input.memoryVersion === 2 && job.messageIds.length) {
+          this.db.prepare(`INSERT INTO auto_memory_component_results VALUES (?,'coverage','done',NULL,?,?)`)
+            .run(jobId, timestamp(), JSON.stringify(job.messageIds));
+        }
         this.db.prepare("UPDATE auto_memory_jobs SET status='done',completed_at=?,lease_token=NULL,lease_owner=NULL,lease_until=NULL WHERE id=?").run(timestamp(),jobId);
         this.advanceMaterialCheckpoint(job.conversationId);
       }

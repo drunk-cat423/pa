@@ -340,6 +340,20 @@ export class BackgroundMemory {
   private readonly provider: MemoryProvider;
   private readonly budget: Budget;
   private lastError: string | undefined;
+  private archiveError: string | undefined;
+  private archiveRetryAt = 0;
+
+  private flushArchive(): void {
+    if (this.scope || this.archiveRetryAt > Date.now()) return;
+    try {
+      const more = this.store.flushTopicArchive?.(this.conversationId);
+      this.archiveRetryAt = more ? Date.now() + 1_000 : 0;
+      this.archiveError = undefined;
+    } catch {
+      this.archiveRetryAt = Date.now() + 30_000;
+      this.archiveError = '部分历史话题尚未索引，后台将只重试本地写入。';
+    }
+  }
   private timer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly config: PaConfig, private readonly store: AutoMemoryStore,
@@ -386,6 +400,7 @@ export class BackgroundMemory {
         }
       }
     }
+    if (this.archiveRetryAt && this.mayRun()) delay = Math.min(delay, Math.max(1, this.archiveRetryAt - Date.now()));
     this.timer = setTimeout(() => {
       this.timer = undefined;
       try { this.start(); } catch (error) {
@@ -409,6 +424,7 @@ export class BackgroundMemory {
     return { enabled: this.config.memory?.enabled === true, ...status, hasSummary: Boolean(summary),
       ...(status.deferred ? { deferredRanges: this.store.deferredRanges(this.conversationId) } : {}),
       calls: this.budget.calls,
+      ...(this.archiveError ? { archiveError: this.archiveError } : {}),
       ...(pipeline || this.scope ? {} : { compression: this.store.status(this.conversationId, 'compression'),
         materials: { ...this.store.status(this.conversationId, 'materials'), ...this.store.materialSchedule(this.conversationId) } }),
       ...(lastError ? { lastError } : {}) };
@@ -420,6 +436,7 @@ export class BackgroundMemory {
     if (this.scope && (reason !== undefined || excludeMessageId !== undefined)) throw new Error('回填执行不能预约新的整理或压缩任务。');
     if (!this.scope) {
       try {
+        this.flushArchive();
         this.store.reserveRecoveryJobs(this.conversationId);
         if (reason === 'capacity') this.store.reserveCompressionBatch(this.conversationId, excludeMessageId, !hardLimit);
         if (typeof this.store.reserveCompressionIfDue === 'function') {
@@ -705,6 +722,7 @@ export class BackgroundMemory {
         this.diagnostics?.event(context, phase, 'started', undefined, callId);
         this.store.commit(job.id, lease, completed, input.selfProfileBudgetBytes);
         committed = true;
+        if (completed.retiredTopics?.length) this.flushArchive();
         this.diagnostics?.event(context, phase, 'completed', undefined, callId);
         if (callId) this.diagnostics?.finishCall(callId, 'completed', phase);
         this.pipelineErrors.delete(pipeline);
@@ -925,6 +943,10 @@ export class BackgroundMemory {
       const people = new Set(input.profiles.map(profile => profile.personId));
       const pendingIds = new Set([...input.profiles.flatMap(profile => (profile.pending ?? []).map(pending => pending.id)),
         ...(input.extractionProtocol === 2 ? input.selfProfile?.pending.map(pending => pending.id) ?? [] : [])]);
+      if (input.memoryVersion === 2 && input.pipeline === 'materials'
+        && existing.remaining.some(item => !record(item) || !['profiles', 'self'].includes(String(item.mode)))) {
+        throw new MemoryStatePersistenceError('新版资料任务不能恢复旧话题提取步骤。');
+      }
       if (existing.remaining.some(item => !record(item) || ![undefined, 'messages', 'profiles', ...(input.extractionProtocol === 2 ? ['self'] : [])].includes(item.mode as WorkItem['mode'])
         || !Array.isArray(item.messageIds) || new Set(item.messageIds).size !== item.messageIds.length || item.messageIds.some(id => !available.has(id))
         || !Array.isArray(item.personIds) || new Set(item.personIds).size !== item.personIds.length || item.personIds.some(id => !people.has(id))
@@ -940,7 +962,7 @@ export class BackgroundMemory {
     const completedMessages=new Set(input.completedMaterialMessageIds??[]),completed=new Set(input.completedComponents??[]);
     const messageGroups:string[][]=[];
     let group:string[]=[];
-    for(const id of messageIds) {
+    for(const id of input.memoryVersion === 2 ? [] : messageIds) {
       if(completedMessages.has(id)) {if(group.length) messageGroups.push(group);group=[];}
       else group.push(id);
     }

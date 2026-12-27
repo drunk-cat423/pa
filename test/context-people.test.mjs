@@ -10,7 +10,7 @@ import { ConversationStore } from '../dist/store.js';
 import { personLabel } from '../dist/context-people.js';
 import { conversationContext, currentTurnInput } from './fixtures/conversation-context.mjs';
 import { companionReply } from './fixtures/companion-tools.mjs';
-import { emptyExtraction } from './fixtures/memory-output.mjs';
+import { emptyExtraction, legacyMaterialReservation } from './fixtures/memory-output.mjs';
 
 async function fixture(t, answer = 'A说B以前用的免费插件，花了八个小时才写了几行代码。') {
   const directory = await mkdtemp(join(tmpdir(), 'pa-context-people-'));
@@ -225,7 +225,9 @@ test('Pi续问与旧Bot话题同时出现时，真实请求保留最近对象并
     const room = { id: f.conversationId(f.route) };
     const now = Date.now();
     store.autoMemory.reserveMaterialsIfDue(room.id, now, { minMessages: 1 });
-    assert.ok(store.autoMemory.reserveMaterialsIfDue(room.id, now + 600001, { minMessages: 1 }));
+    const reserved = store.autoMemory.reserveMaterialsIfDue(room.id, now + 600001, { minMessages: 1 });
+    assert.ok(reserved);
+    legacyMaterialReservation(store, reserved);
     const job = store.autoMemory.claimNext(room.id, { owner: 'topic-reference', leaseMs: 60000, pipeline: 'materials' });
     const input = store.autoMemory.taskInput(job);
     const output = emptyExtraction(input);
@@ -265,6 +267,7 @@ test('旧画像报错保留为历史，回答阶段仍携带现行契约且不�
     const conversationId = f.conversationId(f.route), now = Date.now();
     store.autoMemory.reserveMaterialsIfDue(conversationId, now, { minMessages: 1 });
     const reserved = store.autoMemory.reserveMaterialsIfDue(conversationId, now + 600001, { minMessages: 1 });
+    legacyMaterialReservation(store, reserved);
     const job = store.autoMemory.claimNext(conversationId, { owner: 'historical-rules', leaseMs: 60000, pipeline: 'materials' });
     assert.equal(job.id, reserved.id);
     const input = store.autoMemory.taskInput(job), output = emptyExtraction(input);
