@@ -12,6 +12,7 @@ import { inferPersonProfileEvidence, resolveProfileSubject, type ProfileSubjectC
 import { validateProfileUpdates } from './profile-updates.js';
 import { materialProfileSources } from './material-profile-wire.js';
 import { MemoryProposalRejectedError, MemoryStatePersistenceError } from './memory-diagnostics.js';
+import { parseContextReferences, type ContextReference } from './context-references.js';
 
 const timestamp = () => new Date().toISOString();
 const DEFAULT_COMPRESSION_INTERVAL_MS = 7 * 86_400_000;
@@ -701,8 +702,11 @@ export class AutoMemoryStore {
     const chunkSize=400, uniqueIds=[...new Set(ids)], rowsById=new Map<string,Record<string,unknown>>();
     const imagesById=new Map<string,import('./image-context.js').MessageImage[]>();
     const contextById=new Map<string,string>();
-    const baseSql=`SELECT m.*,p.person_id,coalesce(coalesce(r_in.status,r_out.status),CASE WHEN cf.status='sent' THEN 'failed' WHEN rd.status='sent' THEN 'completed' END) AS run_status,coalesce(d.status,rd.status,cf.status) AS delivery_status,input.ingest_seq AS turn_input_seq,
+    const referencesById=new Map<string,ContextReference[]>();
+    const targetIds=new Set<string>();
+    const baseSql=`SELECT m.*,q.quote_json,p.person_id,coalesce(coalesce(r_in.status,r_out.status),CASE WHEN cf.status='sent' THEN 'failed' WHEN rd.status='sent' THEN 'completed' END) AS run_status,coalesce(d.status,rd.status,cf.status) AS delivery_status,input.ingest_seq AS turn_input_seq,
         context.seq AS context_seq,a.external_user_id AS sender_id,inputa.external_user_id AS reply_sender_id,inputp.person_id AS reply_person_id,coalesce(r_in.input_message_id,r_out.input_message_id,rd.source_message_id,failed_task.message_id) AS input_message_id FROM messages m
+        LEFT JOIN message_quotes q ON q.message_id=m.id
         LEFT JOIN actor_person_bindings p ON p.actor_id=m.actor_id
         LEFT JOIN agent_runs r_in ON m.role='user' AND r_in.input_message_id=m.id
         LEFT JOIN agent_runs r_out ON m.role='assistant' AND r_out.response_message_id=m.id
@@ -718,6 +722,12 @@ export class AutoMemoryStore {
         const key=String(row.id);
         // The old get() returned one row for a join with multiple matches.
         if(!rowsById.has(key))rowsById.set(key,row);
+        if (row.quote_json != null) {
+          const references = parseContextReferences(parseFrozen<unknown>(row.quote_json));
+          if (!references) throw new MemoryStatePersistenceError('持久引用格式无效。');
+          referencesById.set(key, references);
+          for (const ref of references) if (ref.kind === 'message') targetIds.add(ref.messageId);
+        }
       }
       for(const row of this.db.prepare(`SELECT message_id,metadata_json FROM message_images WHERE message_id IN (${marks}) ORDER BY message_id,ordinal`).all(...chunk)){
         const key=String(row.message_id),images=imagesById.get(key)??[];
@@ -726,11 +736,23 @@ export class AutoMemoryStore {
       for(const row of this.db.prepare(`SELECT message_id,mentioned_sender_ids_json FROM message_profile_context WHERE message_id IN (${marks})`).all(...chunk))
         contextById.set(String(row.message_id),String(row.mentioned_sender_ids_json));
     }
+    const targetConversations=new Map<string,string>();
+    const targetList=[...targetIds].filter(id => !rowsById.has(id));
+    for(let offset=0;offset<targetList.length;offset+=chunkSize) {
+      const chunk=targetList.slice(offset,offset+chunkSize),marks=chunk.map(()=>'?').join(',');
+      for(const row of this.db.prepare(`SELECT id,conversation_id FROM messages WHERE id IN (${marks})`).all(...chunk))
+        targetConversations.set(String(row.id),String(row.conversation_id));
+    }
     return ids.map(id=>{
       const r=rowsById.get(id)!;
       const images=imagesById.get(id)??[];
       const context=contextById.get(id);
+      const contextReferences=(referencesById.get(id)??[]).map(reference=>reference.kind==='message'
+        && (rowsById.get(reference.messageId)?.conversation_id ?? targetConversations.get(reference.messageId)) !== r.conversation_id
+        ? {kind:'missing',reason:'not_visible',...(reference.referenceIndex?{referenceIndex:reference.referenceIndex}:{})} satisfies ContextReference
+        : reference);
       return {id:String(r.id),conversationId:String(r.conversation_id),role:r.role as 'user'|'assistant',text:String(r.text),ingestSeq:Number(r.ingest_seq),createdAt:String(r.created_at),
+        ...(contextReferences.length?{contextReferences}:{}),
         ...(images.length?{images}:{}),
         ...(context===undefined?{}:{mentionedSenderIds:parse<string[]>(context)}),
         ...(r.image_failure==null?{}:{imageFailure:String(r.image_failure)}),

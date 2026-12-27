@@ -20,7 +20,9 @@ export interface ChannelRoute {
 export interface MessageQuote {
   messageId?: string;
   referenceIndex?: string;
-  inlineMessages?: { text: string; senderId?: string; senderName?: string }[];
+  referenceConflict?: boolean;
+  image?: boolean;
+  inlineMessages?: { text: string; senderId?: string; senderName?: string; referenceIndex?: string }[];
   truncated?: boolean;
 }
 

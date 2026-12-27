@@ -62,6 +62,11 @@ export function prepareMemoryWireExtraction(input: AutoMemoryTaskInput, _context
     ...(message.senderId ? { senderId: message.senderId } : {}),
     ...(message.senderName ? { senderName: message.senderName } : {}),
     ...(message.mentionedSenderIds?.length?{mentionedSenderIds:message.mentionedSenderIds}:{}),
+    ...(message.contextReferences?.length?{contextReferences:message.contextReferences.map(reference=>{
+      if(reference.kind!=='message')return reference;
+      const localId=refs.messages.get(reference.messageId);
+      return localId?{...reference,messageId:localId}:reference;
+    })}:{}),
     ...(message.replyToMessageId ? { replyToMessageId: refs.messages.get(message.replyToMessageId)! } : {}),
     ...(message.replyToSenderId ? { replyToSenderId: message.replyToSenderId } : {}),
     ...(message.sentAt ? { sentAt: message.sentAt } : {}),

@@ -6,6 +6,7 @@ export function migrateMemoryV35(db: DatabaseSync): void {
       conversation_id TEXT NOT NULL REFERENCES conversations(id),
       reference_index TEXT NOT NULL,
       message_id TEXT NOT NULL REFERENCES messages(id),
+      citing_message_id TEXT NOT NULL REFERENCES messages(id),
       PRIMARY KEY (conversation_id, reference_index, message_id)
     );
     CREATE TABLE IF NOT EXISTS message_quotes (

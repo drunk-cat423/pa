@@ -1,6 +1,7 @@
 import type { SelfProfileSnapshot, SelfProfileProposal } from './self-profile-store.js';
 import type { MessageImage } from './image-context.js';
 import type { ProfileSubjectCandidate, ProfileSubjectEvidence } from './profile-attribution.js';
+import type { ContextReference } from './context-references.js';
 export type { SelfProfileSnapshot, SelfProfileProposal } from './self-profile-store.js';
 
 export type AutoMemoryReason = 'count' | 'capacity' | 'idle' | 'interval' | 'backfill';
@@ -48,6 +49,7 @@ export interface PersonProfile {
   updates?: ProfileFactUpdate[];
 }
 export interface AutoMemoryMessage {
+  contextReferences?: ContextReference[];
   images?: MessageImage[];
   imageFailure?: string;
   id: string; conversationId: string; actorId?: string; personId?: string;

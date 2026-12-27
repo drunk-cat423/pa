@@ -20,6 +20,7 @@ import type {ReminderToolContext} from './reminder-tools.js';
 import type { TaskToolContext } from './codex-tools.js';
 import type { ResearchSender } from './research-service.js';
 import { labeledPerson, messagePeople, personLabel } from './context-people.js';
+import { referenceShortId } from './context-references.js';
 
 export class PersistenceError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -307,8 +308,14 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
           };
           let modelInput = inputExternal?.modelInputText ?? text;
           const quote = inputExternal?.quote;
-          const quoteSource = quote?.messageId ? persist(() => openedStore.quotedMessage(conversation.id, quote.messageId!))
-            : quote?.referenceIndex ? persist(() => openedStore.quotedMessage(conversation.id, quote.referenceIndex!,true)) : undefined;
+          const activeContextIds = () => persist(() => openedStore.autoMemory.activeContextMessageIds(conversation.id, inputExternal?.existingMessageId));
+          const visibleContextIds = new Set(activeContextIds());
+          const currentIngestSeq = inputExternal?.existingMessageId
+            ? persist(() => openedStore.messageIngestSequence(conversation.id,inputExternal!.existingMessageId!)) : undefined;
+          const storedReferences = inputExternal?.existingMessageId
+            ? persist(() => openedStore.messageReferences(conversation.id,inputExternal!.existingMessageId!)) : [];
+          const quoteSource = quote?.messageId ? persist(() => openedStore.quotedMessage(conversation.id, quote.messageId!,false,currentIngestSeq))
+            : quote?.referenceIndex ? persist(() => openedStore.quotedMessage(conversation.id, quote.referenceIndex!,true,currentIngestSeq)) : undefined;
           const quoteSourceMessageId = quoteSource?.sourceMessageId;
           const inlineAuthor = quote?.inlineMessages?.length === 1 ? quote.inlineMessages[0]!.senderId : undefined;
           const inlineSource = quoteSource && quote?.inlineMessages?.length === 1
@@ -323,7 +330,7 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
             ...messagePeople(inlineSource??{role:'user',personId:knownPerson(item.senderId)}), text: [...item.text].slice(0, 2000).join(''),
           }));
           const quoteImages = inputExternal?.existingMessageId ? persist(() => openedStore.messageImages(conversation.id,inputExternal.existingMessageId!)).filter(image=>image.quoted) : [];
-          const quotedMessage = inputExternal?.quote ? (inlineMessages?.length || quoteImages.length ? {
+          const legacyQuotedMessage = inputExternal?.quote ? (inlineMessages?.length || quoteImages.length ? {
             status: 'available', source: 'platform', ...(inlineMessages?.length ? {messages:inlineMessages} : {}),
             ...(inlineSource?{role:inlineSource.role,...messagePeople(inlineSource),sourceMessageId:quoteSourceMessageId}:{}),
             ...(quoteImages.length ? {images:quoteImages.map(imageMetadata)} : {}),
@@ -335,11 +342,37 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
             ...(quoteSource.senderId ? { senderId: quoteSource.senderId } : {}),
             text: [...quoteSource.text].slice(0, 2000).join(''), truncated: [...quoteSource.text].length > 2000,
           } : { status: 'unavailable', reason: '无法取得引用内容' }) : undefined;
+          const expandedMessageIds = new Map<string,string>();
+          const referencedSources = new Map<string,ReturnType<typeof openedStore.quotedMessage>>();
+          const visibleReferences = storedReferences.map((reference,index) => {
+            const referenceId=referenceShortId(index);
+            if(reference.kind==='missing')return {referenceId,kind:'missing',reason:reference.reason};
+            if(reference.kind==='platform_fragment')return {referenceId,kind:'platform_fragment',text:reference.text,truncated:reference.truncated,
+              ...(reference.senderId?{senderId:reference.senderId,senderVerified:false}:{}),
+              ...(reference.image?{image:true}:{})};
+            const inWindow=visibleContextIds.has(reference.messageId);
+            const evidenceReference=expandedMessageIds.get(reference.messageId);
+            const key=reference.referenceIndex?`index:${reference.referenceIndex}`:`message:${reference.messageId}`;
+            if(!inWindow&&!evidenceReference&&!referencedSources.has(key)) referencedSources.set(key,reference.referenceIndex
+              ? persist(()=>openedStore.quotedMessage(conversation.id,reference.referenceIndex!,true,currentIngestSeq))
+              : persist(()=>openedStore.referencedMessage(conversation.id,reference.messageId,currentIngestSeq)));
+            const source=quoteSource?.sourceMessageId===reference.messageId?quoteSource:referencedSources.get(key);
+            if(!inWindow&&!source)return {referenceId,kind:'missing',reason:'not_visible'};
+            if(!inWindow&&!evidenceReference)expandedMessageIds.set(reference.messageId,referenceId);
+            return {referenceId,kind:'message',messageId:reference.messageId,
+              ...(reference.segmentIndex===undefined?{}:{segmentIndex:reference.segmentIndex}),
+              ...(!inWindow&&evidenceReference?{evidenceReference}:{}),
+              ...(source&&!evidenceReference?{role:source.role,...messagePeople({role:source.role,personId:source.personId,replyToPersonId:source.replyToPersonId}),
+                ...(source.senderId?{senderId:source.senderId}:{})}:{}),
+              ...(!inWindow&&source&&!evidenceReference?{text:[...source.text].slice(0,2000).join(''),truncated:[...source.text].length>2000,
+                ...(source.images?.length?{images:source.images.map(imageMetadata)}:{})}:{})};
+          });
+          const quotedMessage = storedReferences.length ? {status:'available',references:visibleReferences,
+            ...(quoteImages.length?{images:quoteImages.map(imageMetadata)}:{}),truncated:Boolean(quote?.truncated)} : legacyQuotedMessage;
           const quoteContext = quotedMessage ? { quotedMessage } : {};
           let recalled: { content?: string; refs: MemoryRef[] };
           let conversationContext: string | undefined;
           let imageProjections: ImageProjection[] = [];
-          const activeContextIds = () => persist(() => openedStore.autoMemory.activeContextMessageIds(conversation.id, inputExternal?.existingMessageId));
           let topics = await abortable(background.retrieve(text, controller.signal, { excludeMessageIds: activeContextIds() }), controller.signal);
           const buildMemories = () => {
             const mentions = (inputExternal?.mentionedSenderIds ?? []).flatMap(sender => {
@@ -454,6 +487,7 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
                 ...(message.senderName ? { senderName: message.senderName } : {}),
                 ...(message.replyToSenderId ? { replyToSenderId: message.replyToSenderId } : {}),
                 ...(message.replyToMessageId ? { replyToMessageId: message.replyToMessageId } : {}),
+                ...(message.contextReferences?.length ? {contextReferences:message.contextReferences} : {}),
                 text: message.text,
                 ...(message.imageFailure ? {imageFailure:message.imageFailure} : {}),
                 ...(message.images?.length ? { images: message.images.map(imageMetadata) } : {}) }) + '\n');

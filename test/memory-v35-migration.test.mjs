@@ -59,7 +59,7 @@ test('schema v34 增量迁移保留原文与 v35 记忆存储，重开幂等并�
 
   const raw = new DatabaseSync(path);
   raw.exec('PRAGMA foreign_keys=OFF; PRAGMA user_version=34;');
-  raw.prepare('INSERT INTO message_quote_map VALUES (?,?,?)').run(room.id, 'bad-ref', 'missing-message');
+  raw.prepare('INSERT INTO message_quote_map VALUES (?,?,?,?)').run(room.id, 'bad-ref', 'missing-message', messageId);
   raw.close();
   assert.throws(() => new ConversationStore(path), /外键损坏/);
 
