@@ -1,16 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { MemoryError, type PrimaryPerson } from './memory-types.js';
-import type { AutoMemoryJob, AutoMemoryMessage, AutoMemoryPipeline, AutoMemoryReason, AutoMemoryTaskInput, MaterialBackfillBatch, MaterialBackfillLimits, MaterialBackfillPlan, MaterialBackfillRun, PersonProfile, PersonProfilePending, ProfileFact, SummaryCorrections, TopicRecord, ValidatedExtract } from './auto-memory-types.js';
+import type { AutoMemoryJob, AutoMemoryMessage, AutoMemoryPipeline, AutoMemoryReason, AutoMemoryTaskInput, MaterialBackfillBatch, MaterialBackfillLimits, MaterialBackfillPlan, MaterialBackfillRun, PersonProfile, PersonProfilePending, ProfileFact, ProfileObservation, ProfileObservationOperation, SummaryCorrections, TopicRecord, ValidatedExtract } from './auto-memory-types.js';
 import { SelfProfileStore } from './self-profile-store.js';
 import { memoryWords, rawMemoryWords, STOP_WORDS } from './memory-text.js';
-import { assertProfileCapacity, profileCapacity } from './profile-limits.js';
+import { assertProfileCapacity, PERSON_PROFILE_OBSERVATION_LIMITS, PROFILE_OBSERVATION_SCENE_GAP_MS, profileCapacity } from './profile-limits.js';
 import { assertProfileEvidenceStrength, assertLiveProfileProtocol, assertProfileProtocol, validateProfilePendingResults } from './profile-pending.js';
 import { assertMemorySourceRange, assertProcessedRanges, COMPACT_TOPIC_LIMITS } from './memory-work.js';
 import { memoryScheduleDue, memoryScheduleNextAt, noteMemoryContent, type MemoryScheduleActivity, type MemorySchedulePolicy } from './memory-schedule.js';
-import { inferPersonProfileEvidence, resolveProfileSubject, type ProfileSubjectCandidate, type ProfileSubjectEvidence } from './profile-attribution.js';
+import { inferPersonProfileEvidence, isVerifiedOwnProfileSource, resolveProfileSubject, type ProfileSubjectCandidate, type ProfileSubjectEvidence } from './profile-attribution.js';
 import { validateProfileUpdates } from './profile-updates.js';
 import { materialProfileSources } from './material-profile-wire.js';
+import { normalizeProfileObservationContent, observationSceneCount, sameObservationContent, validateProfileObservationOperations } from './profile-observations.js';
 import { MemoryProposalRejectedError, MemoryStatePersistenceError } from './memory-diagnostics.js';
 import { parseContextReferences, type ContextReference } from './context-references.js';
 
@@ -782,6 +783,35 @@ export class AutoMemoryStore {
     const people=new Set([currentActorId,...mentionedActorIds].map(id=>this.personForActor(id)).filter((id):id is string=>id!==undefined));
     return [...people].map(id=>this.profile(id));
   }
+  private profileObservationSnapshot(personId: string): ProfileObservation[] {
+    const now = timestamp();
+    const rows = this.db.prepare(`SELECT id,person_id,content,source_ids_json,created_at,updated_at,expires_at,status,revision
+      FROM profile_observations WHERE person_id=? AND status='open' AND expires_at>? ORDER BY created_at,id LIMIT ?`)
+      .all(personId, now, PERSON_PROFILE_OBSERVATION_LIMITS.maxActive).map(row=>{
+        const sourceIds=parseFrozen<string[]>(row.source_ids_json);
+        if(!Array.isArray(sourceIds)||sourceIds.some(id=>typeof id!=='string')||new Set(sourceIds).size!==sourceIds.length) {
+          throw new MemoryStatePersistenceError('待观察来源记录结构损坏。');
+        }
+        return {row,sourceIds};
+      });
+    const messages=new Map(this.messages([...new Set(rows.flatMap(item=>item.sourceIds))]).map(message=>[message.id,message]));
+    return rows.flatMap(({row,sourceIds})=>{
+        const verified = sourceIds.flatMap(id=>{const message=messages.get(id);return message&&message.role==='user'&&message.personId===personId?[message]:[];});
+        if (!verified.length) return [];
+        const ordered = [...verified].sort((left,right)=>Date.parse(left.createdAt)-Date.parse(right.createdAt)||left.ingestSeq-right.ingestSeq);
+        const sceneIds:string[]=[];
+        let lastAt=Number.NaN,lastConversation:string|undefined;
+        for(const message of ordered) {
+          const messageAt=Date.parse(message.createdAt);
+          if(!Number.isFinite(lastAt)||message.conversationId!==lastConversation||messageAt-lastAt>=PROFILE_OBSERVATION_SCENE_GAP_MS) sceneIds.push(`${message.conversationId}:${message.id}`);
+          if(!Number.isFinite(lastAt)||messageAt>lastAt) {lastAt=messageAt;lastConversation=message.conversationId;}
+        }
+        const latest=ordered.at(-1)!;
+        return [{ id:String(row.id),personId:String(row.person_id),content:String(row.content),sourceIds:verified.map(message=>message.id),
+          createdAt:String(row.created_at),updatedAt:String(row.updated_at),expiresAt:String(row.expires_at),
+          status:'open' as const,revision:Number(row.revision),sceneIds,lastEvidenceAt:latest.createdAt,lastSceneConversationId:latest.conversationId }];
+      });
+  }
   profileSubjectCandidates(conversationId: string): ProfileSubjectCandidate[] {
     return this.db.prepare(`SELECT b.person_id,a.external_user_id,
       (SELECT sender_name FROM messages m WHERE m.actor_id=a.id AND m.sender_name IS NOT NULL ORDER BY ingest_seq DESC LIMIT 1) AS name
@@ -897,6 +927,7 @@ export class AutoMemoryStore {
       ...(excludedProfileSourceIds.length?{excludedProfileSourceIds}:{}),...(deferredRanges.length?{deferredRanges}:{}),roomRules:this.roomRules(canonical.conversationId),
       job:canonical,roomType:this.roomType(canonical.conversationId),messages,profiles,selfProfile,
       ...(canonical.pipeline==='materials'||previousSummary==null?{}:{previousSummary:String(previousSummary)})};
+    if(input.memoryVersion===2) input.profileObservations=profiles.flatMap(profile=>this.profileObservationSnapshot(profile.personId));
     if(canonical.pipeline==='materials') {
       input.recoveryProfileFactSources=profiles.flatMap(profile=>{
         const revision=this.db.prepare('SELECT facts_json FROM person_profile_revisions WHERE person_id=? AND revision=?')
@@ -936,7 +967,7 @@ export class AutoMemoryStore {
     return input;
   }
   /** Resolve preserved legacy purpose rows, including archived rows, before reusing profile evidence. */
-  assertProfileEvidenceCurrent(input: AutoMemoryTaskInput, extract?: Pick<ValidatedExtract, 'profiles'> & Partial<Pick<ValidatedExtract, 'fragments'>>): void {
+  assertProfileEvidenceCurrent(input: AutoMemoryTaskInput, extract?: Pick<ValidatedExtract, 'profiles'> & Partial<Pick<ValidatedExtract, 'fragments'|'profileObservations'>>): void {
     const ids = new Set([
       ...input.messages.map(message => message.id), ...(input.profileSources ?? []).map(message => message.id),
       ...(input.profileFragments ?? []).flatMap(fragment => fragment.messageIds),
@@ -944,11 +975,13 @@ export class AutoMemoryStore {
         ...(profile.pending ?? []).map(pending => pending.sourceMessageId)]),
       ...(extract?.profiles ?? []).flatMap(profile => profile.facts.flatMap(fact => fact.messageIds)),
       ...(extract?.fragments ?? []).flatMap(fragment => fragment.messageIds),
+      ...(extract?.profileObservations ?? []).flatMap(operation => operation.sourceIds),
     ]);
     const excluded = this.excludedProfileSources([...ids]);
     if ((input.profileFragments ?? []).some(fragment => fragment.messageIds.some(id => excluded.has(id)))
       || input.profiles.some(profile => (profile.pending ?? []).some(pending => excluded.has(pending.sourceMessageId)))
       || (extract?.fragments ?? []).some(fragment => fragment.messageIds.some(id => excluded.has(id)))
+      || (extract?.profileObservations ?? []).some(operation => operation.sourceIds.some(id => excluded.has(id)))
       || (extract?.profiles ?? []).some(profile => profile.facts.some(fact =>
         !input.profiles.find(baseline => baseline.personId === profile.personId)?.facts.some(old => sameFact(old, fact))
         && fact.messageIds.some(id => excluded.has(id))))) throw new ObsoletePersonalMemoryError();
@@ -1069,6 +1102,58 @@ export class AutoMemoryStore {
   private evidenceSequence(ids:readonly string[]):number {
     return ids.reduce((highest,id)=>Math.max(highest,Number(this.db.prepare('SELECT ingest_seq FROM messages WHERE id=?').get(id)?.ingest_seq??0)),0);
   }
+  private commitProfileObservations(profile: PersonProfile, input: AutoMemoryTaskInput, operations: ProfileObservationOperation[]): void {
+    const { personId } = profile;
+    const now=new Date();
+    const at=now.toISOString(),expires=new Date(now.getTime()+PERSON_PROFILE_OBSERVATION_LIMITS.expiresAfterMs).toISOString();
+    this.db.prepare("UPDATE profile_observations SET status='expired',updated_at=?,revision=revision+1 WHERE person_id=? AND status='open' AND expires_at<=?")
+      .run(at,personId,at);
+    if(!operations.length) return;
+    const current=new Map((input.profileObservations??[]).map(item=>[item.id,item]));
+    const sourceMessages=new Map(this.messages([...new Set(operations.flatMap(operation=>operation.sourceIds))]).map(message=>[message.id,message]));
+    const proposedContents=[...new Set(operations.flatMap(operation=>operation.kind==='observe'?[normalizeProfileObservationContent(operation.content)]:[]))];
+    const terminal=proposedContents.length?this.db.prepare(`SELECT content FROM profile_observations WHERE person_id=?
+      AND status IN ('promoted','dismissed') AND content IN (${proposedContents.map(()=>'?').join(',')})`)
+      .all(personId,...proposedContents).map(row=>String(row.content)):[];
+    for(const operation of operations) {
+      const sources=operation.sourceIds.map(id=>sourceMessages.get(id));
+      if(sources.some(message=>!message||!isVerifiedOwnProfileSource(message,personId,input.job.conversationId)
+        ||input.excludedProfileSourceIds?.includes(message.id))) {
+        throw new Error('待观察来源在提交前已失效。');
+      }
+      if(operation.kind==='observe') {
+        if(terminal.some(content=>sameObservationContent(content,operation.content))) continue;
+        const existing=this.db.prepare("SELECT id,content,revision,source_ids_json FROM profile_observations WHERE person_id=? AND status='open' AND expires_at>? ORDER BY created_at LIMIT ?")
+          .all(personId,at,PERSON_PROFILE_OBSERVATION_LIMITS.maxActive)
+          .find(row=>sameObservationContent(String(row.content),operation.content));
+        if(existing) {
+          const old=parseFrozen<string[]>(existing.source_ids_json); const merged=[...new Set([...old,...operation.sourceIds])];
+          if(merged.length!==old.length) this.db.prepare('UPDATE profile_observations SET source_ids_json=?,updated_at=?,expires_at=?,revision=revision+1 WHERE id=? AND revision=? AND status=\'open\'')
+            .run(JSON.stringify(merged),at,expires,String(existing.id),Number(existing.revision));
+          continue;
+        }
+        const count=Number(this.db.prepare("SELECT count(*) AS count FROM profile_observations WHERE person_id=? AND status='open' AND expires_at>?").get(personId,at)?.count??0);
+        if(count>=PERSON_PROFILE_OBSERVATION_LIMITS.maxActive) continue;
+        this.db.prepare(`INSERT INTO profile_observations(id,person_id,content,source_ids_json,created_at,updated_at,expires_at,status,revision)
+          VALUES (?,?,?,?,?,?,?,'open',1)`).run(randomUUID(),personId,normalizeProfileObservationContent(operation.content),JSON.stringify(operation.sourceIds),at,at,expires);
+        continue;
+      }
+      if (operation.kind === 'denyInference') continue;
+      const baseline=current.get(operation.observationId);
+      const row=this.db.prepare('SELECT person_id,source_ids_json,status,revision FROM profile_observations WHERE id=?').get(operation.observationId);
+      if(!baseline||!row||String(row.person_id)!==personId||String(row.status)!=='open'||Number(row.revision)!==baseline.revision) {
+        throw new Error('待观察版本冲突，请重读后重试。');
+      }
+      const sourceIds=[...new Set([...baseline.sourceIds,...operation.sourceIds])];
+      const accepted = operation.kind === 'support' && profile.facts.some(fact => fact.sourceType === 'inference'
+        && sourceIds.every(id => fact.messageIds.includes(id)));
+      const status = operation.kind === 'confirm' || accepted ? 'promoted' : operation.kind === 'support' ? 'open' : 'dismissed';
+      const content=baseline.content;
+      const result=this.db.prepare('UPDATE profile_observations SET content=?,source_ids_json=?,updated_at=?,expires_at=?,status=?,revision=revision+1 WHERE id=? AND revision=? AND status=\'open\'')
+        .run(content,JSON.stringify(sourceIds),at,expires,status,operation.observationId,baseline.revision);
+      if(result.changes!==1) throw new Error('待观察版本冲突，请重读后重试。');
+    }
+  }
   commit(jobId:string,leaseToken:string,extract:ValidatedExtract,selfBudget?:number,component?:{key:string;messageIds:string[]}): void {
     this.atomic(()=>{
       const row=this.active(jobId,leaseToken); const job=this.job(row); const capturedInput=this.taskInput(job);
@@ -1082,8 +1167,10 @@ export class AutoMemoryStore {
           if(component.messageIds.some(id=>done.has(id))) throw new Error('已成功的消息组件不能重复提交。');
         } else if(component.messageIds.length) throw new Error('画像组件不能提交消息覆盖。');
       }
-      const input=component?{...capturedInput, profiles: component.key.startsWith('profile:')
-        ? capturedInput.profiles.filter(profile=>component.key==='profile:'+profile.personId):[]}:capturedInput;
+      const input=component?{...capturedInput, ...(component.key.startsWith('profile:')?{mode:'profiles' as const}:{}), profiles: component.key.startsWith('profile:')
+        ? capturedInput.profiles.filter(profile=>component.key==='profile:'+profile.personId):[],
+        profileObservations: component.key.startsWith('profile:')
+          ? (capturedInput.profileObservations??[]).filter(item=>component.key==='profile:'+item.personId) : []}:capturedInput;
       if(component) {
         const person=input.profiles[0];
         const sourceIds=new Set(person ? [...person.facts.flatMap(fact=>fact.messageIds),...(person.pending??[]).map(item=>item.sourceMessageId),
@@ -1097,8 +1184,8 @@ export class AutoMemoryStore {
       }
       if(component && (component.key.startsWith('profile:') ? input.profiles.length!==1 || extract.profiles.length!==1
         || extract.profiles[0]!.personId!==input.profiles[0]!.personId || extract.topics.length>0 || extract.selfProfile!==undefined
-        : component.key==='self' ? extract.profiles.length>0 || extract.topics.length>0 || extract.selfProfile===undefined
-        : !component.key.startsWith('messages:') || extract.profiles.length>0 || extract.selfProfile!==undefined)) throw new Error('组件提交目标无效。');
+        : component.key==='self' ? extract.profiles.length>0 || extract.topics.length>0 || extract.selfProfile===undefined || extract.profileObservations!==undefined
+        : !component.key.startsWith('messages:') || extract.profiles.length>0 || extract.selfProfile!==undefined || extract.profileObservations!==undefined)) throw new Error('组件提交目标无效。');
       assertCurrentMemoryProtocol(input); assertProfileProtocol(input); assertCurrentMemoryProtocol(extract); this.assertProfileEvidenceCurrent(input,extract); const owned=new Set(job.messageIds);
       assertLiveProfileProtocol(input);
       if([...(input.profileSources??[]),...input.messages,...(input.materialsProtocol===3?input.recoveryReviewMessages??[]:[])].some(m=>m.actorId!==undefined&&this.personForActor(m.actorId)!==m.personId)) throw new Error('人物绑定版本冲突，请重读后重试。');
@@ -1178,13 +1265,18 @@ export class AutoMemoryStore {
         if(updated.has(profile.personId)||!Array.isArray(profile.facts)) throw new Error('人物画像产物无效。'); updated.add(profile.personId);
         const baseline=input.profiles.find(p=>p.personId===profile.personId);
         if(!baseline||baseline.baseVersion!==profile.baseVersion) throw new Error('人物画像输入版本不匹配。');
-        validateProfileUpdates(profile,baseline,input);
+        const observationOperations=extract.profileObservations??[];
+        if (input.memoryVersion === 2 && observationOperations.length) validateProfileObservationOperations(observationOperations, input);
+        else if(observationOperations.length) throw new Error('旧任务不能提交待观察操作。');
+        validateProfileUpdates(profile,baseline,input,observationOperations);
         const captured=baseline.pending??[];
         const priorIds = new Set([...(input.profileFragments ?? []).filter(fragment => fragment.personId === profile.personId).flatMap(fragment => fragment.messageIds),
           ...baseline.facts.flatMap(old => old.messageIds)]);
         const priorMessages = priorIds.size ? this.messages([...priorIds]) : [];
         const allowed=new Map([...input.messages,...(input.materialsProtocol===3?materialProfileSources(input,baseline).values():[]),...(input.profileSources??[]).filter(message=>captured.some(item=>item.sourceMessageId===message.id)||priorIds.has(message.id)),
           ...priorMessages].map(message=>[message.id,message]));
+        const observedIds=new Set((input.profileObservations??[]).filter(item=>item.personId===profile.personId&&item.status==='open').flatMap(item=>item.sourceIds));
+        const observedMessages=new Map(this.messages([...observedIds]).map(message=>[message.id,message]));
         for(const fact of profile.facts) {
           content(fact.content);
           if(!['self','third_party','inference'].includes(fact.sourceType)||!Array.isArray(fact.messageIds)) throw new Error('画像事实证据无效。');
@@ -1194,8 +1286,19 @@ export class AutoMemoryStore {
             if(fact.field!==undefined) throw new Error('新画像事实不能输出旧分类字段。');
           }
           if(!fact.messageIds.length||new Set(fact.messageIds).size!==fact.messageIds.length
-            ||fact.messageIds.some(id=>!allowed.has(id)||allowed.get(id)!.role!=='user')
-            ||(fact.sourceType==='self'&&fact.messageIds.some(id=>allowed.get(id)!.personId!==profile.personId))) throw new Error('人物画像必须引用有效真人来源，且自述必须属于本人。');
+            ||fact.messageIds.some(id=>(!allowed.has(id)&&(!observedIds.has(id)||observedMessages.get(id)?.role!=='user'||observedMessages.get(id)?.personId!==profile.personId))
+              ||(allowed.has(id)&&allowed.get(id)!.role!=='user'))
+            ||(fact.sourceType==='self'&&fact.messageIds.some(id=>!allowed.has(id)||allowed.get(id)!.personId!==profile.personId))) throw new Error('人物画像必须引用有效真人来源，且自述必须属于本人。');
+          if(input.memoryVersion===2 && fact.sourceType==='inference' && !inherited) {
+            const scenes=Math.max(0,...(input.profileObservations??[]).filter(item=>item.personId===profile.personId&&item.status==='open'
+              && item.sourceIds.every(id=>fact.messageIds.includes(id))
+              && observationOperations.some(operation=>operation.kind==='support' && operation.observationId===item.id
+                && operation.sourceIds.every(id=>fact.messageIds.includes(id))))
+              .map(item=>observationSceneCount(item,fact.messageIds,input.messages)));
+            if(scenes<2||fact.messageIds.some(id=>allowed.has(id)&&allowed.get(id)!.personId!==profile.personId)) {
+              throw new Error('推断画像必须由两个独立场景的本人原文支持。');
+            }
+          }
         }
         const current=this.profile(profile.personId);
         if(current.baseVersion!==baseline.baseVersion||JSON.stringify(current.facts)!==JSON.stringify(baseline.facts)) throw new Error('人物画像版本冲突，请重读后重试。');
@@ -1215,9 +1318,16 @@ export class AutoMemoryStore {
           ||normalizedFacts.some((fact,index)=>!sameFact(fact,previousFacts[index]!)||(fact.field??null)!==(previousFacts[index]!.field??null));
         const hasPendingMutation=pendingResults.some(result=>result.status!=='deferred');
         const hasSubjectUpdates=(profile.updates??[]).some(update=>update.evidence.length>0);
-        if(!hasFactChanges&&!hasPendingMutation&&!hasSubjectUpdates) continue;
+        const hasProfileMutation=hasFactChanges||hasPendingMutation||hasSubjectUpdates;
+        for(const operation of observationOperations) if(operation.kind==='confirm'||operation.kind==='correct') {
+          if(!profile.facts.some(fact=>fact.sourceType==='self'&&operation.sourceIds.every(id=>fact.messageIds.includes(id)))) {
+            throw new Error('本人确认或纠正必须在同一提交中形成有当前本人原文支持的明确画像。');
+          }
+        }
+        if (input.memoryVersion === 2) this.commitProfileObservations(profile, input, observationOperations);
+        if(!hasProfileMutation) continue;
         this.writeProfile(profile,jobId);
-        if(input.materialsProtocol===3) {
+        if(input.materialsProtocol===3 && hasProfileMutation) {
           // Pure baseline consolidation changes wording, but keeps the baseline's
           // confirmed chronology. Locate sources in the full stored revision;
           // the visible baseline may have filtered expired facts out of its array.
@@ -1237,14 +1347,14 @@ export class AutoMemoryStore {
           }
         }
         const evidenceSources=new Map([...input.messages,...(input.profileSources??[]),...(input.materialsProtocol===3?input.recoveryReviewMessages??[]:[])].map(message=>[message.id,message]));
-        for(const update of profile.updates??[]) for(const evidence of update.evidence) {
+        for(const update of hasProfileMutation ? profile.updates??[] : []) for(const evidence of update.evidence) {
           const source=evidenceSources.get(evidence.messageId)!;
           const target=normalizedFacts.findIndex(fact=>sameFactContent(fact,profile.facts[update.factIndex]!));
           this.db.prepare('INSERT OR IGNORE INTO person_profile_subject_updates VALUES (?,?,?,?,?,?,?)')
             .run(profile.personId,profile.baseVersion+1,target,evidence.messageId,source.personId!,
               JSON.stringify({messageId:evidence.messageId,subjectKind:evidence.subjectKind}),timestamp());
         }
-        for(const result of pendingResults) {
+        for(const result of hasProfileMutation ? pendingResults : []) {
           const capturedItem=baseline.pending!.find(item=>item.id===result.pendingId)!;
           const mergedFact=result.status==='merged'?profile.facts[result.factIndex]:undefined;
           const normalizedIndex=mergedFact?normalizedFacts.findIndex(fact=>sameFactContent(fact,mergedFact)):null;

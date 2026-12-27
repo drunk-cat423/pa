@@ -36,6 +36,19 @@ export interface ProfileFact {
 }
 export interface PersonProfilePending { id: string; content: string; sourceMessageId: string; sourceType: EvidenceType; subject?: ProfileSubjectEvidence }
 export interface ProfileFactUpdate { factIndex: number; baselineFactIndexes?: number[]; evidence: ProfileSubjectEvidence[] }
+export type ProfileObservationStatus = 'open' | 'promoted' | 'dismissed' | 'expired';
+export interface ProfileObservation {
+  id: string; personId: string; content: string; sourceIds: string[]; createdAt: string; updatedAt: string;
+  expiresAt: string; status: ProfileObservationStatus; revision: number; sceneIds?: string[];
+  lastEvidenceAt?: string; lastSceneConversationId?: string;
+}
+export type ProfileObservationOperation =
+  | { kind: 'observe'; content: string; sourceIds: string[] }
+  | { kind: 'support'; observationId: string; sourceIds: string[] }
+  | { kind: 'confirm'; observationId: string; sourceIds: string[] }
+  | { kind: 'correct'; observationId: string; content: string; sourceIds: string[] }
+  | { kind: 'deny'; observationId: string; sourceIds: string[] }
+  | { kind: 'denyInference'; factIndex: number; sourceIds: string[] };
 export type ProfilePendingResult =
   | { pendingId: string; status: 'merged'; factIndex: number }
   | { pendingId: string; status: 'superseded'; replacementMessageId: string }
@@ -98,6 +111,8 @@ export interface AutoMemoryTaskInput {
   mode?: 'messages' | 'profiles' | 'self';
   job: AutoMemoryJob; roomType: 'private' | 'group'; messages: AutoMemoryMessage[];
   previousSummary?: string; profiles: PersonProfile[]; selfProfile?: SelfProfileSnapshot;
+  /** Background-only snapshot for one profile component. */
+  profileObservations?: ProfileObservation[];
   deferredRanges?: { startSeq: number; endSeq: number }[];
   selfProfileBudgetBytes?: number;
   outputBudget?: { summaryCharacters: number; topicCount: number; topicCharacters: number; topicTotalCharacters: number };
@@ -117,6 +132,7 @@ export interface ValidatedExtract {
   topics: { summary: string; messageIds: string[]; sourceRange?: MemorySourceRange }[];
   fragments: { personId: string; content: string; sourceType: EvidenceType; messageIds: string[]; topicIndex?: number }[];
   profiles: PersonProfile[];
+  profileObservations?: ProfileObservationOperation[];
   continuationSummary?: string;
   selfProfile?: SelfProfileProposal;
   /** Worker-authored ranges of completed message steps, never model output. */

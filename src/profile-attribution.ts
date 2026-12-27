@@ -7,6 +7,10 @@ export interface ProfileSubjectEvidence {
   subjectQuote: string;
 }
 export interface ProfileSubjectCandidate { personId: string; senderId: string; name?: string }
+export function isVerifiedOwnProfileSource(message: Pick<AutoMemoryMessage, 'role'|'personId'|'conversationId'>,
+  personId: string, conversationId: string): boolean {
+  return message.role === 'user' && message.personId === personId && message.conversationId === conversationId;
+}
 export class ProfileAttributionError extends Error {
   constructor() { super('画像对象无法从原文可靠确认，或与实际身份不一致；本次未保存画像。'); this.name = 'ProfileAttributionError'; }
 }

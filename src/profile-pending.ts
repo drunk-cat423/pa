@@ -43,6 +43,12 @@ export function assertProfileEvidenceStrength(fact: ProfileFact, baseline: Perso
   if (!fact.messageIds.some(id => explicit.has(id))) throw new Error('人物画像改写不能把旧转述或推断提升为本人自述。');
 }
 
+export function assertProfileClaimPriority(fact: ProfileFact, replacedFacts: readonly ProfileFact[]): void {
+  if (fact.sourceType === 'inference' && replacedFacts.some(previous => previous.sourceType === 'self')) {
+    throw new Error('模型推断不能覆盖本人明确陈述。');
+  }
+}
+
 /** Pure validation; only the store may resolve the captured queue entries atomically. */
 export function validateProfilePendingResults(profile: PersonProfile, baseline: PersonProfile,
   input: AutoMemoryTaskInput): ProfilePendingResult[] {

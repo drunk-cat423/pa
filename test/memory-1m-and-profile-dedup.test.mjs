@@ -76,7 +76,7 @@ test('writeProfile 零变更跳过：materialsProtocol=3 无实质变更且无�
     if (input.mode === 'messages') return { topics: [], profiles: [] };
     const personId = input.profiles[0].personId;
     if (['p1', 'p2', 'p3'].includes(personId)) {
-      return { changes: [{ content: `${personId}喜欢编程`, sources: [payload.sources[0].id] }], discardPending: [] };
+      return { changes: [{ content: `${personId}喜欢编程`, evidenceType:'self',sources: [payload.sources[0].id] }], discardPending: [] };
     }
     return { changes: [], discardPending: [] };
   });

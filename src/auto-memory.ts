@@ -11,6 +11,7 @@ import { assertProfileCapacity, PersonProfileCapacityError, profileCapacity } fr
 import { assertProfileEvidenceStrength, assertLiveProfileProtocol, assertProfileProtocol, PersonProfileProtocolError, validateProfilePendingResults } from './profile-pending.js';
 import { accumulateProfileUpdates, normalizeProfileUpdates, validateProfileUpdates } from './profile-updates.js';
 import { materialProfileSources } from './material-profile-wire.js';
+import { validateProfileObservationOperations } from './profile-observations.js';
 import { assertMemoryOutputFits, assertMemorySourceRange, assertProcessedRanges, COMPACT_TOPIC_LIMITS,
   memoryOutputBudget, memorySourceRange, MemoryOutputBudgetError, profileOutputTarget } from './memory-work.js';
 
@@ -89,7 +90,10 @@ function validateExtractProposal(value: unknown, input: AutoMemoryTaskInput, mer
     const proposal = value;
     if (['topics', 'fragments', 'ignoredMessageIds'].some(key => proposal[key] !== undefined
       && (!Array.isArray(proposal[key]) || proposal[key].length > 0))
-      || value.continuationSummary !== undefined || value.selfProfile !== undefined) throw new Error('画像任务只能返回人物画像。');
+      || value.continuationSummary !== undefined || value.selfProfile !== undefined
+      || (value.profileObservations !== undefined && (!Array.isArray(value.profileObservations) || input.memoryVersion !== 2))) {
+      throw new Error('画像任务只能返回人物画像。');
+    }
     value = { ...value, topics: [], fragments: [], ignoredMessageIds: [] };
   }
   if (!record(value) || !Array.isArray(value.topics) || !Array.isArray(value.fragments)
@@ -138,12 +142,16 @@ function validateExtractProposal(value: unknown, input: AutoMemoryTaskInput, mer
       ...(people.get(personId)?.facts ?? []).filter(old => input.profileProtocol === 2 || sameFactContent(old, v as unknown as ProfileFact)).flatMap(old => old.messageIds)] : []);
     const allowed = new Map([...input.messages,...(input.materialsProtocol === 3 ? materialProfileSources(input, people.get(personId)!).values() : []),...(input.profileSources ?? []).filter(message => captured.some(item => item.sourceMessageId === message.id)||priorIds.has(message.id))]
       .map(message => [message.id,message]));
+    const observationSourceIds = new Set(input.memoryVersion === 2
+      ? (input.profileObservations ?? []).filter(item => item.personId === personId && item.status === 'open').flatMap(item => item.sourceIds) : []);
     if (!Array.isArray(v.messageIds) || !v.messageIds.length || new Set(v.messageIds).size !== v.messageIds.length
-      || v.messageIds.some(id => typeof id !== 'string' || !allowed.has(id) || allowed.get(id)!.role !== 'user')) throw new Error('人物事实必须引用有效原始真人消息。');
-    const human = v.messageIds.map(id => allowed.get(id)!);
+      || v.messageIds.some(id => typeof id !== 'string' || (!allowed.has(id) && !observationSourceIds.has(id))
+        || (allowed.has(id) && allowed.get(id)!.role !== 'user'))) throw new Error('人物事实必须引用有效原始真人消息。');
+    const human = v.messageIds.flatMap(id => allowed.has(id) ? [allowed.get(id)!] : []);
     if (!human.length || (v.sourceType === 'self' && human.some(message => message.personId !== personId))) {
       throw new Error('人物事实缺少本人自述或有效原始依据。');
     }
+    if (v.sourceType === 'self' && v.messageIds.some(id => !allowed.has(id))) throw new Error('不能把旧观察推断升级成本人自述。');
     if (input.profileProtocol === 2 && profileFact && !inherited) {
       assertProfileEvidenceStrength(v as unknown as ProfileFact, people.get(personId)!, input);
     }
@@ -188,13 +196,18 @@ function validateExtractProposal(value: unknown, input: AutoMemoryTaskInput, mer
       || updated.has(profile.personId) || profile.baseVersion !== people.get(profile.personId)!.baseVersion
       || !Array.isArray(profile.facts) || (!mergedProfile && profile.facts.length > 200)) throw new Error('人物画像版本或结构无效。');
     updated.add(profile.personId);
-    validateProfileUpdates(profile as unknown as PersonProfile,people.get(profile.personId)!,input);
+    validateProfileUpdates(profile as unknown as PersonProfile,people.get(profile.personId)!,input,
+      Array.isArray(value.profileObservations) ? value.profileObservations as NonNullable<ValidatedExtract['profileObservations']> : []);
     profile.facts.forEach(item => fact(item, profile.personId as string, true));
     if (input.profileProtocol !== 2 && profile.pendingIds !== undefined && (!Array.isArray(profile.pendingIds) || new Set(profile.pendingIds).size !== profile.pendingIds.length
       || profile.pendingIds.some(id => {
         const pending = people.get(profile.personId as string)!.pending?.find(item => item.id === id);
         return !pending || !(profile.facts as ProfileFact[]).some(item => item.messageIds.includes(pending.sourceMessageId));
       }))) throw new Error('只能归档已捕获且保留来源的人物待整理条目。');
+  }
+  if (value.profileObservations !== undefined) {
+    if (input.memoryVersion !== 2 || input.mode !== 'profiles') throw new Error('待观察操作只能出现在新版单人物画像步骤。');
+    validateProfileObservationOperations(value.profileObservations as NonNullable<ValidatedExtract['profileObservations']>, input);
   }
   if (input.profileProtocol === 2 && input.mode !== 'messages' && input.mode !== 'self') for (const baseline of input.profiles) {
     const capacity = profileCapacity(baseline);
@@ -783,6 +796,8 @@ export class BackgroundMemory {
     const allSources = new Map([...(input.profileSources ?? []), ...input.messages].map(message => [message.id, message]));
     const chunk: AutoMemoryTaskInput = { ...input, ...(item.mode ? { mode: item.mode } : {}),
       messages: input.messages.filter(message => ids.has(message.id)), profiles,
+      ...(input.memoryVersion===2 ? { profileObservations: item.mode==='profiles'
+        ? (input.profileObservations??[]).filter(observation=>people.has(observation.personId)) : [] } : {}),
       profileFragments: fragments, profileSources: [...allSources.values()].filter(message => sourceIds.has(message.id)),
       ...(progress.summary ? { previousSummary: progress.summary } : {}) };
     if (input.extractionProtocol === 2) {

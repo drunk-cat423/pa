@@ -14,6 +14,13 @@ export const PERSON_PROFILE_TARGET = Object.freeze({
   maxStructureBytes: Math.floor(PERSON_PROFILE_LIMITS.maxStructureBytes * PERSON_PROFILE_LIMITS.softRatio),
 });
 
+export const PERSON_PROFILE_OBSERVATION_LIMITS = Object.freeze({
+  maxActive: 12,
+  expiresAfterMs: 30 * 86_400_000,
+  maxContentChars: 160,
+});
+export const PROFILE_OBSERVATION_SCENE_GAP_MS = 4 * 60 * 60_000;
+
 /** Both model protocols use the same limits as persistence. These are caps, not reserved space. */
 export function personProfileCapacityPrompt(): string {
   const limits = PERSON_PROFILE_LIMITS, target = PERSON_PROFILE_TARGET;
