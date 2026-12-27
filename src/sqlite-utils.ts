@@ -159,6 +159,20 @@ export function tableExists(db: DatabaseSync, tableName: string): boolean {
   return Boolean(row);
 }
 
+export function safeCount(db: DatabaseSync, tableName: string): number {
+  if (!tableExists(db, tableName)) return 0;
+  return Number(db.prepare(`SELECT COUNT(*) AS count FROM ${tableName}`).get()?.count ?? 0);
+}
+
+export function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string') return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 /** Return the set of column names for `tableName`, or an empty set if the table does not exist. */
 export function tableColumns(db: DatabaseSync, tableName: string): Set<string> {
   if (!tableExists(db, tableName)) return new Set();

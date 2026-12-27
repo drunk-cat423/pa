@@ -1,7 +1,6 @@
 import { lstatSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { safeCount, safeJsonParse, withReadOnlyDb } from './console-data.js';
-import { isRegularNonSymlinkFile, tableColumns, tableExists } from './sqlite-utils.js';
+import { isRegularNonSymlinkFile, safeCount, safeJsonParse, tableColumns, tableExists, withReadOnlyDatabase as withReadOnlyDb } from './sqlite-utils.js';
 
 const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;

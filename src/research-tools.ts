@@ -59,7 +59,4 @@ export interface ResearchRuntimeOptions {
   onFinalResponse?(response: { stopReason: string }): void;
 }
 
-// Minimal fallback exports kept for runtime.ts until phase-less call paths are retired.
 export const RESEARCH_STAGE_PROMPT = `你是后台研究阶段执行器，仅依据已提供材料完成当前阶段，不虚构来源或权限。`;
-
-export const RESEARCH_WORKER_PROMPT = RESEARCH_STAGE_PROMPT;

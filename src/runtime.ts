@@ -21,7 +21,7 @@ import { MemoryError, type MemoryRef } from './memory-types.js';
 import { searchDeepSeek, WebSearchError, WebSearchPersistenceError, type SearchDateRange } from './web-search.js';
 import { WebFetchReader } from './web-fetch-reader.js';
 import { WebFetchError } from './web-fetch.js';
-import { RESEARCH_TOOL_SPECS, RESEARCH_USAGE_PROMPT, RESEARCH_WORKER_PROMPT, RESEARCH_STAGE_PROMPT,
+import { RESEARCH_TOOL_SPECS, RESEARCH_USAGE_PROMPT, RESEARCH_STAGE_PROMPT,
   type ResearchToolContext, type ResearchToolName, type ResearchRuntimeOptions, type ResearchRuntimeEvent } from './research-tools.js';
 import { REMINDER_TOOL_SPECS, REMINDER_USAGE_PROMPT, type ReminderToolContext, type ReminderToolName } from './reminder-tools.js';
 import { CODEX_READ_TOOL, COORDINATOR_TOOL_SPECS, COORDINATOR_USAGE_PROMPT,
@@ -189,7 +189,7 @@ export async function openConversation(config: PaConfig, conversationId: string,
     const searchEnabled = Boolean(webToolsEnabled && options.enableSearch && config.search?.enabled);
     const fetchEnabled = Boolean(webToolsEnabled && options.enableSearch && config.fetch?.enabled);
     const systemPrompt = options.research ? options.research.systemPrompt
-      ?? (options.research.phase ? RESEARCH_STAGE_PROMPT : RESEARCH_WORKER_PROMPT) : COMPANION_PROMPT;
+      ?? RESEARCH_STAGE_PROMPT : COMPANION_PROMPT;
     const channelReminderProtocol = options.enableSearch ? '\n' + REMINDER_USAGE_PROMPT : '';
     const coordinatorToolsEnabled = options.enableTaskCoordinator && config.taskCoordinator?.enabled === true;
     const projectRead = coordinatorToolsEnabled ? config.codexRead : undefined;

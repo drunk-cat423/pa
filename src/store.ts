@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { SessionIntegrityStore } from './session-integrity-store.js';
 import { WorkLedgerStore } from './work-ledger-store.js';
 import { isDeepStrictEqual } from 'node:util';
 import { MemoryError } from './memory-types.js';
@@ -214,7 +213,6 @@ export class ConversationStore {
   readonly databasePath: string;
   readonly autoMemory: AutoMemoryStore;
   readonly research: ResearchStore;
-  readonly sessionIntegrity: SessionIntegrityStore;
   readonly workLedger: WorkLedgerStore;
   private readonly db: DatabaseSync;
   private closed = false;
@@ -233,7 +231,6 @@ export class ConversationStore {
       this.enableWal();
       this.autoMemory = new AutoMemoryStore(this.db, operation => this.memoryTransaction(operation));
       this.research = new ResearchStore(this.db, operation => this.memoryTransaction(operation), dirname(this.databasePath));
-      this.sessionIntegrity = new SessionIntegrityStore(this.db);
       this.workLedger = new WorkLedgerStore(this.db,operation=>this.memoryTransaction(operation));
     } catch (error) {
       this.db.close();

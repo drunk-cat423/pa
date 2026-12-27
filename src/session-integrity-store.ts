@@ -1,11 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
 
-export type SessionCheckpoint = {
-  id: number; conversationId: string; file: string; runId: string; inputMessageId: string;
-  status: 'dirty' | 'verified' | 'corrupt'; revision: number; verifiedRevision: number | null;
-  hash: string | null; sqlHash: string | null; error: string | null;
-};
-
 const SESSION_INTEGRITY_TRIGGERS = [
   'session_integrity_runs_insert',
   'session_integrity_runs_update',
@@ -41,73 +35,4 @@ export function migrateSessionIntegrity(db: DatabaseSync): void {
   INSERT INTO session_integrity(conversation_id,file,run_id,input_message_id,status,revision,changed_at)
     SELECT conversation_id,pi_session_file,id,input_message_id,'dirty',1,strftime('%Y-%m-%dT%H:%M:%fZ','now')
     FROM agent_runs WHERE pi_session_file IS NOT NULL;`);
-}
-
-function checkpoint(row: Record<string, unknown>): SessionCheckpoint {
-  return { id: Number(row.id), conversationId: String(row.conversation_id), file: String(row.file),
-    runId: String(row.run_id), inputMessageId: String(row.input_message_id),
-    status: row.status as SessionCheckpoint['status'], revision: Number(row.revision),
-    verifiedRevision: row.verified_revision === null ? null : Number(row.verified_revision),
-    hash: row.hash === null ? null : String(row.hash), sqlHash:row.sql_hash===null?null:String(row.sql_hash),
-    error: row.error === null ? null : String(row.error) };
-}
-
-export class SessionIntegrityStore {
-  constructor(private readonly db: DatabaseSync) {}
-
-  pending(conversationId: string, afterId = 0, limit = 64): SessionCheckpoint[] {
-    return this.db.prepare(`SELECT * FROM session_integrity WHERE conversation_id=? AND status='dirty' AND id>? ORDER BY id LIMIT ?`)
-      .all(conversationId, afterId, limit).map(checkpoint);
-  }
-
-  page(conversationId: string, afterId = 0, limit = 64): SessionCheckpoint[] {
-    return this.db.prepare('SELECT * FROM session_integrity WHERE conversation_id=? AND id>? ORDER BY id LIMIT ?')
-      .all(conversationId, afterId, limit).map(checkpoint);
-  }
-
-  problem(conversationId: string): SessionCheckpoint | undefined {
-    const row = this.db.prepare("SELECT * FROM session_integrity WHERE conversation_id=? AND status='corrupt' ORDER BY id LIMIT 1").get(conversationId);
-    return row ? checkpoint(row) : undefined;
-  }
-
-  forFile(file: string): SessionCheckpoint | undefined {
-    const row = this.db.prepare('SELECT * FROM session_integrity WHERE file=?').get(file);
-    return row ? checkpoint(row) : undefined;
-  }
-
-  snapshot(entry: SessionCheckpoint) {
-    return this.db.prepare(`SELECT r.id,r.conversation_id,r.pi_session_file,r.input_message_id,r.status,
-      u.id AS user_id,u.conversation_id AS user_conversation,u.role AS user_role,u.pi_entry_id AS user_entry,
-      coalesce(u.model_input_text,u.text) AS user_text,u.text AS raw_user_text,r.response_message_id,
-      a.id AS assistant_id,a.conversation_id AS assistant_conversation,a.role AS assistant_role,
-      a.pi_entry_id AS assistant_entry,a.text AS assistant_text
-      FROM agent_runs r LEFT JOIN messages u ON u.id=r.input_message_id LEFT JOIN messages a ON a.id=r.response_message_id
-      WHERE r.id=?`).get(entry.runId);
-  }
-
-  canonicalMessages(conversationId: string, afterRowid = 0, limit = 64) {
-    return this.db.prepare(`SELECT m.rowid,m.role,m.pi_entry_id,coalesce(m.model_input_text,m.text) AS text
-      FROM session_integrity_canonical_messages link JOIN messages m ON m.rowid=link.message_rowid AND m.id=link.message_id
-      WHERE link.conversation_id=? AND link.message_rowid>? ORDER BY link.message_rowid LIMIT ?`).all(conversationId,afterRowid,limit);
-  }
-
-  verified(entry: SessionCheckpoint, hash: string, sqlHash: string): boolean {
-    return this.db.prepare(`UPDATE session_integrity SET status='verified',verified_revision=revision,hash=?,sql_hash=?,
-      verified_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),audited_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),error=NULL
-      WHERE id=? AND revision=? AND status=?`).run(hash,sqlHash,entry.id,entry.revision,entry.status).changes === 1;
-  }
-
-  corrupt(entry: SessionCheckpoint, error: string): boolean {
-    return this.db.prepare(`UPDATE session_integrity SET status='corrupt',error=?,audited_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND revision=?`)
-      .run(error,entry.id,entry.revision).changes === 1;
-  }
-
-  sweepCursor(conversationId: string): number {
-    return Number(this.db.prepare('SELECT last_id FROM session_integrity_sweeps WHERE conversation_id=?').get(conversationId)?.last_id ?? 0);
-  }
-
-  advanceSweep(conversationId: string, lastId: number): void {
-    this.db.prepare(`INSERT INTO session_integrity_sweeps VALUES(?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))
-      ON CONFLICT(conversation_id) DO UPDATE SET last_id=excluded.last_id,updated_at=excluded.updated_at`).run(conversationId,lastId);
-  }
 }
