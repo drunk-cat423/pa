@@ -1895,7 +1895,27 @@ export class AutoMemoryStore {
       .all(topic.jobId, topic.sourceRange.startOrdinal, topic.sourceRange.endOrdinal);
     return rows.length > 0 && rows.every(row => activeMessageIds.has(String(row.message_id)));
   }
-  searchTopics(conversationId: string, query: { text: string; limit?: number; excludeActiveContextMessageIds?: readonly string[] }):
+  /** Historical scopes are retrieval context, not proof that each member supports a claim. */
+  topicSources(conversationId: string, topicId: string, beforeMessageId: string): string[] {
+    const boundary = this.contextBoundary(conversationId, beforeMessageId);
+    if (boundary === undefined) return [];
+    const sources = this.db.prepare(`WITH target AS (
+        SELECT id,job_id FROM memory_topics WHERE conversation_id=? AND id=?
+      ), members AS (
+        SELECT mt.message_id FROM target t JOIN memory_topic_messages mt ON mt.topic_id=t.id
+        UNION ALL
+        SELECT jm.message_id FROM target t JOIN memory_topic_scopes s ON s.topic_id=t.id
+        JOIN auto_memory_context_job_messages jm ON jm.job_id=t.job_id AND jm.ordinal BETWEEN s.start_ordinal AND s.end_ordinal
+        UNION ALL
+        SELECT jm.message_id FROM target t JOIN memory_topic_scopes s ON s.topic_id=t.id
+        JOIN auto_memory_material_job_messages jm ON jm.job_id=t.job_id AND jm.ordinal BETWEEN s.start_ordinal AND s.end_ordinal
+      ) SELECT members.message_id, visible.seq FROM members LEFT JOIN conversation_context_messages visible
+        ON visible.message_id=members.message_id AND visible.conversation_id=?`)
+      .all(conversationId,topicId,conversationId);
+    if (sources.some(row => row.seq == null || Number(row.seq) >= boundary)) return [];
+    return sources.map(row => String(row.message_id));
+  }
+  searchTopics(conversationId: string, query: { text: string; limit?: number; excludeActiveContextMessageIds?: readonly string[]; beforeMessageId?: string }):
     { status: 'ready'; topics: (TopicRecord & { score: number })[] } {
     const limit = query.limit ?? 5;
     if (typeof query.text !== 'string' || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('Topic查询参数无效。');
@@ -1913,9 +1933,11 @@ export class AutoMemoryStore {
       WHERE t.conversation_id=? AND memory_topic_fts MATCH ?
       ORDER BY lexical_score,t.id LIMIT ?`).all(conversationId, match, candidateLimit)
       .map(row => ({ ...this.topic(row), score: -Number(row.lexical_score) }));
-    const candidates = activeSet
-      ? rawCandidates.filter(topic => !this.topicInActiveContext(topic, activeSet))
-      : rawCandidates;
+    const candidates = rawCandidates.filter(topic => {
+      if (!query.beforeMessageId) return !activeSet || !this.topicInActiveContext(topic, activeSet);
+      const ids = this.topicSources(conversationId, topic.id, query.beforeMessageId);
+      return ids.length > 0 && (!activeSet || !ids.every(id => activeSet.has(id)));
+    });
     if (!candidates.length) return { status: 'ready', topics: [] };
     const topicCount = words.length >= 5
       ? Number(this.db.prepare('SELECT COUNT(*) AS count FROM memory_topics WHERE conversation_id=?').get(conversationId)?.count ?? 0)
@@ -1928,6 +1950,7 @@ export class AutoMemoryStore {
       if (words.length >= 5 && topicCount >= 4 && matched < 2 && topic.score < 1.0) return false;
       return true;
     }).slice(0, limit);
+    if (query.beforeMessageId) return { status: 'ready', topics: lexical };
     const topics = lexical.map(topic => {
       if (topic.sourceRange) return { ...topic, facts: [] };
       const facts = this.db.prepare(`SELECT DISTINCT f.id,f.person_id,f.content,f.source_type FROM person_fragments f

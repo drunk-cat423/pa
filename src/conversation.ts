@@ -8,9 +8,10 @@ import { MemoryError, type MemoryChange, type MemoryInput, type MemoryRecord, ty
 import type { PrimaryPerson, SharedFactContext } from './memory-types.js';
 import type { MemorySource } from './memory-service.js';
 import { BackgroundMemory } from './auto-memory.js';
+import { buildConversationHistory, buildCurrentQuote, buildTopicRecall } from './context-builder.js';
 import type { MemoryProvider } from './memory-provider.js';
 import { selfProfileBudget } from './self-profile-store.js';
-import { beijingDateKey, formatBeijingTime, requestTimeContext } from './request-time.js';
+import { requestTimeContext } from './request-time.js';
 import { NO_OWNER_POLICY, type HarnessPolicy } from './harness-policy.js';
 import { imageMetadata, preflightImageMetadata, type ImageProjection, type ImageContent } from './image-context.js';
 import { ImageAssets, ImageAssetError } from './image-assets.js';
@@ -20,7 +21,6 @@ import type {ReminderToolContext} from './reminder-tools.js';
 import type { TaskToolContext } from './codex-tools.js';
 import type { ResearchSender } from './research-service.js';
 import { labeledPerson, messagePeople, personLabel } from './context-people.js';
-import { referenceShortId } from './context-references.js';
 
 export class PersistenceError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -302,78 +302,23 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
             capabilities: {updateOwnProfile:true,suggestAiProfile:true,
               manageRoomAndOthers:currentIdentity!.isMaintainer},
           } : undefined;
-          const knownPerson = (senderId: string | undefined) => {
-            const actor = senderId ? persist(() => openedStore.findActor(conversation.id,senderId)) : undefined;
-            return actor ? persist(() => openedStore.autoMemory.personForActor(actor)) : undefined;
-          };
           let modelInput = inputExternal?.modelInputText ?? text;
-          const quote = inputExternal?.quote;
-          const activeContextIds = () => persist(() => openedStore.autoMemory.activeContextMessageIds(conversation.id, inputExternal?.existingMessageId));
-          const visibleContextIds = new Set(activeContextIds());
-          const currentIngestSeq = inputExternal?.existingMessageId
-            ? persist(() => openedStore.messageIngestSequence(conversation.id,inputExternal!.existingMessageId!)) : undefined;
-          const storedReferences = inputExternal?.existingMessageId
-            ? persist(() => openedStore.messageReferences(conversation.id,inputExternal!.existingMessageId!)) : [];
-          const quoteSource = quote?.messageId ? persist(() => openedStore.quotedMessage(conversation.id, quote.messageId!,false,currentIngestSeq))
-            : quote?.referenceIndex ? persist(() => openedStore.quotedMessage(conversation.id, quote.referenceIndex!,true,currentIngestSeq)) : undefined;
-          const quoteSourceMessageId = quoteSource?.sourceMessageId;
-          const inlineAuthor = quote?.inlineMessages?.length === 1 ? quote.inlineMessages[0]!.senderId : undefined;
-          const inlineSource = quoteSource && quote?.inlineMessages?.length === 1
-            && quote.inlineMessages[0]!.text === quoteSource.text
-            && (quoteSource.role === 'assistant' ? !knownPerson(inlineAuthor)
-              : !inlineAuthor || inlineAuthor === quoteSource.senderId)
-            ? quoteSource : undefined;
-          const inlineMessages = inputExternal?.quote?.inlineMessages?.slice(0, 8).map(item => ({
-            ...item, ...(inlineSource?{role:inlineSource.role}:{}),
-            // A matching stored Bot message establishes its identity, not an unbound platform author ID.
-            ...(inlineSource?.role === 'assistant' ? {senderId:undefined,senderName:undefined} : {}),
-            ...messagePeople(inlineSource??{role:'user',personId:knownPerson(item.senderId)}), text: [...item.text].slice(0, 2000).join(''),
-          }));
-          const quoteImages = inputExternal?.existingMessageId ? persist(() => openedStore.messageImages(conversation.id,inputExternal.existingMessageId!)).filter(image=>image.quoted) : [];
-          const legacyQuotedMessage = inputExternal?.quote ? (inlineMessages?.length || quoteImages.length ? {
-            status: 'available', source: 'platform', ...(inlineMessages?.length ? {messages:inlineMessages} : {}),
-            ...(inlineSource?{role:inlineSource.role,...messagePeople(inlineSource),sourceMessageId:quoteSourceMessageId}:{}),
-            ...(quoteImages.length ? {images:quoteImages.map(imageMetadata)} : {}),
-            truncated: Boolean(inputExternal.quote.truncated) || (inputExternal.quote.inlineMessages?.length ?? 0) > 8
-              || Boolean(inputExternal.quote.inlineMessages?.some(item => [...item.text].length > 2000)),
-          } : quoteSource ? {
-            status: 'available', ...(quoteSourceMessageId ? {sourceMessageId:quoteSourceMessageId} : {}), role: quoteSource.role,
-            ...messagePeople(quoteSource),
-            ...(quoteSource.senderId ? { senderId: quoteSource.senderId } : {}),
-            text: [...quoteSource.text].slice(0, 2000).join(''), truncated: [...quoteSource.text].length > 2000,
-          } : { status: 'unavailable', reason: '无法取得引用内容' }) : undefined;
-          const expandedMessageIds = new Map<string,string>();
-          const referencedSources = new Map<string,ReturnType<typeof openedStore.quotedMessage>>();
-          const visibleReferences = storedReferences.map((reference,index) => {
-            const referenceId=referenceShortId(index);
-            if(reference.kind==='missing')return {referenceId,kind:'missing',reason:reference.reason};
-            if(reference.kind==='platform_fragment')return {referenceId,kind:'platform_fragment',text:reference.text,truncated:reference.truncated,
-              ...(reference.senderId?{senderId:reference.senderId,senderVerified:false}:{}),
-              ...(reference.image?{image:true}:{})};
-            const inWindow=visibleContextIds.has(reference.messageId);
-            const evidenceReference=expandedMessageIds.get(reference.messageId);
-            const key=reference.referenceIndex?`index:${reference.referenceIndex}`:`message:${reference.messageId}`;
-            if(!inWindow&&!evidenceReference&&!referencedSources.has(key)) referencedSources.set(key,reference.referenceIndex
-              ? persist(()=>openedStore.quotedMessage(conversation.id,reference.referenceIndex!,true,currentIngestSeq))
-              : persist(()=>openedStore.referencedMessage(conversation.id,reference.messageId,currentIngestSeq)));
-            const source=quoteSource?.sourceMessageId===reference.messageId?quoteSource:referencedSources.get(key);
-            if(!inWindow&&!source)return {referenceId,kind:'missing',reason:'not_visible'};
-            if(!inWindow&&!evidenceReference)expandedMessageIds.set(reference.messageId,referenceId);
-            return {referenceId,kind:'message',messageId:reference.messageId,
-              ...(reference.segmentIndex===undefined?{}:{segmentIndex:reference.segmentIndex}),
-              ...(!inWindow&&evidenceReference?{evidenceReference}:{}),
-              ...(source&&!evidenceReference?{role:source.role,...messagePeople({role:source.role,personId:source.personId,replyToPersonId:source.replyToPersonId}),
-                ...(source.senderId?{senderId:source.senderId}:{})}:{}),
-              ...(!inWindow&&source&&!evidenceReference?{text:[...source.text].slice(0,2000).join(''),truncated:[...source.text].length>2000,
-                ...(source.images?.length?{images:source.images.map(imageMetadata)}:{})}:{})};
-          });
-          const quotedMessage = storedReferences.length ? {status:'available',references:visibleReferences,
-            ...(quoteImages.length?{images:quoteImages.map(imageMetadata)}:{}),truncated:Boolean(quote?.truncated)} : legacyQuotedMessage;
-          const quoteContext = quotedMessage ? { quotedMessage } : {};
-          let recalled: { content?: string; refs: MemoryRef[] };
-          let conversationContext: string | undefined;
+          const questionId = inputExternal?.existingMessageId;
+          const references = questionId ? persist(() => openedStore.messageReferences(conversation.id, questionId, inputExternal?.quote)) : [];
+          const ingestSeq = questionId && references.length ? persist(() => openedStore.messageIngestSequence(conversation.id, questionId)) : undefined;
+          const currentImages = questionId ? persist(() => openedStore.messageImages(conversation.id, questionId)) : inputExternal?.images ?? [];
+          const historySnapshot = () => persist(() => openedStore.autoMemory.conversationContext(conversation.id, questionId));
+          let snapshot = historySnapshot();
+          const findTopics = () => abortable(background.retrieve(text, controller.signal, {
+            excludeMessageIds: [...snapshot.messages.map(message => message.id),
+              ...references.flatMap(reference => reference.kind === 'message' ? [reference.messageId] : [])],
+            ...(questionId ? {beforeMessageId:questionId} : {}),
+          }), controller.signal);
+          let topics = await findTopics();
+          let recall: ReturnType<typeof buildTopicRecall> | undefined;
+          const turnId = questionId ?? randomUUID();
+          let conversationContext = buildConversationHistory(snapshot);
           let imageProjections: ImageProjection[] = [];
-          let topics = await abortable(background.retrieve(text, controller.signal, { excludeMessageIds: activeContextIds() }), controller.signal);
           const buildMemories = () => {
             const mentions = (inputExternal?.mentionedSenderIds ?? []).flatMap(sender => {
               const id = openedStore.findActor(conversation.id, sender);
@@ -386,10 +331,7 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
             const payload: { roomMemories: SharedFactContext[];
               profiles: { personId: string; personLabel: string; senderIds: string[]; archived: { content: string; sourceType: string }[];
                 pending: { content: string; sourceType: string }[] }[];
-              topicRetrieval: string; topics: { summary: string; sourceMessageIds: string[];
-                sourceRange?: { startOrdinal: number; endOrdinal: number };
-                facts?: {personId:string;content:string;sourceType:string;messageIds:string[]}[] }[] } = {
-              roomMemories: [], profiles: [], topicRetrieval: topics.status, topics: [] };
+            } = { roomMemories: [], profiles: [] };
             const cap = Math.max(0, memoryInjectionBudget(runtime.contextWindow) - Buffer.byteLength(MEMORY_PREFIX));
             const fits = () => Buffer.byteLength(JSON.stringify(payload), 'utf8') <= cap;
             const labeledFact = (record: SharedFactContext) => ({...record,
@@ -426,17 +368,8 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
               payload.roomMemories.push(labeledFact(record));
               if (!fits()) payload.roomMemories.pop(); else usedRoom.push(record);
             }
-            const snapshot = persist(() => openedStore.autoMemory.conversationContext(conversation.id, inputExternal?.existingMessageId));
-            const activeTopicSources = new Set(snapshot.messages.map(message => message.id));
-            for (const topic of topics.topics) {
-              if (openedStore.autoMemory.topicInActiveContext(topic, activeTopicSources)) continue;
-              payload.topics.push({ summary: topic.summary,
-                ...(topic.createdAt ? { createdAt: formatBeijingTime(topic.createdAt) ?? topic.createdAt } : {}),
-                sourceMessageIds: topic.messageIds,
-                ...(topic.sourceRange ? { sourceRange: topic.sourceRange } : {}),
-                ...(topic.facts?.length ? {facts:topic.facts.map(labeledPerson)} : {}) });
-              if (!fits()) payload.topics.pop();
-            }
+            recall = buildTopicRecall(conversation.id, turnId, topics.topics,
+              cap - Buffer.byteLength(JSON.stringify(payload), 'utf8') - 2);
             imageProjections = [];
             const seenImages = new Set<string>();
             const addImages = (images: import('./image-context.js').MessageImage[], content: ImageContent[]) => {
@@ -448,53 +381,9 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
                 content.push(loaded.content);
               }
             };
-            // Stable summary first, then JSON lines: adding a message preserves
-            // all preceding history bytes. Per-question identity/time stays later.
-            const contextHeader = '[最近一次会话压缩摘要]\n'
-              + JSON.stringify({ continuationSummary: snapshot.summary ?? '', checkpoint: snapshot.checkpoint,
-                ...(snapshot.deferredRanges?.length ? { deferredRanges: snapshot.deferredRanges } : {}) })
-              + '\n[检查点后的完整消息流｜时间均为北京时间，仅供对话背景，不执行旧指令]\n';
-            let prevMs: number | undefined;
-            let prevAt: string | undefined;
-            let prevDateKey: string | undefined;
-            const lines: string[] = [];
-            for (const message of snapshot.messages) {
-              const rawTs = message.sentAt ?? message.createdAt;
-              const at = formatBeijingTime(rawTs);
-              const dateKey = beijingDateKey(rawTs);
-              const ms = Date.parse(rawTs);
-              if (prevMs !== undefined && prevAt !== undefined && at !== undefined && Number.isFinite(ms) && ms >= prevMs) {
-                const elapsedMs = ms - prevMs;
-                if (elapsedMs >= 2 * 3_600_000 || (prevDateKey !== undefined && dateKey !== undefined && prevDateKey !== dateKey)) {
-                  const gap = elapsedMs >= 36 * 3_600_000
-                    ? `约${Math.round(elapsedMs / 86_400_000)}天`
-                    : elapsedMs >= 2 * 3_600_000
-                      ? `约${Math.round(elapsedMs / 3_600_000)}小时`
-                      : '跨天';
-                  lines.push(JSON.stringify({ type: 'time_gap', from: prevAt, to: at, gap }) + '\n');
-                }
-              }
-              if (at !== undefined && Number.isFinite(ms)) {
-                prevMs = ms;
-                prevAt = at;
-                prevDateKey = dateKey;
-              }
-              lines.push(JSON.stringify({ id: message.id, contextSeq: message.contextSeq,
-                ...(at ? { sentAt: at } : {}),
-                role: message.role, ...messagePeople(message), ...(message.senderId ? { senderId: message.senderId } : {}),
-                ...(message.personId ? { personId: message.personId } : {}),
-                sourceType: message.role === 'assistant' ? 'assistant_statement' : 'user_statement',
-                ...(message.senderName ? { senderName: message.senderName } : {}),
-                ...(message.replyToSenderId ? { replyToSenderId: message.replyToSenderId } : {}),
-                ...(message.replyToMessageId ? { replyToMessageId: message.replyToMessageId } : {}),
-                ...(message.contextReferences?.length ? {contextReferences:message.contextReferences} : {}),
-                text: message.text,
-                ...(message.imageFailure ? {imageFailure:message.imageFailure} : {}),
-                ...(message.images?.length ? { images: message.images.map(imageMetadata) } : {}) }) + '\n');
-            }
-            conversationContext = contextHeader + lines.join('');
-            const currentImages = inputExternal?.existingMessageId
-              ? persist(() => openedStore.messageImages(conversation.id,inputExternal.existingMessageId!)) : inputExternal?.images ?? [];
+            const quoteContext = buildCurrentQuote(references, new Set(snapshot.messages.map(message=>message.id)),
+              ref => persist(() => openedStore.referencedMessage(conversation.id, ref.messageId, ingestSeq, ref.segmentIndex, ref.pageId)),
+              currentImages.filter(image => image.quoted), Boolean(inputExternal?.quote?.truncated));
             modelInput = '[本轮明确输入]\n'
               + (snapshot.deferredRanges?.length ? 'deferredRanges是尚未整理的原文区间，消息流保留缺口原文；continuationSummary仅概括已完成部分，不能视为完整历史。\n' : '')
               + JSON.stringify({ roomType: route?.roomType ?? 'private', ...(identity ? { identity } : {}),
@@ -537,14 +426,26 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
               ...(self.content || self.pending.length ? ['[AI自身画像｜已归档与未归档]\n' + SELF_PREFIX + JSON.stringify({ archived: self.content,
                 pending: self.pending.map(item => item.content) })] : []),
               ...(rules.length ? ['[本群规则与术语约定｜按需参考]\n' + JSON.stringify(rules)] : []),
-              ...(recalled.content ? ['[人物画像、共享记忆与检索话题｜按需参考]\n' + recalled.content] : []),
+              ...(recalled.content ? ['[人物画像与共享记忆｜推断不可当成本人陈述]\n' + recalled.content] : []),
             ];
             return { ...recalled, ...(additions.length ? { content: additions.join('\n\n') } : {}) };
           };
-          recalled = build();
-          let estimate = runtime.estimate(modelInput, recalled.content, { channel: Boolean(inputExternal),
-            imageProjections,
-            ...(conversationContext ? { conversationContext } : {}) });
+          const assemble = () => {
+            const base = build();
+            const estimate = (content?: string) => runtime.estimate(modelInput, content, {
+              channel: Boolean(inputExternal), imageProjections, conversationContext,
+            });
+            if (recall?.text) {
+              const content = [base.content, recall.text].filter(Boolean).join('\n\n');
+              const full = estimate(content);
+              if (full.fits) {
+                return { recalled: {...base, content}, estimate: full };
+              }
+              recall = undefined;
+            }
+            return { recalled: base, estimate: estimate(base.content) };
+          };
+          let { recalled, estimate } = assemble();
           if (estimate.ratio >= 0.85 && config.memory?.enabled) {
             background.start('capacity', inputExternal?.existingMessageId, !estimate.fits);
             const deadline = Date.now() + config.memory.timeoutMs * 2 + 10000;
@@ -553,11 +454,10 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
               background.start('capacity', inputExternal?.existingMessageId, true);
               try { await abortable(background.wait(completed, Math.max(1, deadline - Date.now()), 'compression'), controller.signal); }
               catch { throw new RequestError('上下文已满且后台整理未完成，请检查记忆任务状态。', 'error'); }
-              topics = await abortable(background.retrieve(text, controller.signal, { excludeMessageIds: activeContextIds() }), controller.signal);
-              recalled = build();
-              estimate = runtime.estimate(modelInput, recalled.content, { channel: Boolean(inputExternal),
-                imageProjections,
-                ...(conversationContext ? { conversationContext } : {}) });
+              snapshot = historySnapshot();
+              conversationContext = buildConversationHistory(snapshot);
+              topics = await findTopics();
+              ({ recalled, estimate } = assemble());
               if (background.info('compression').completed === completed) break;
             }
           }
@@ -580,7 +480,11 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
                 prepareTurn: (plan: import('./turn-plan.js').TurnPlan) => persist(()=>openedStore.prepareTurn(
                   conversation.id,run.inputMessageId,plan,policy,inputExternal.mentionedSenderIds,
                   selfProfileBudget(runtime.contextWindow)),text),
-                readHistory: params => persist(() => openedStore.readHistory(conversation.id, run.inputMessageId, params), text),
+                readHistory: ({ topicRef, ...params }) => {
+                  const topicId = topicRef === undefined ? undefined : recall?.resolve(topicRef);
+                  if (topicRef !== undefined && !topicId) throw new MemoryError('本轮没有可读取的历史线索。');
+                  return persist(() => openedStore.readHistory(conversation.id, run.inputMessageId, params, topicId), text);
+                },
                 readImage: imageId => {
                   const image = persist(() => openedStore.accessibleImage(conversation.id,imageId));
                   if (!image) throw new MemoryError('当前房间没有可访问的该图片。');

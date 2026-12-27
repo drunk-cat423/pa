@@ -989,10 +989,11 @@ export class BackgroundMemory {
       ...(input.previousContextSummary ? { contextSummary: input.previousContextSummary } : {}) };
   }
 
-  async retrieve(query: string, signal?: AbortSignal, options?: { excludeMessageIds?: readonly string[] }) {
+  async retrieve(query: string, signal?: AbortSignal, options?: { excludeMessageIds?: readonly string[]; beforeMessageId?: string }) {
     if (!this.config.memory?.enabled || signal?.aborted) return { status: 'unavailable' as const, topics: [] };
     return this.store.searchTopics(this.conversationId, {
       text: query, limit: 5,
+      ...(options?.beforeMessageId ? { beforeMessageId: options.beforeMessageId } : {}),
       ...(options?.excludeMessageIds?.length ? { excludeActiveContextMessageIds: options.excludeMessageIds } : {}),
     });
   }

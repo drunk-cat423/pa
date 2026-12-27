@@ -109,7 +109,7 @@ test('历史消息输出北京时间 sentAt 与跨天/间隔 time_gap，追加�
     contextWindow: 1000000,
     maxOutputTokens: 512,
     timeoutMs: 5000,
-    memory: { enabled: true, maxCalls: 0, timeoutMs: 5000 },
+    memory: { enabled: true, maxCalls: 0, timeoutMs: 5000, compressionIntervalDays: 0 },
   };
   const route = { channel: 'qq', accountId: 'bot', roomType: 'group', roomId: 'gap-room' };
   const conv = await openRecordedConversation(config, 'gap-room', route);
@@ -163,7 +163,7 @@ test('历史消息输出北京时间 sentAt 与跨天/间隔 time_gap，追加�
   assert.equal(gaps2[1].to, '2026-12-14 20:19');
   assert.match(gaps2[1].gap, /约2天/);
 
-  // Verify TopicRecord exposes createdAt and conversation injects createdAt into payload.topics.
+  // An archived topic keeps its date in the separate recall slot.
   const store = new ConversationStore(join(config.dataDir, 'pa.sqlite'));
   const topicDb = new DatabaseSync(join(config.dataDir, 'pa.sqlite'));
   topicDb.function('history_tokens', { deterministic: true }, value => memoryWords(String(value ?? '')).join(' '));
@@ -173,6 +173,10 @@ test('历史消息输出北京时间 sentAt 与跨天/间隔 time_gap，追加�
       VALUES ('job-topic-1',?,'idle','done',1,1,'2026-11-10T03:15:00.000Z','materials')`).run(convRow.id);
     topicDb.prepare(`INSERT INTO memory_topics(id,conversation_id,job_id,summary,version,content_hash,created_at)
       VALUES ('topic-1',?,'job-topic-1','DeepSeek 新版本与路线图讨论',1,'hash-1','2026-11-10T03:15:00.000Z')`).run(convRow.id);
+    const first = topicDb.prepare('SELECT seq,message_id FROM conversation_context_messages WHERE conversation_id=? ORDER BY seq LIMIT 1').get(convRow.id);
+    topicDb.prepare('INSERT INTO memory_topic_messages(topic_id,message_id) VALUES (?,?)').run('topic-1', first.message_id);
+    topicDb.prepare('UPDATE conversation_context_state SET cursor=?,completed_seq=?,summary=? WHERE conversation_id=?')
+      .run(first.seq, first.seq, '先前聊过模型路线图', convRow.id);
     const searchRes = store.autoMemory.searchTopics(String(convRow.id), { text: 'DeepSeek 新版本' });
     assert.equal(searchRes.topics.length, 1);
     assert.equal(searchRes.topics[0].createdAt, '2026-11-10T03:15:00.000Z');
@@ -189,9 +193,12 @@ test('历史消息输出北京时间 sentAt 与跨天/间隔 time_gap，追加�
     modelInputText: 'DeepSeek 新版本有什么消息',
   });
   conv.acknowledge(r3.deliveryId, 'sent', 'out-3');
-  const memoryMsg = requests[2].messages.find(m => JSON.stringify(m.content).includes('检索话题'));
+  const memoryMsg = requests[2].messages.find(m => JSON.stringify(m.content).includes('本轮历史线索'));
+  assert.ok(memoryMsg, '检索到的旧话题应进入本轮独立历史线索区');
   const memStr = typeof memoryMsg.content === 'string' ? memoryMsg.content : memoryMsg.content.map(p => p.text).join('');
   assert.match(memStr, /"createdAt":"2026-11-10 11:15"/);
+  assert.match(memStr, /"topicRef":"T[0-9a-f]{10}"/);
+  assert.doesNotMatch(memStr, /sourceMessageIds|sourceRange|job-topic-1/);
 });
 
 test('PA_CHAT_THINKING=low 在普通聊天开启轻量思考并在工具续轮保留 reasoning_content', async t => {
