@@ -227,10 +227,11 @@ function validateExtractProposal(value: unknown, input: AutoMemoryTaskInput, mer
   if (!compact && input.mode !== 'profiles' && input.messages.some(message => message.role === 'user' && !covered.has(message.id))) throw new Error('整理遗漏了真人消息。');
   if (modernCompression) {
     const known = new Set([...(input.previousContextSummary?.items.flatMap(item => item.messageIds) ?? []), ...input.messages.map(message => message.id)]);
-    const {contextSummary:summary,retiredTopics}=validateCompressionOutput(value.contextSummary,value.retiredTopics,known);
-    const rendered = renderContextSummary(summary);
-    const totalOutputCharacters=[...rendered].length+retiredTopics.reduce((sum,topic)=>sum+[...topic.summary].length,0);
-    if (totalOutputCharacters > (input.outputBudget?.summaryCharacters ?? 2000)) throw new Error('结构化续聊摘要与归档超过本步骤输出预算。');
+    validateCompressionOutput(value.contextSummary, value.retiredTopics, known, {
+      maxCharacters: input.outputBudget?.summaryCharacters ?? 2000,
+      ...(mergedProfile ? { counts:value.retiredTopicCounts,
+        steps:Array.isArray(value.processedRanges) ? value.processedRanges.length : 0 } : {}),
+    });
   } else if (input.pipeline !== 'materials' && (input.roomType === 'private' || input.contextProtocol === 1) && input.mode !== 'profiles' && input.mode !== 'self') {
     text(value.continuationSummary);
     if (compact && [...String(value.continuationSummary)].length > (input.outputBudget?.summaryCharacters ?? 2000)) throw new Error('续聊摘要超过本步骤输出预算。');
@@ -689,7 +690,8 @@ export class BackgroundMemory {
             progress.contextSummary = result.contextSummary;
             progress.summary = renderContextSummary(result.contextSummary);
             progress.extract.contextSummary = result.contextSummary;
-            progress.extract.retiredTopics = [...(progress.extract.retiredTopics ?? []), ...(result.retiredTopics ?? [])];
+            (progress.extract.retiredTopics ??= []).push(...(result.retiredTopics ?? []));
+            (progress.extract.retiredTopicCounts ??= []).push(result.retiredTopics?.length ?? 0);
           }
           if (result.selfProfile) {
             const pendingIds = [...new Set([...(progress.extract.selfProfile?.pendingIds ?? []), ...result.selfProfile.pendingIds])];
@@ -859,10 +861,14 @@ export class BackgroundMemory {
     }
     if (input.extractionProtocol === 2 && item.mode === 'self') {
       delete chunk.previousSummary;
+      delete chunk.recoveryReviewMessages;
+      delete chunk.recoveryProfileFactSources;
+      delete chunk.profileSubjects;
+      delete chunk.profileObservations;
       if (chunk.selfProfile) chunk.selfProfile = { ...chunk.selfProfile,
         pending: chunk.selfProfile.pending.filter(pending => !item.pendingIds || item.pendingIds.includes(pending.id)) };
       const sources = new Set(chunk.selfProfile?.pending.map(pending => pending.sourceMessageId));
-      chunk.messages = chunk.messages.filter(message => sources.has(message.id));
+      chunk.messages = chunk.messages.filter(message => message.conversationId === input.job.conversationId && sources.has(message.id));
     }
     if (input.extractionProtocol === 2 && item.mode === 'messages') delete chunk.selfProfile;
     if (input.pipeline === 'materials') delete chunk.previousSummary;

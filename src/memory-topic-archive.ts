@@ -2,8 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AutoMemoryTaskInput, ValidatedExtract } from './auto-memory-types.js';
 import { inImmediateTransaction } from './sqlite-utils.js';
+import { topicSourceKey } from './context-compaction.js';
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+
+function archiveKey(conversationId: string, messageIds: string[], slot = 0) {
+  return slot + '.' + digest(JSON.stringify([conversationId,topicSourceKey({messageIds,slot})]));
+}
 
 export function stageRetiredTopics(
   db: DatabaseSync, input: AutoMemoryTaskInput, topics: NonNullable<ValidatedExtract['retiredTopics']>, endCursor: number,
@@ -29,7 +34,7 @@ export function stageRetiredTopics(
     });
     if (!ids.length) continue;
     const summary = topic.summary.trim();
-    const key = digest(JSON.stringify([job.conversationId, ids, summary]));
+    const key = archiveKey(job.conversationId, ids, topic.slot);
     insert.run(key, job.conversationId, job.id, summary, JSON.stringify(ids), new Date().toISOString());
   }
 }
@@ -40,7 +45,7 @@ function projectOne(db: DatabaseSync, key: string, conversationId: string): void
   if (!item) return;
   const ids: unknown = JSON.parse(String(item.source_ids_json));
   if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string' || !id)
-    || digest(JSON.stringify([conversationId, ids, item.summary])) !== key) throw new Error('归档记录与首次提交的内容不一致。');
+    || archiveKey(conversationId, ids, Number(key.split('.')[0])) !== key) throw new Error('待归档来源与首次提交不一致。');
   const topicId = randomUUID();
   db.prepare(`INSERT INTO memory_topics(id,conversation_id,job_id,summary,content_hash,created_at)
     VALUES (?,?,?,?,?,?)`).run(topicId, conversationId, item.job_id!, item.summary!, digest(String(item.summary)), item.created_at!);

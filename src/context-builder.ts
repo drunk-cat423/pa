@@ -30,6 +30,7 @@ export function buildCurrentQuote(
     if (!source || source.sourceMessageId !== reference.messageId) return {referenceId, kind:'missing', reason:'not_visible'};
     const link = {referenceId, kind:reference.kind, messageId:reference.messageId, role:source.role,
       ...messagePeople(source), ...(source.senderId ? {senderId:source.senderId} : {}),
+      ...(source.sentAt ? {sentAt:formatBeijingTime(source.sentAt)} : {}),
       ...(reference.segmentIndex === undefined ? {} : {segmentIndex:reference.segmentIndex})};
     if (visible.has(reference.messageId)) return link;
     const text = Array.from(source.text.slice(0,4_000)).slice(0,Math.min(remaining,2_000)).join('');

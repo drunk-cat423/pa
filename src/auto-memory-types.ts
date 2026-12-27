@@ -129,9 +129,9 @@ export interface AutoMemoryTaskInput {
 }
 export interface MemorySourceRange { startOrdinal: number; endOrdinal: number }
 export type ContextSummaryKind = 'background' | 'proposal' | 'decision' | 'open' | 'shared' | 'correction';
-export interface ContextSummaryItem { kind: ContextSummaryKind; text: string; messageIds: string[] }
+export interface ContextSummaryItem { kind: ContextSummaryKind; text: string; messageIds: string[]; slot?: number }
 export interface ContextSummary { overview: string; items: ContextSummaryItem[] }
-export interface RetiredTopic { summary: string; messageIds: string[] }
+export interface RetiredTopic { summary: string; messageIds: string[]; slot?: number }
 export interface ValidatedExtract {
   componentFailures?: { component: string; error: string }[];
   ignoredMessageIds: string[];
@@ -142,7 +142,8 @@ export interface ValidatedExtract {
   continuationSummary?: string;
   /** Structured current-room context, persisted alongside its rendered TEXT. */
   contextSummary?: ContextSummary;
-  /** M5 consumes these only after the compression commit is durable. */
+  /** Only the worker records how many retired topics came from each validated step. */
+  retiredTopicCounts?: number[];
   retiredTopics?: RetiredTopic[];
   selfProfile?: SelfProfileProposal;
   /** Worker-authored ranges of completed message steps, never model output. */

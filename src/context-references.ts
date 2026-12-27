@@ -1,7 +1,8 @@
 export type ContextReferenceReason = 'unresolved' | 'ambiguous' | 'conflict' | 'undelivered' | 'not_visible';
 
 export type ContextReference =
-  | { kind: 'message'; messageId: string; referenceIndex?: string; segmentIndex?: number; pageId?: string; image?: true }
+  | { kind: 'message'; messageId: string; referenceIndex?: string; segmentIndex?: number; pageId?: string; image?: true;
+      origin?: {role:string; sentAt:string; speakerLabel:string; replyToLabel?:string} }
   | { kind: 'platform_fragment'; text: string; referenceIndex?: string; senderId?: string; senderVerified: false; truncated: boolean; image?: true }
   | { kind: 'missing'; reason: ContextReferenceReason; referenceIndex?: string };
 

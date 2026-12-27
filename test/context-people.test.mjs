@@ -93,6 +93,18 @@ test('speaker swap incident keeps source speaker, original AI reply target, quot
   assert.equal(indexOnlyQuote.messageId, deliveredBotReply.sourceMessageId);
   assert.equal(indexOnlyQuote.segmentIndex, deliveredBotReply.segmentIndex);
   assert.equal(indexOnlyQuote.text, undefined);
+  assert.equal(await harness.handle(f.message('c-source', '丙的另一条真实原话', 'c')), 'sent');
+  assert.equal(await harness.handle(f.message('b-index-collision', '引用索引同时指向另一条已确认原话', 'b', { quote: {
+    messageId: 'c-source', referenceIndex: 'idx-bot-reply',
+    inlineMessages: [{ text: '丙的另一条真实原话', senderId: 'c' }],
+  } })), 'sent');
+  assert.equal(currentTurnInput(f.requests.at(-1)).currentMessage.quotedMessage.references[0].reason, 'conflict');
+  assert.equal(await harness.handle(f.message('b-index-collision-followup', '只凭冲突索引不能再选目标', 'b', { quote: {
+    referenceIndex: 'idx-bot-reply',
+  } })), 'sent');
+  const ambiguousIndexOnly = currentTurnInput(f.requests.at(-1)).currentMessage.quotedMessage.references[0];
+  assert.equal(ambiguousIndexOnly.kind, 'missing');
+  assert.equal(ambiguousIndexOnly.reason, 'ambiguous');
   assert.equal(await harness.handle(f.message('b-bot-author-human', '引用Bot原文，但平台明确标为A', 'b', { quote: {
     messageId: deliveredBotReplyId, referenceIndex: 'idx-bot-author-conflict', inlineMessages: [
       { text: deliveredBotReply.text, senderId: 'a', senderName: '同名昵称' },
@@ -102,7 +114,7 @@ test('speaker swap incident keeps source speaker, original AI reply target, quot
   assert.equal(humanAttributedBotInline.references[0].reason, 'conflict');
   assert.equal(await harness.handle(f.message('b-index-mismatch', '引用索引互相冲突', 'b', { quote: {
     messageId: deliveredBotReplyId, referenceIndex: 'idx-top', inlineMessages: [
-      { text: deliveredBotReply.text, senderId: 'unknown-platform-author', referenceIndex: 'idx-inline' },
+      { text: '伪造的引用正文', senderId: 'unknown-platform-author', referenceIndex: 'idx-inline' },
     ],
   } })), 'sent');
   assert.equal(currentTurnInput(f.requests.at(-1)).currentMessage.quotedMessage.references[0].reason,'conflict');
@@ -159,8 +171,10 @@ test('speaker swap incident keeps source speaker, original AI reply target, quot
     const quotedHistory=history.messages.find(item => item.text.includes('甲刚才说的是什么'));
     assert.equal(quotedHistory.contextReferences[0].messageId,
       deliveredBotReply.sourceMessageId);
-    assert.equal(store.db.prepare('SELECT message_id FROM message_quote_map WHERE conversation_id=? AND reference_index=?')
-      .get(conversation,'idx-bot-reply').message_id,deliveredBotReply.sourceMessageId);
+    const indexedTargets=store.db.prepare('SELECT message_id FROM message_quote_map WHERE conversation_id=? AND reference_index=?')
+      .all(conversation,'idx-bot-reply').map(row=>row.message_id);
+    assert.ok(indexedTargets.includes(deliveredBotReply.sourceMessageId));
+    assert.equal(indexedTargets.length,2,'verified index reuse persists an ambiguity marker');
     assert.equal(store.db.prepare('SELECT count(*) AS count FROM message_quote_map WHERE conversation_id=? AND reference_index IN (?,?,?)')
       .get(conversation,'idx-bot-author-conflict','idx-top','idx-inline').count,0,'conflicted quotes do not poison index resolution');
     const sourceHistory=store.readHistory(conversation,current,{scope:'room',query:'八个小时',limit:10});
@@ -175,7 +189,42 @@ test('speaker swap incident keeps source speaker, original AI reply target, quot
     const snapshot=store.autoMemory.taskInput(job).messages.find(message=>message.id===quotedHistory.id);
     assert.equal(snapshot.contextReferences[0].messageId,deliveredBotReply.sourceMessageId);
   } finally { store.close(); }
-  assert.equal(f.requests.length, 10, 'ordinary turns and quote handling each use one request');
+  assert.equal(f.requests.length, 13, 'ordinary turns and quote handling each use one request');
+});
+
+test('父投递未完成时仍可引用自身已确认送达的分段', async t => {
+  const f = await fixture(t), harness = f.open();
+  assert.equal(await harness.handle(f.message('partial-source', '原回复父消息包含多个分段', 'a')), 'sent');
+  const store = new ConversationStore(join(f.config.dataDir, 'pa.sqlite'));
+  try {
+    const conversation = f.conversationId(f.route);
+    const parts = ['已确认送达的第一段', '未确认送达的后续段'];
+    const run = store.beginRun(conversation, '请分段发给我', 'test', 'fixture', [], {
+      eventId:'partial-question', senderId:'a', modelInputText:'请分段发给我',
+    });
+    const {deliveryId} = store.completeRun(run.id, parts.join(''));
+    store.prepareDeliveryParts(conversation, deliveryId, parts);
+    store.beginDeliveryPart(conversation, deliveryId, 0, 'active');
+    store.ackDeliveryPart(conversation, deliveryId, 0, 'sent', 'partial-out-0', 'partial-index');
+    store.beginDeliveryPart(conversation, deliveryId, 1, 'active');
+    store.ackDeliveryPart(conversation, deliveryId, 1, 'uncertain');
+    const part = store.quotedMessage(conversation,'partial-out-0');
+    assert.equal(part.text,'已确认送达的第一段');
+    assert.equal(part.segmentIndex,0);
+    assert.equal(store.quotedMessage(conversation,'partial-index',true).text,'已确认送达的第一段');
+  } finally { store.close(); }
+  assert.equal(await harness.handle(f.message('partial-quote', '只引用已送达片段', 'b', { quote: {
+    messageId:'partial-out-0',referenceIndex:'partial-index',
+    inlineMessages:[{text:'已确认送达的第一段',senderId:'unknown-platform-bot-author'}],
+  }})),'sent');
+  const reference=currentTurnInput(f.requests.at(-1)).currentMessage.quotedMessage.references[0];
+  assert.equal(reference.kind,'message');
+  assert.equal(reference.segmentIndex,0);
+  assert.equal(reference.text,'已确认送达的第一段');
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1)),/未确认送达的后续段/);
+  const quotePayload=JSON.stringify(currentTurnInput(f.requests.at(-1)).currentMessage.quotedMessage);
+  assert.equal(quotePayload.includes('A说B以前用的免费插件，花了八个小时才写了几行代码。'),false);
+  assert.equal(quotePayload.includes('未确认送达的后续段'),false);
 });
 
 test('压缩后明确引用只补一份有界原文，重复目标保留单一分段定位', async t => {

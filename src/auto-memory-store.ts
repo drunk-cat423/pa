@@ -15,6 +15,7 @@ import { materialProfileSources } from './material-profile-wire.js';
 import { normalizeProfileObservationContent, observationSceneCount, sameObservationContent, validateProfileObservationOperations } from './profile-observations.js';
 import { MemoryProposalRejectedError, MemoryStatePersistenceError } from './memory-diagnostics.js';
 import { parseContextReferences, type ContextReference } from './context-references.js';
+import { messagePeople } from './context-people.js';
 import { CONTEXT_COMPACTION_LIMITS, selectCompressionBoundary, renderContextSummary,
   validateCompressionOutput } from './context-compaction.js';
 
@@ -254,16 +255,8 @@ export class AutoMemoryStore {
       boundary ?? (options.recoveryEnd === undefined ? Number.MAX_SAFE_INTEGER : options.recoveryEnd + 1));
     const selected = options.preserveRecent ? rows.slice(0, selectCompressionBoundary(rows, now)) : rows;
     if(!selected.length) return undefined;
-    if(pipeline==='compression'&&!recovery) {
-      const unresolved=this.db.prepare(`SELECT r.attempt,j.id,c.end_cursor FROM auto_memory_recoveries r
-        JOIN auto_memory_jobs j ON j.id=r.failed_job_id JOIN auto_memory_context_jobs c ON c.job_id=j.id
-        WHERE j.conversation_id=? AND j.pipeline='compression' AND r.replacement_job_id IS NULL`).all(conversationId)
-        .filter(row=>this.job(this.db.prepare('SELECT * FROM auto_memory_jobs WHERE id=?').get(String(row.id))!).messageIds.some(id=>deferred.has(id)));
-      // The retry cap belongs to a frozen snapshot. Only a new explicit capacity signal
-      // with additional visible text can start a new chain after that snapshot exhausted retries.
-      if(unresolved.some(row=>Number(row.attempt)<3)
-        ||(unresolved.length&&Number(selected.at(-1)!.seq)<=Math.max(...unresolved.map(row=>Number(row.end_cursor))))) return undefined;
-    }
+    if (pipeline === 'compression' && !recovery &&
+      selected.at(-1)!.seq <= this.blockedCompressionThrough(conversationId, deferred)) return undefined;
     const ids = selected.map(row => row.id);
     const id = randomUUID();
     const start = selected.reduce((seq,row) => Math.min(seq, row.ingestSeq), Infinity);
@@ -291,6 +284,15 @@ export class AutoMemoryStore {
         ...(row.status == null ? {} : {runStatus: String(row.status)}),
       }));
   }
+  private blockedCompressionThrough(conversationId: string, deferred: ReadonlySet<string>): number {
+    if (!deferred.size) return 0;
+    const rows = this.db.prepare(`SELECT r.attempt,c.end_cursor FROM auto_memory_recoveries r
+      JOIN auto_memory_jobs j ON j.id=r.failed_job_id JOIN auto_memory_context_jobs c ON c.job_id=j.id
+      WHERE j.conversation_id=? AND j.pipeline='compression' AND r.replacement_job_id IS NULL
+        AND EXISTS (SELECT 1 FROM auto_memory_context_job_messages m WHERE m.job_id=j.id
+          AND m.message_id IN (SELECT value FROM json_each(?)))`).all(conversationId,JSON.stringify([...deferred]));
+    return rows.reduce((cursor,row) => Number(row.attempt)<3 ? Infinity : Math.max(cursor,Number(row.end_cursor)), 0);
+  }
   reserveCompressionBatch(conversationId:string,beforeMessageId?:string,preserveRecent=false): AutoMemoryJob | undefined {
     return this.atomic(()=>this.reserveContextBatch(conversationId,beforeMessageId,{pipeline:'compression',preserveRecent}));
   }
@@ -314,15 +316,12 @@ export class AutoMemoryStore {
       WHERE c.conversation_id=? AND c.seq>?`).get(conversationId,startSeq);
     if (!activity || activity.end_cursor == null || activity.oldest == null || activity.newest == null) return undefined;
     const dueAt=Math.max(Number(activity.oldest)+intervalMs,Number(activity.newest)+idleMs);
-    const unresolved=this.db.prepare(`SELECT r.attempt,j.id,c.end_cursor FROM auto_memory_recoveries r
-      JOIN auto_memory_jobs j ON j.id=r.failed_job_id JOIN auto_memory_context_jobs c ON c.job_id=j.id
-      WHERE j.conversation_id=? AND j.pipeline='compression' AND r.replacement_job_id IS NULL`).all(conversationId)
-      .filter(row=>this.job(this.db.prepare('SELECT * FROM auto_memory_jobs WHERE id=?').get(String(row.id))!).messageIds.some(id=>deferred.has(id)));
-    if(unresolved.some(row=>Number(row.attempt)<3)
-      ||(unresolved.length&&Number(activity.end_cursor)<=Math.max(...unresolved.map(row=>Number(row.end_cursor))))) return undefined;
+    const blocked = this.blockedCompressionThrough(conversationId,deferred);
+    if (Number(activity.end_cursor) <= blocked) return undefined;
     if(now<dueAt) return dueAt;
     const metadata=this.compressionRows(conversationId,startSeq);
-    if(selectCompressionBoundary(metadata,now)>0) return dueAt;
+    const cut = selectCompressionBoundary(metadata,now);
+    if (cut > 0 && metadata[cut - 1]!.seq > blocked) return dueAt;
     const nextCutAt=metadata.reduce((earliest,row) => {
       const at = Date.parse(row.sentAt ?? row.createdAt) + CONTEXT_COMPACTION_LIMITS.recentMs + 1;
       return at > now ? Math.min(earliest,at) : earliest;
@@ -759,21 +758,33 @@ export class AutoMemoryStore {
       for(const row of this.db.prepare(`SELECT message_id,mentioned_sender_ids_json FROM message_profile_context WHERE message_id IN (${marks})`).all(...chunk))
         contextById.set(String(row.message_id),String(row.mentioned_sender_ids_json));
     }
-    const targetConversations=new Map<string,string>();
+    const externalTargets=new Map<string,Record<string,unknown>>();
     const targetList=[...targetIds].filter(id => !rowsById.has(id));
     for(let offset=0;offset<targetList.length;offset+=chunkSize) {
       const chunk=targetList.slice(offset,offset+chunkSize),marks=chunk.map(()=>'?').join(',');
-      for(const row of this.db.prepare(`SELECT id,conversation_id FROM messages WHERE id IN (${marks})`).all(...chunk))
-        targetConversations.set(String(row.id),String(row.conversation_id));
+      const targets = this.db.prepare(`SELECT m.id,m.conversation_id,m.role,m.ingest_seq,COALESCE(m.sent_at,m.created_at) AS sent_at,
+          speaker.person_id,recipient.person_id AS reply_person_id
+        FROM messages m LEFT JOIN actor_person_bindings speaker ON speaker.actor_id=m.actor_id
+        LEFT JOIN agent_runs r ON r.response_message_id=m.id LEFT JOIN messages source ON source.id=r.input_message_id
+        LEFT JOIN actor_person_bindings recipient ON recipient.actor_id=source.actor_id
+        WHERE m.message_kind='chat' AND m.id IN (${marks})`).all(...chunk);
+      for (const row of targets) externalTargets.set(String(row.id),row);
     }
     return ids.map(id=>{
       const r=rowsById.get(id)!;
       const images=imagesById.get(id)??[];
       const context=contextById.get(id);
-      const contextReferences=(referencesById.get(id)??[]).map(reference=>reference.kind==='message'
-        && (rowsById.get(reference.messageId)?.conversation_id ?? targetConversations.get(reference.messageId)) !== r.conversation_id
-        ? {kind:'missing',reason:'not_visible',...(reference.referenceIndex?{referenceIndex:reference.referenceIndex}:{})} satisfies ContextReference
-        : reference);
+      const contextReferences=(referencesById.get(id)??[]).map(reference => {
+        if (reference.kind !== 'message') return reference;
+        const target = rowsById.get(reference.messageId) ?? externalTargets.get(reference.messageId);
+        if (target?.conversation_id !== r.conversation_id || Number(target?.ingest_seq) >= Number(r.ingest_seq)) {
+          return {kind:'missing',reason:'not_visible'} satisfies ContextReference;
+        }
+        if (!target || rowsById.has(reference.messageId)) return reference;
+        return {...reference, origin:{role:String(target.role),sentAt:String(target.sent_at),
+          ...messagePeople({role:String(target.role),personId:target.person_id == null ? undefined : String(target.person_id),
+            replyToPersonId:target.reply_person_id == null ? undefined : String(target.reply_person_id)})}};
+      });
       return {id:String(r.id),conversationId:String(r.conversation_id),role:r.role as 'user'|'assistant',text:String(r.text),ingestSeq:Number(r.ingest_seq),createdAt:String(r.created_at),
         ...(contextReferences.length?{contextReferences}:{}),
         ...(images.length?{images}:{}),
@@ -1233,7 +1244,9 @@ export class AutoMemoryStore {
       if (modernCompression) {
         if(!extract.contextSummary||extract.continuationSummary!==undefined||!Array.isArray(extract.retiredTopics)) throw new Error('新版压缩必须提交结构化摘要和归档回执。');
         const known=new Set([...(input.previousContextSummary?.items.flatMap(item=>item.messageIds)??[]),...input.messages.map(message=>message.id)]);
-        validateCompressionOutput(extract.contextSummary,extract.retiredTopics,known);
+        validateCompressionOutput(extract.contextSummary, extract.retiredTopics, known, {
+          counts:extract.retiredTopicCounts, steps:extract.processedRanges?.length ?? 0,
+        });
         const ids = [...new Set([...extract.contextSummary.items, ...extract.retiredTopics].flatMap(item=>item.messageIds))];
         const matched = this.db.prepare(`SELECT COUNT(*) AS n FROM conversation_context_messages c
           JOIN auto_memory_context_jobs j ON j.job_id=? AND c.seq<=j.end_cursor
@@ -1626,11 +1639,10 @@ export class AutoMemoryStore {
         let id:string|undefined;
         if(failure.pipeline==='compression') {
           const modern = this.hasMemoryV2(String(failure.root_job_id));
-          const original = modern ? undefined : this.db.prepare('SELECT end_cursor FROM auto_memory_context_jobs WHERE job_id=?')
-            .get(String(failure.root_job_id));
-          if (!modern && !original) throw new MemoryStatePersistenceError('缺少旧压缩任务的冻结边界。');
-          id=this.reserveContextBatch(conversationId, undefined, { pipeline:'compression', recovery:true, modern, now,
-            ...(original ? {recoveryEnd:Number(original.end_cursor)} : {}) })?.id;
+          const original = this.db.prepare('SELECT end_cursor FROM auto_memory_context_jobs WHERE job_id=?').get(String(failure.root_job_id));
+          if (!original) throw new MemoryStatePersistenceError('缺少压缩任务的冻结边界。');
+          const recoveryEnd = Math.max(Number(original.end_cursor), Number(this.contextState(conversationId).cursor));
+          id=this.reserveContextBatch(conversationId, undefined, { pipeline:'compression', recovery:true, modern, now, recoveryEnd })?.id;
           if(!id) continue;
         } else {
           const original=this.job(this.db.prepare('SELECT * FROM auto_memory_jobs WHERE id=?').get(String(failure.root_job_id))!);

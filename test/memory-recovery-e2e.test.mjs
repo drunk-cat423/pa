@@ -9,7 +9,8 @@ import { ConversationStore } from '../dist/store.js';
 import { BackgroundMemory } from '../dist/auto-memory.js';
 import { AutoMemoryStore } from '../dist/auto-memory-store.js';
 import { emptyExtraction, legacyMaterialReservation } from './fixtures/memory-output.mjs';
-import { parseMemoryResponse } from '../dist/memory-provider.js';
+import { parseMemoryResponse, MemoryInputTooLargeError } from '../dist/memory-provider.js';
+import { prepareMemoryWireExtraction } from '../dist/memory-wire.js';
 
 function fixture(t) {
   const dir=mkdtempSync(join(tmpdir(),'pa-memory-recovery-')),path=join(dir,'pa.sqlite');
@@ -85,6 +86,7 @@ test('资料失败退出队列，重启后按原时间补旧事实且不能覆�
     facts:[fact('现在不喝咖啡',prior)],pendingResults:[],updates:[{factIndex:0,evidence:[evidence(prior,'我现在不喝咖啡')]}]}))}));
   const old=f.inbound(f.a,'我喜欢猫，也喜欢咖啡');
   f.store.autoMemory.addProfilePending('alice',old,'我喜欢猫，也喜欢咖啡','self');
+  f.store.autoMemory.selfProfile.addPending(old, '这次对话的 AI 风格建议');
   f.reserve(f.a);const failed=f.claim(f.a,'materials');
   const frozen=f.store.autoMemory.taskInput(failed),originalTime=frozen.messages[0].createdAt;
   f.store.autoMemory.fail(failed.id,failed.leaseToken,'fixture: model request failed');
@@ -93,7 +95,9 @@ test('资料失败退出队列，重启后按原时间补旧事实且不能覆�
   await f.run(f.a,'materials',async input=>emptyExtraction(input));
   assert.equal(f.store.autoMemory.status(f.a.id,'materials').completed,1);
   assert.equal(f.store.autoMemory.materialSchedule(f.a.id).completedSeq,0,'coverage cannot cross the old gap');
-  const newer=f.inbound(f.b,'我现在不喝咖啡');
+  f.store.recordInbound(f.b.id, '我现在不喝咖啡', {eventId:'other-evidence',senderId:'alice',modelInputText:'我现在不喝咖啡',
+    quote:{inlineMessages:[{text:'另一房间的私有引用段落'}]}});
+  const newer=f.store.externalMessage(f.b.id,'other-evidence').id;
   // Two messages can share a timestamp; the original sequence must break ties.
   f.inspect(db=>db.prepare('UPDATE messages SET created_at=? WHERE id=?').run(originalTime,newer));
   f.store.autoMemory.addProfilePending('alice',newer,'我现在不喝咖啡','self');f.reserve(f.b);
@@ -103,8 +107,13 @@ test('资料失败退出队列，重启后按原时间补旧事实且不能覆�
   f.restart();
   assert.deepEqual(f.store.autoMemory.reserveRecoveryJobs(f.a.id,due-1),[]);
   assert.equal(f.store.autoMemory.reserveRecoveryJobs(f.a.id,due+1).length,1);
-  let checked=false;
+  let checked=false, selfRequest;
   await f.run(f.a,'materials',async input=>{
+    if(input.mode==='self') {
+      selfRequest=prepareMemoryWireExtraction(input,1_000_000).userContent;
+      return {selfProfile:{protocol:2,baseVersion:input.selfProfile.baseVersion,content:input.selfProfile.content,
+        pendingIds:[],updates:[]}};
+    }
     if(input.mode!=='profiles') return emptyExtraction(input);
     const profile=input.profiles.find(item=>item.personId==='alice');
     assert.equal(input.messages.find(message=>message.id===old).createdAt,originalTime);
@@ -119,7 +128,8 @@ test('资料失败退出队列，重启后按原时间补旧事实且不能覆�
     return {...emptyExtraction(input),profiles:[{...profile,facts:[...profile.facts,fact('喜欢猫',old)],pendingResults,
       updates:[{factIndex:profile.facts.length,evidence:[evidence(old,'我喜欢猫，也喜欢咖啡')]}]}]};
   });
-  assert.ok(checked);
+  assert.ok(checked && selfRequest);
+  assert.doesNotMatch(selfRequest,/另一房间的私有引用段落|我现在不喝咖啡/);
   assert.deepEqual(f.store.autoMemory.profile('alice').facts.map(item=>item.content),['现在不喝咖啡','喜欢猫']);
   assert.ok(f.store.autoMemory.materialSchedule(f.a.id).completedSeq>0);
   assert.throws(()=>f.store.autoMemory.commit(failed.id,failed.leaseToken,emptyExtraction(frozen)));
@@ -141,6 +151,22 @@ test('资料失败退出队列，重启后按原时间补旧事实且不能覆�
   assert.deepEqual(f.inspect(db=>db.prepare('PRAGMA foreign_key_check').all()),[]);
 });
 
+test('超窗拆成两步后，每步独立核验归档预算，已核验结果不再次计入单次模型上限', async t => {
+  const f=fixture(t);
+  for (let i=0;i<42;i++) f.inbound(f.a,'合成的独立事项'+i);
+  f.store.autoMemory.reserveCompressionBatch(f.a.id);
+  let completed=0;
+  await f.run(f.a,'compression', async input => {
+    if (input.messages.length>21) throw new MemoryInputTooLargeError('模拟调用前超窗');
+    completed++;
+    return {...emptyExtraction(input,'已结束的讨论'), retiredTopics:input.messages.map(m=>({summary:m.text,messageIds:[m.id]}))};
+  });
+  assert.equal(completed,2);
+  f.store.autoMemory.flushTopicArchive(f.a.id);
+  assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_topics').get().n,42);
+  assert.equal(f.store.autoMemory.conversationContext(f.a.id).messages.length,0);
+});
+
 test('话题归档中断保留摘要与原始依据，重启只补本地索引且不重提旧批次', async t => {
   const f = fixture(t);
   const prior = f.inbound(f.a, '旧资料已处理过花园的安排');
@@ -160,6 +186,8 @@ test('话题归档中断保留摘要与原始依据，重启只补本地索引�
     contextSummary: { overview: '刚确定出发日期', items: [{kind:'decision',text:'周六出发',messageIds:[source]}] },
     retiredTopics: [{summary:'旧花园安排',messageIds:[prior]}],
   };
+  assert.throws(() => mem.commit(first.id, first.leaseToken, {...proposal,
+    retiredTopics:[{summary:'周六出发的行程已讨论完',messageIds:[source]}]}), /重复|同时/);
   mem.commit(first.id, first.leaseToken, proposal);
   assert.equal(f.store.db.prepare('SELECT COUNT(*) n FROM memory_topic_outbox').get().n, 0);
   const end = f.inbound(f.a, '苏州行程已经结束');
@@ -200,7 +228,7 @@ test('话题归档中断保留摘要与原始依据，重启只补本地索引�
   assert.deepEqual(f.inspect(db => db.prepare('PRAGMA foreign_key_check').all()), []);
 });
 
-test('压缩失败保留旧摘要和水位，新快照按可见顺序覆盖失败原文及后续消息',async t=>{
+test('压缩失败保留旧摘要和水位，恢复仅处理冻结范围且保留新增原文',async t=>{
   const f=fixture(t);f.inbound(f.a,'最初的话题');f.store.autoMemory.reserveCompressionBatch(f.a.id);
   await f.run(f.a,'compression',async input=>emptyExtraction(input,'第一次成功摘要'));
   const state=()=>f.inspect(db=>({...db.prepare('SELECT * FROM conversation_context_state WHERE conversation_id=?').get(f.a.id)}));
@@ -212,11 +240,12 @@ test('压缩失败保留旧摘要和水位，新快照按可见顺序覆盖失�
   f.restart();assert.equal(f.store.autoMemory.reserveRecoveryJobs(f.a.id,due+1).length,1);
   await f.run(f.a,'compression',async input=>{
     assert.equal(input.previousSummary,'第一次成功摘要');
-    assert.deepEqual(input.messages.map(message=>message.id),[old,newer]);
-    return emptyExtraction(input,'旧消息和新消息均已按顺序整理');
+    assert.deepEqual(input.messages.map(message=>message.id),[old]);
+    return emptyExtraction(input,'旧消息已补齐');
   });
   assert.ok(state().cursor>before.cursor);assert.equal(state().completed_seq,state().cursor);
-  assert.equal(state().summary,'旧消息和新消息均已按顺序整理');
+  assert.equal(state().summary,'旧消息已补齐');
+  assert.deepEqual(f.store.autoMemory.conversationContext(f.a.id).messages.map(message=>message.id),[newer]);
   assert.throws(()=>f.store.autoMemory.commit(failed.id,failed.leaseToken,emptyExtraction(frozen,'迟到结果')));
   assert.equal(f.inspect(db=>db.prepare('SELECT COUNT(*) n FROM messages').get().n),3);
   // Reproduce the historical projection bug: the cursor advanced past a deferred gap.
@@ -275,6 +304,11 @@ test('重复失败的恢复次数与退避跨重启保留，耗尽不堵新资�
   }
   assert.equal(f.store.autoMemory.reserveCompressionBatch(f.b.id),undefined,'same input cannot silently reset the retry budget');
   f.inbound(f.b,'后来确实新增的原文');
+  const idle=Date.now()+600_001;
+  f.inspect(db=>db.prepare("UPDATE messages SET sent_at=? WHERE id=?").run(new Date(idle-8*86_400_000).toISOString(),compressed.messageIds[0]));
+  const wake=f.store.autoMemory.nextPeriodicCompressionAt(f.b.id,undefined,idle);
+  assert.ok(wake>idle, '重试耗尽后没有可前进的切点，不应立即唤醒');
+  assert.equal(f.store.autoMemory.reserveCompressionIfDue(f.b.id,idle),undefined);
   assert.ok(f.store.autoMemory.reserveCompressionBatch(f.b.id),'new capacity work must not be permanently blocked by an exhausted old snapshot');
   await f.run(f.b,'compression',async input=>{
     assert.deepEqual(input.messages.map(message=>message.text),['压缩反复失败的原文','后来确实新增的原文']);

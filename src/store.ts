@@ -731,7 +731,7 @@ export class ConversationStore {
 
   private quotedMessageResolution(conversationId: string, externalId: string, referenceIndex = false, beforeIngestSeq?: number):
     { status: 'target'; target: { role: 'user' | 'assistant'; senderId?: string; personId?: string; replyToPersonId?: string;
-      text: string; images?: MessageImage[]; sourceMessageId?: string; segmentIndex?: number; pageId?: string } }
+      text: string; sentAt?: string; images?: MessageImage[]; sourceMessageId?: string; segmentIndex?: number; pageId?: string } }
     | { status: 'missing'; reason: 'unresolved' | 'ambiguous' } {
     if (typeof externalId !== 'string' || !externalId || externalId.length > 512
       || externalId.trim() !== externalId || /[\u0000-\u001f\u007f]/.test(externalId)) return {status:'missing',reason:'unresolved'};
@@ -749,12 +749,12 @@ export class ConversationStore {
         JOIN deliveries d ON d.id=p.delivery_id AND d.conversation_id=p.conversation_id
         JOIN messages source ON source.id=d.message_id AND source.conversation_id=d.conversation_id AND source.ingest_seq < ?
           AND coalesce(source.message_kind,'chat')<>'memory'
-        WHERE p.conversation_id = ? AND d.status='sent' AND p.status = 'sent' AND p.${referenceIndex ? 'reference_index' : 'external_message_id'} = ?
+        WHERE p.conversation_id = ? AND p.status = 'sent' AND p.${referenceIndex ? 'reference_index' : 'external_message_id'} = ?
       UNION ALL SELECT v.id,'assistant',v.text,NULL,d.message_id,NULL,v.id FROM answer_page_views v
         JOIN deliveries d ON d.id=v.answer_id AND d.conversation_id=v.conversation_id
         JOIN messages source ON source.id=d.message_id AND source.conversation_id=d.conversation_id AND source.ingest_seq < ?
           AND coalesce(source.message_kind,'chat')<>'memory'
-        WHERE v.conversation_id=? AND d.status='sent' AND v.status='sent' AND v.${referenceIndex ? 'reference_index' : 'external_message_id'}=?
+        WHERE v.conversation_id=? AND v.status='sent' AND v.${referenceIndex ? 'reference_index' : 'external_message_id'}=?
       UNION ALL SELECT m.id,'assistant',m.text,NULL,m.id,NULL,NULL FROM research_deliveries rd
         JOIN messages m ON m.id=rd.message_id
         WHERE m.conversation_id=? AND m.ingest_seq < ? AND coalesce(m.message_kind,'chat')<>'memory'
@@ -793,7 +793,7 @@ export class ConversationStore {
         JOIN deliveries d ON d.id=v.answer_id AND d.conversation_id=v.conversation_id
         JOIN messages m ON m.id=d.message_id AND m.conversation_id=d.conversation_id
         WHERE v.id=? AND d.message_id=? AND v.conversation_id=? AND m.ingest_seq<? AND m.message_kind='chat'
-          AND d.status='sent' AND v.status='sent'`).get(pageId, messageId, conversationId, before);
+          AND v.status='sent'`).get(pageId, messageId, conversationId, before);
       return page ? {role:'assistant',text:String(page.text),sourceMessageId:messageId,pageId,
         ...this.quotedPeople(conversationId,messageId,'assistant')} : undefined;
     }
@@ -802,7 +802,7 @@ export class ConversationStore {
         ON d.id=p.delivery_id AND d.conversation_id=p.conversation_id JOIN messages m
         ON m.id=d.message_id AND m.conversation_id=d.conversation_id
         WHERE d.message_id=? AND d.conversation_id=? AND m.ingest_seq<? AND coalesce(m.message_kind,'chat')<>'memory'
-          AND d.status='sent' AND p.status='sent' AND p.part_index=? LIMIT 2`).all(messageId,conversationId,before,segmentIndex);
+          AND p.status='sent' AND p.part_index=? LIMIT 2`).all(messageId,conversationId,before,segmentIndex);
       if(parts.length!==1)return undefined;
       const part=parts[0]!;
       return {role:'assistant' as const,text:String(part.text),sourceMessageId:String(part.message_id),segmentIndex:Number(part.part_index),
@@ -825,13 +825,14 @@ export class ConversationStore {
   }
 
   private quotedPeople(conversationId: string, messageId: string, role: string) {
-    const row=this.db.prepare(`SELECT p.person_id,inputp.person_id AS reply_person_id FROM messages m
+    const row=this.db.prepare(`SELECT COALESCE(m.sent_at,m.created_at) AS sent_at,p.person_id,inputp.person_id AS reply_person_id FROM messages m
       LEFT JOIN actor_person_bindings p ON p.actor_id=m.actor_id LEFT JOIN agent_runs r ON r.response_message_id=m.id
       LEFT JOIN research_deliveries rd ON rd.message_id=m.id LEFT JOIN channel_task_failures cf ON cf.message_id=m.id
       LEFT JOIN channel_tasks t ON t.id=cf.task_id
       LEFT JOIN messages input ON input.id=coalesce(r.input_message_id,rd.source_message_id,t.message_id)
       LEFT JOIN actor_person_bindings inputp ON inputp.actor_id=input.actor_id WHERE m.id=? AND m.conversation_id=?`).get(messageId,conversationId);
-    return {...(role!=='user'||row?.person_id==null?{}:{personId:String(row.person_id)}),
+    return {...(row?.sent_at ? {sentAt:String(row.sent_at)} : {}),
+      ...(role!=='user'||row?.person_id==null?{}:{personId:String(row.person_id)}),
       ...(role!=='assistant'||row?.reply_person_id==null?{}:{replyToPersonId:String(row.reply_person_id)})};
   }
 
@@ -945,10 +946,32 @@ export class ConversationStore {
     if (!quote) return;
     const parsed = this.resolvedReferences(conversationId, messageId, quote);
     if (!parsed.length) return;
-    for(const reference of parsed) if(reference.kind==='message'&&reference.referenceIndex)
-      this.db.prepare('INSERT OR IGNORE INTO message_quote_map(conversation_id,reference_index,message_id,citing_message_id) VALUES (?,?,?,?)')
-        .run(conversationId,reference.referenceIndex,reference.messageId,messageId);
+    for (const reference of parsed) if (reference.kind === 'message' && reference.referenceIndex) {
+      this.db.prepare(`INSERT INTO message_quote_map(conversation_id,reference_index,message_id,citing_message_id)
+        SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM message_quote_map
+          WHERE conversation_id=? AND reference_index=? AND message_id=?)`)
+        .run(conversationId,reference.referenceIndex,reference.messageId,messageId,conversationId,reference.referenceIndex,reference.messageId);
+    }
     this.db.prepare('INSERT INTO message_quotes(message_id,quote_json) VALUES (?,?)').run(messageId,JSON.stringify(parsed));
+    if (quote.referenceConflict || !quote.messageId || !parsed.some(ref => ref.kind === 'missing' && ref.reason === 'conflict')) return;
+    const inline = quote.inlineMessages?.[0];
+    const referenceIndex = quote.referenceIndex ?? inline?.referenceIndex;
+    const beforeIngestSeq = this.messageIngestSequence(conversationId,messageId);
+    const direct = quote.messageId && beforeIngestSeq !== undefined
+      ? this.quotedMessage(conversationId,quote.messageId,false,beforeIngestSeq) : undefined;
+    const inlineMatches = !inline || (direct && inline.text === direct.text
+      && !(direct.role === 'user' && inline.senderId && direct.senderId && inline.senderId !== direct.senderId)
+      && !(direct.role === 'assistant' && inline.senderId && this.findActor(conversationId,inline.senderId)));
+    if (referenceIndex && direct?.sourceMessageId && inlineMatches
+      && (!quote.referenceIndex || !inline?.referenceIndex || quote.referenceIndex === inline.referenceIndex)) {
+      const indexed = this.quoteIndexTarget(conversationId,referenceIndex,beforeIngestSeq);
+      if ((indexed.status === 'missing' && indexed.reason === 'conflict')
+        || (indexed.status === 'target' && (indexed.target.sourceMessageId !== direct.sourceMessageId
+          || indexed.target.segmentIndex !== direct.segmentIndex || indexed.target.pageId !== direct.pageId))) {
+        this.db.prepare('INSERT OR IGNORE INTO message_quote_map(conversation_id,reference_index,message_id,citing_message_id) VALUES (?,?,?,?)')
+          .run(conversationId,referenceIndex,direct.sourceMessageId,messageId);
+      }
+    }
   }
 
   messageReferences(conversationId: string, messageId: string, legacyQuote?: MessageQuote): ContextReference[] {
