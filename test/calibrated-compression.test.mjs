@@ -36,7 +36,7 @@ test('渠道按实测校准跨任务复用，字节超窗口不误压缩，接�
       {extract:async input=>{
         extractions.push(input);
         return {topics:[],fragments:[],profiles:[],ignoredMessageIds:input.extractionProtocol === 2 ? [] : input.messages.filter(m=>m.role==='user').map(m=>m.id),
-          continuationSummary:'CALIBRATED_ROLLING_SUMMARY'};
+          contextSummary:{overview:'CALIBRATED_ROLLING_SUMMARY',items:[]},retiredTopics:[]};
       }});
     harnesses.push(h);return h;
   };

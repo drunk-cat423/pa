@@ -546,11 +546,11 @@ export async function openRecordedConversation(config: PaConfig, conversationKey
             imageProjections,
             ...(conversationContext ? { conversationContext } : {}) });
           if (estimate.ratio >= 0.85 && config.memory?.enabled) {
-            background.start('capacity', inputExternal?.existingMessageId);
+            background.start('capacity', inputExternal?.existingMessageId, !estimate.fits);
             const deadline = Date.now() + config.memory.timeoutMs * 2 + 10000;
             while (!estimate.fits && Date.now() < deadline) {
               const completed = background.info('compression').completed;
-              background.start('capacity', inputExternal?.existingMessageId);
+              background.start('capacity', inputExternal?.existingMessageId, true);
               try { await abortable(background.wait(completed, Math.max(1, deadline - Date.now()), 'compression'), controller.signal); }
               catch { throw new RequestError('上下文已满且后台整理未完成，请检查记忆任务状态。', 'error'); }
               topics = await abortable(background.retrieve(text, controller.signal, { excludeMessageIds: activeContextIds() }), controller.signal);

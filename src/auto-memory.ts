@@ -14,6 +14,7 @@ import { materialProfileSources } from './material-profile-wire.js';
 import { validateProfileObservationOperations } from './profile-observations.js';
 import { assertMemoryOutputFits, assertMemorySourceRange, assertProcessedRanges, COMPACT_TOPIC_LIMITS,
   memoryOutputBudget, memorySourceRange, MemoryOutputBudgetError, profileOutputTarget } from './memory-work.js';
+import { renderContextSummary, validateCompressionOutput } from './context-compaction.js';
 
 type Budget = { calls: number };
 const budgets = new WeakMap<PaConfig, Budget>();
@@ -79,6 +80,7 @@ function validateFreshProposal(value: unknown, input: AutoMemoryTaskInput): Vali
 /** Capacity is checked only AFTER every person's structure, attribution and pending results are valid. */
 function validateExtractProposal(value: unknown, input: AutoMemoryTaskInput, mergedProfile = false): ValidatedExtract {
   const compact = input.extractionProtocol === 2;
+  const modernCompression = input.pipeline === 'compression' && input.memoryVersion === 2;
   if (compact && input.mode === 'self' && record(value)) {
     const proposal = value;
     if (['topics', 'fragments', 'profiles', 'ignoredMessageIds'].some(key => proposal[key] !== undefined
@@ -100,7 +102,10 @@ function validateExtractProposal(value: unknown, input: AutoMemoryTaskInput, mer
     || !Array.isArray(value.profiles) || !Array.isArray(value.ignoredMessageIds)) throw new Error('记忆输出必须包含结构化数组。');
   if (input.pipeline === 'compression' && (value.topics.length || value.fragments.length || value.profiles.length
     || value.ignoredMessageIds.length || value.selfProfile !== undefined)) throw new Error('对话压缩不能修改资料。');
-  if (input.pipeline === 'materials' && value.continuationSummary !== undefined) throw new Error('资料整理不能修改续聊摘要。');
+  if (input.pipeline === 'materials' && (value.continuationSummary !== undefined || value.contextSummary !== undefined)) throw new Error('资料整理不能修改续聊摘要。');
+  if (modernCompression && (!value.contextSummary || value.continuationSummary !== undefined || !Array.isArray(value.retiredTopics))) {
+    throw new Error('新版压缩必须返回结构化续聊摘要与归档清单。');
+  }
   if (compact && (value.ignoredMessageIds.length || value.fragments.length)) throw new Error('新整理协议不接受逐条覆盖清单或人物事件片段。');
   if (input.mode === 'messages' && (value.profiles.length || (input.roomType === 'private' && value.fragments.length))) {
     throw new Error('消息任务不能修改人物画像或生成私聊人物片段。');
@@ -220,7 +225,13 @@ function validateExtractProposal(value: unknown, input: AutoMemoryTaskInput, mer
     ...value.topics.flatMap(topic => (topic as { messageIds: string[] }).messageIds),
     ...value.fragments.flatMap(fragment => (fragment as { messageIds: string[] }).messageIds)]);
   if (!compact && input.mode !== 'profiles' && input.messages.some(message => message.role === 'user' && !covered.has(message.id))) throw new Error('整理遗漏了真人消息。');
-  if (input.pipeline !== 'materials' && (input.roomType === 'private' || input.contextProtocol === 1) && input.mode !== 'profiles' && input.mode !== 'self') {
+  if (modernCompression) {
+    const known = new Set([...(input.previousContextSummary?.items.flatMap(item => item.messageIds) ?? []), ...input.messages.map(message => message.id)]);
+    const {contextSummary:summary,retiredTopics}=validateCompressionOutput(value.contextSummary,value.retiredTopics,known);
+    const rendered = renderContextSummary(summary);
+    const totalOutputCharacters=[...rendered].length+retiredTopics.reduce((sum,topic)=>sum+[...topic.summary].length,0);
+    if (totalOutputCharacters > (input.outputBudget?.summaryCharacters ?? 2000)) throw new Error('结构化续聊摘要与归档超过本步骤输出预算。');
+  } else if (input.pipeline !== 'materials' && (input.roomType === 'private' || input.contextProtocol === 1) && input.mode !== 'profiles' && input.mode !== 'self') {
     text(value.continuationSummary);
     if (compact && [...String(value.continuationSummary)].length > (input.outputBudget?.summaryCharacters ?? 2000)) throw new Error('续聊摘要超过本步骤输出预算。');
   }
@@ -292,6 +303,7 @@ interface Progress {
   extract: ValidatedExtract;
   profiles: PersonProfile[];
   summary?: string;
+  contextSummary?: AutoMemoryTaskInput['previousContextSummary'];
   capacityRecovery?: { version: 1; workKey: string; result: ValidatedExtract; attemptedPersonIds: string[] };
 }
 
@@ -402,14 +414,14 @@ export class BackgroundMemory {
       ...(lastError ? { lastError } : {}) };
   }
 
-  start(reason?: 'count' | 'capacity', excludeMessageId?: string): void {
+  start(reason?: 'count' | 'capacity', excludeMessageId?: string, hardLimit = false): void {
     if (this.closed || this.diagnosticFailed || !this.config.memory?.enabled) return;
     if (!this.mayRun()) { this.scheduleNext(); return; }
     if (this.scope && (reason !== undefined || excludeMessageId !== undefined)) throw new Error('回填执行不能预约新的整理或压缩任务。');
     if (!this.scope) {
       try {
         this.store.reserveRecoveryJobs(this.conversationId);
-        if (reason === 'capacity') this.store.reserveCompressionBatch(this.conversationId, excludeMessageId);
+        if (reason === 'capacity') this.store.reserveCompressionBatch(this.conversationId, excludeMessageId, !hardLimit);
         if (typeof this.store.reserveCompressionIfDue === 'function') {
           this.store.reserveCompressionIfDue(this.conversationId, Date.now(), this.compressionPolicy());
         }
@@ -516,7 +528,7 @@ export class BackgroundMemory {
         const captured = this.store.taskInput(job);
         compactTask = captured.extractionProtocol === 2;
         const input: AutoMemoryTaskInput = { ...captured, selfProfileBudgetBytes: selfProfileBudget(this.config.contextWindow),
-          ...(captured.extractionProtocol === 2 ? { outputBudget: memoryOutputBudget(this.config, captured.pipeline) } : {}) };
+          ...(captured.extractionProtocol === 2 ? { outputBudget: memoryOutputBudget(this.config, captured.pipeline, captured.memoryVersion === 2) } : {}) };
         assertCurrentMemoryProtocol(input);
         assertLiveProfileProtocol(input);
         this.store.assertProfileEvidenceCurrent(input);
@@ -655,6 +667,12 @@ export class BackgroundMemory {
           if (result.continuationSummary !== undefined) {
             progress.summary = result.continuationSummary;
             progress.extract.continuationSummary = result.continuationSummary;
+          }
+          if (result.contextSummary) {
+            progress.contextSummary = result.contextSummary;
+            progress.summary = renderContextSummary(result.contextSummary);
+            progress.extract.contextSummary = result.contextSummary;
+            progress.extract.retiredTopics = [...(progress.extract.retiredTopics ?? []), ...(result.retiredTopics ?? [])];
           }
           if (result.selfProfile) {
             const pendingIds = [...new Set([...(progress.extract.selfProfile?.pendingIds ?? []), ...result.selfProfile.pendingIds])];
@@ -799,7 +817,8 @@ export class BackgroundMemory {
       ...(input.memoryVersion===2 ? { profileObservations: item.mode==='profiles'
         ? (input.profileObservations??[]).filter(observation=>people.has(observation.personId)) : [] } : {}),
       profileFragments: fragments, profileSources: [...allSources.values()].filter(message => sourceIds.has(message.id)),
-      ...(progress.summary ? { previousSummary: progress.summary } : {}) };
+      ...(progress.summary ? { previousSummary: progress.summary } : {}),
+      ...(progress.contextSummary ? { previousContextSummary: progress.contextSummary } : {}) };
     if (input.extractionProtocol === 2) {
       if (item.mode === 'messages' || item.mode === 'self') {
         chunk.profiles = []; chunk.profileFragments = []; chunk.profileSources = [];
@@ -944,7 +963,8 @@ export class BackgroundMemory {
       ...(separateMaterialSteps ? { separateMaterialSteps: true as const } : {}),
       remaining, profiles: input.profiles,
       extract: { topics: [], fragments: [], profiles: [], ignoredMessageIds: [], ...(input.extractionProtocol === 2 ? { processedRanges: [] } : {}) },
-      ...(input.previousSummary ? { summary: input.previousSummary } : {}) };
+      ...(input.previousSummary ? { summary: input.previousSummary } : {}),
+      ...(input.previousContextSummary ? { contextSummary: input.previousContextSummary } : {}) };
   }
 
   async retrieve(query: string, signal?: AbortSignal, options?: { excludeMessageIds?: readonly string[] }) {

@@ -8,7 +8,8 @@ import test from 'node:test';
 import { readConfig } from '../dist/config.js';
 import { openRecordedConversation } from '../dist/conversation.js';
 import { memoryWords } from '../dist/memory-text.js';
-import { prepareMemoryWireExtraction } from '../dist/memory-wire.js';
+import { decodeMemoryWireResponse, prepareMemoryWireExtraction } from '../dist/memory-wire.js';
+import { selectCompressionPrefix } from '../dist/context-compaction.js';
 import { assertMemoryOutputFits, memoryOutputBudget } from '../dist/memory-work.js';
 import { applyModelPayload, isBailianDeepSeek, supportsImageInput } from '../dist/model-capabilities.js';
 import { openConversation } from '../dist/runtime.js';
@@ -294,19 +295,27 @@ test('7天周期自动压缩：满足7天且空闲10分钟触发 interval 压缩
   assert.ok(job);
   assert.equal(job.pipeline, 'compression');
   assert.equal(job.reason, 'interval');
-  assert.equal(job.messageIds.length, 3);
+  assert.equal(job.messageIds.length, 2, '周期压缩保留最近完整问答');
 
   // While job is queued/running, duplicate call returns undefined.
   assert.equal(store.autoMemory.reserveCompressionIfDue(conv.id, dueNow + 60_000, policy7d), undefined);
 
-  // Complete the compression job and confirm nextPeriodicCompressionAt becomes undefined (no loop).
+  // The retained suffix has a separate future deadline.
   const claimed = store.autoMemory.claimNext(conv.id, { owner: 'worker', leaseMs: 60_000, now: Date.now(), pipeline: 'compression' });
   assert.equal(claimed?.id, job.id);
   store.autoMemory.commit(claimed.id, claimed.leaseToken, {
-    ignoredMessageIds: [], topics: [], fragments: [], profiles: [], continuationSummary: '7天周期压缩摘要',
+    ignoredMessageIds: [], topics: [], fragments: [], profiles: [],
+    contextSummary: { overview: '7天周期压缩摘要', items: [{ kind: 'decision', text: '继续验证', messageIds: [claimed.messageIds[0]] }] },
+    retiredTopics: [],
     processedRanges: [{ startOrdinal: 0, endOrdinal: claimed.messageIds.length - 1 }],
   });
-  assert.equal(store.autoMemory.nextPeriodicCompressionAt(conv.id, policy7d), undefined);
+  const storedContext = store.autoMemory.conversationContext(conv.id);
+  assert.equal(storedContext.summary, '7天周期压缩摘要\ndecision: 继续验证');
+  assert.deepEqual(storedContext.contextSummary?.items[0]?.messageIds, [claimed.messageIds[0]]);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM context_summary_versions WHERE conversation_id=?').get(conv.id).count, 1);
+  assert.equal(storedContext.messages.length, 1, '近期消息仍作为原文上下文');
+  assert.equal(store.autoMemory.nextPeriodicCompressionAt(conv.id, policy7d, dueNow),
+    tOld - 120_000 + policy7d.intervalMs, '保留尾部时按新最早未压缩消息计算下次周期');
 
   // Disabled policy (0) never triggers periodic compression, but capacity compression works in parallel.
   const tNew = dueNow + 30 * 86_400_000;
@@ -316,6 +325,47 @@ test('7天周期自动压缩：满足7天且空闲10分钟触发 interval 压缩
   assert.ok(capacityJob);
   assert.equal(capacityJob.reason, 'capacity');
   assert.equal(db.prepare("SELECT COUNT(*) AS c FROM auto_memory_jobs WHERE conversation_id=? AND reason='interval'").get(conv.id).c, 1);
+});
+
+test('现代压缩 wire 将结构来源映射为局部短号并拒绝未声明来源', () => {
+  const input = {
+    memoryVersion: 2, pipeline: 'compression', extractionProtocol: 2, contextProtocol: 1, profileProtocol: 2,
+    job: { id: 'wire-job', conversationId: 'wire-room', reason: 'capacity', status: 'running', startSeq: 1, endSeq: 1, messageIds: ['new-id'], attempts: 1 },
+    roomType: 'group', messages: [{ id: 'new-id', conversationId: 'wire-room', role: 'user', text: '新增决定', ingestSeq: 1, createdAt: '2026-12-27T00:00:00Z' }],
+    profiles: [], previousSummary: 'legacy summary without provenance',
+    previousContextSummary: { overview: '旧结构摘要', items: [{ kind: 'background', text: '既有背景', messageIds: ['old-id'] }] },
+  };
+  const wire = prepareMemoryWireExtraction(input, 100_000);
+  const projected = JSON.parse(wire.userContent);
+  assert.equal(projected.previousContextSummary.items[0].sources[0], 'm1');
+  assert.match(wire.systemPrompt, /previousSummary若存在但没有结构和来源/);
+  const decoded = decodeMemoryWireResponse({ overview: '当前摘要', items: [{ kind: 'decision', text: '新增决定', sources: ['m0'] }],
+    archive: [{ summary: '已退场主题', sources: ['m1'] }] }, input);
+  assert.deepEqual(decoded.contextSummary.items[0].messageIds, ['new-id']);
+  assert.deepEqual(decoded.retiredTopics[0].messageIds, ['old-id']);
+  assert.throws(() => decodeMemoryWireResponse({ overview: '当前摘要', items: [{ kind: 'decision', text: '捏造', sources: ['m99'] }] }, input));
+});
+
+test('周期压缩只切出较旧完整问答，压力超过估算上限时推进到近期区间', () => {
+  const now = Date.parse('2026-12-27T12:00:00.000Z');
+  const msg = (id, role, text, createdAt) => ({ id, role, text, createdAt, sentAt: createdAt, ingestSeq: 1 });
+  const normal = [
+    msg('old-user', 'user', 'old question', '2026-12-24T12:00:00.000Z'),
+    msg('old-ai', 'assistant', 'old answer', '2026-12-24T12:01:00.000Z'),
+    msg('recent-user', 'user', 'recent question', '2026-12-27T11:00:00.000Z'),
+    msg('recent-ai', 'assistant', 'recent answer', '2026-12-27T11:01:00.000Z'),
+  ];
+  assert.deepEqual(selectCompressionPrefix(normal, now).map(message => message.id), ['old-user', 'old-ai']);
+  const pressured = [...normal.slice(0, 2), msg('large-user', 'user', 'pressuretoken '.repeat(16_100), '2026-12-27T11:00:00.000Z'),
+    msg('large-ai', 'assistant', 'pressure answer', '2026-12-27T11:01:00.000Z')];
+  assert.deepEqual(selectCompressionPrefix(pressured, now).map(message => message.id), ['old-user', 'old-ai'],
+    '单个近期问答跨过16K估算时仍保留整轮，等待硬窗压力或后续完整切点');
+  const unanswered = [...normal.slice(0, 2), { ...msg('pending-user', 'user', '等待回答', '2026-12-20T11:00:00.000Z'), runStatus:'running' }];
+  assert.deepEqual(selectCompressionPrefix(unanswered, now).map(message => message.id), ['old-user', 'old-ai'],
+    '末尾尚未回答的用户消息不能随压缩退场');
+  const interleaved = [normal[0], normal[2], {...normal[1],replyToMessageId:'old-user'}, {...normal[3],replyToMessageId:'recent-user'}];
+  assert.deepEqual(selectCompressionPrefix(interleaved,now), [], '迟到的回答要与对应问题保留在同一侧');
+  assert.equal(selectCompressionPrefix(normal, now+8*86_400_000).length, 4, '近期原文可以自然到期');
 });
 
 test('compression 输出预算与软目标提示及发布切换等待就绪校验', () => {

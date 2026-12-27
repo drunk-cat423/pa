@@ -58,9 +58,13 @@ test('two rooms sharing one person serialize material snapshots, preserve compre
   const other=new ConversationStore(f.path);
   try {assert.equal(other.autoMemory.claimNext(f.b.id,{owner:'another-process',leaseMs:10000,pipeline:'materials'}),undefined);}
   finally{other.close();}
-  first.start('capacity');await first.wait(undefined,3000,'compression');
-  assert.ok(pipelines.includes('compression'));assert.deepEqual(versions,[0]);
-  unblock();await Promise.all([first.wait(undefined,5000,'materials'),second.wait(undefined,5000,'materials')]);
+  try {
+    first.start('capacity', undefined, true);
+    await first.wait(undefined,3000,'compression');
+    assert.ok(pipelines.includes('compression'));
+    assert.deepEqual(versions,[0]);
+  } finally { unblock(); }
+  await Promise.all([first.wait(undefined,5000,'materials'),second.wait(undefined,5000,'materials')]);
   assert.deepEqual(versions,[0,1]);
   assert.equal(f.store.autoMemory.profile('alice').baseVersion,2);
   assert.equal(f.store.autoMemory.status(f.b.id,'materials').failed,0);

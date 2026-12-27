@@ -8,7 +8,10 @@ export function emptyExtraction(input, summary = '继续对话') {
     pendingResults:(profile.pending??[]).map(item=>({pendingId:item.id,status:'deferred'})),
   }));
   if (input.mode !== 'profiles' && input.mode !== 'self') {
-    if (input.pipeline !== 'materials' && (input.roomType === 'private' || input.contextProtocol === 1)) result.continuationSummary = summary;
+    if (input.pipeline === 'compression' && input.memoryVersion === 2) {
+      result.contextSummary = { overview: summary, items: [] };
+      result.retiredTopics = [];
+    } else if (input.pipeline !== 'materials' && (input.roomType === 'private' || input.contextProtocol === 1)) result.continuationSummary = summary;
     if (compact && input.messages.length) {
       const first = input.job.messageIds.indexOf(input.messages[0].id);
       result.processedRanges = [{ startOrdinal: first, endOrdinal: first + input.messages.length - 1 }];

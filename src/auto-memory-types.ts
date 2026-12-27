@@ -102,6 +102,8 @@ export interface AutoMemoryTaskInput {
   /** Absent on preserved frozen inputs; version 2 uses program-owned coverage. */
   extractionProtocol?: 2;
   contextProtocol?: 1;
+  /** Persisted v2 summary supplied only to modern compression snapshots. */
+  previousContextSummary?: ContextSummary;
   profileProtocol?: 2;
   /** New material tasks use archived profiles as the model's baseline; old evidence stays audit-only. */
   profileBaselineProtocol?: 1;
@@ -126,6 +128,10 @@ export interface AutoMemoryTaskInput {
   roomRules?: readonly { key: string; content: string }[];
 }
 export interface MemorySourceRange { startOrdinal: number; endOrdinal: number }
+export type ContextSummaryKind = 'background' | 'proposal' | 'decision' | 'open' | 'shared' | 'correction';
+export interface ContextSummaryItem { kind: ContextSummaryKind; text: string; messageIds: string[] }
+export interface ContextSummary { overview: string; items: ContextSummaryItem[] }
+export interface RetiredTopic { summary: string; messageIds: string[] }
 export interface ValidatedExtract {
   componentFailures?: { component: string; error: string }[];
   ignoredMessageIds: string[];
@@ -134,6 +140,10 @@ export interface ValidatedExtract {
   profiles: PersonProfile[];
   profileObservations?: ProfileObservationOperation[];
   continuationSummary?: string;
+  /** Structured current-room context, persisted alongside its rendered TEXT. */
+  contextSummary?: ContextSummary;
+  /** M5 consumes these only after the compression commit is durable. */
+  retiredTopics?: RetiredTopic[];
   selfProfile?: SelfProfileProposal;
   /** Worker-authored ranges of completed message steps, never model output. */
   processedRanges?: MemorySourceRange[];
