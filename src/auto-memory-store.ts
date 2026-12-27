@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { MemoryError, type PrimaryPerson } from './memory-types.js';
-import type { AutoMemoryJob, AutoMemoryMessage, AutoMemoryPipeline, AutoMemoryReason, AutoMemoryTaskInput, MaterialBackfillBatch, MaterialBackfillLimits, MaterialBackfillPlan, MaterialBackfillRun, PersonProfile, PersonProfilePending, ProfileFact, ProfileObservation, ProfileObservationOperation, SummaryCorrections, TopicRecord, ValidatedExtract } from './auto-memory-types.js';
+import type { AutoMemoryJob, AutoMemoryMessage, AutoMemoryPipeline, AutoMemoryReason, AutoMemoryTaskInput, MaterialBackfillBatch, MaterialBackfillLimits, MaterialBackfillPlan, MaterialBackfillRun, PersonProfile, PersonProfilePending, ProfileFact, ProfileObservation, ProfileObservationOperation, TopicRecord, ValidatedExtract } from './auto-memory-types.js';
 import { SelfProfileStore } from './self-profile-store.js';
 import { flushRetiredTopics, stageRetiredTopics } from './memory-topic-archive.js';
 import { memoryWords, rawMemoryWords, STOP_WORDS } from './memory-text.js';
@@ -862,26 +862,6 @@ export class AutoMemoryStore {
   materialLockKey(): string | undefined {
     const file=this.db.prepare("SELECT file FROM pragma_database_list WHERE name='main'").get()?.file;
     return file ? String(file) : undefined;
-  }
-  /** Stable lineage through expired/revised notes; never equate wall time with coverage. */
-  summaryCorrections(conversationId:string,cutoffContextSeq:number): SummaryCorrections {
-    const rows=this.db.prepare(`SELECT v.memory_id,v.revision,v.content,v.source_message_id,
-      a.subject_actor_ids_json,a.excluded_actor_ids_json,a.corrected_message_ids_json
-      FROM memory_fact_attributions a JOIN memory_revisions v ON v.memory_id=a.memory_id AND v.revision=a.revision
-      JOIN memories m ON m.id=v.memory_id
-      JOIN conversation_context_messages c ON c.message_id=v.source_message_id AND c.conversation_id=m.conversation_id
-      WHERE m.conversation_id=? AND m.status='active' AND a.kind='correction' AND c.seq<=?
-      ORDER BY c.seq,v.memory_id,v.revision`).all(conversationId,cutoffContextSeq);
-    const corrections:SummaryCorrections['corrections']=rows.map(row=>({memoryId:String(row.memory_id),revision:Number(row.revision),
-      content:String(row.content),source:this.messages([String(row.source_message_id)])[0]!,
-      subjectActorIds:parse<string[]>(row.subject_actor_ids_json),excludedActorIds:parse<string[]>(row.excluded_actor_ids_json),
-      correctedMessages:this.messages(parse<string[]>(row.corrected_message_ids_json).filter(id=>Boolean(this.db.prepare(
-        'SELECT 1 FROM conversation_context_messages WHERE conversation_id=? AND message_id=? AND seq<=?').get(conversationId,id,cutoffContextSeq))))}));
-    // Hash only evidence, attribution and revision. Delivery status, timestamps and
-    // unrelated new messages must not invalidate a previously corrected summary.
-    const identity=(message:AutoMemoryMessage)=>({id:message.id,text:message.text,actorId:message.actorId,senderId:message.senderId,role:message.role});
-    return {hash:hash(JSON.stringify({conversationId,corrections:corrections.map(item=>({...item,
-      source:identity(item.source),correctedMessages:item.correctedMessages.map(identity)}))})),corrections};
   }
   taskInput(job:AutoMemoryJob): AutoMemoryTaskInput {
     if(!job.leaseToken) throw new Error('整理任务尚未领取。');
