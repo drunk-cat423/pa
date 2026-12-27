@@ -9,7 +9,7 @@ import { isRejectedMemoryResponse, memoryFailure, memoryFailurePhase, MemoryProp
 import { DiagnosticLog, DiagnosticPersistenceError, type DiagnosticContext } from './diagnostics.js';
 import { assertProfileCapacity, PersonProfileCapacityError, profileCapacity } from './profile-limits.js';
 import { assertProfileEvidenceStrength, assertLiveProfileProtocol, assertProfileProtocol, PersonProfileProtocolError, validateProfilePendingResults } from './profile-pending.js';
-import { accumulateProfileUpdates, normalizeProfileUpdates, validateProfileUpdates } from './profile-updates.js';
+import { accumulateProfileUpdates, inheritsBaselineInference, normalizeProfileUpdates, validateProfileUpdates } from './profile-updates.js';
 import { materialProfileSources } from './material-profile-wire.js';
 import { validateProfileObservationOperations } from './profile-observations.js';
 import { assertMemoryOutputFits, assertMemorySourceRange, assertProcessedRanges, COMPACT_TOPIC_LIMITS,
@@ -127,7 +127,7 @@ function validateExtractProposal(value: unknown, input: AutoMemoryTaskInput, mer
     if (!Array.isArray(v) || (!allowEmpty && !v.length) || new Set(v).size !== v.length
       || v.some(id => typeof id !== 'string' || !sources.has(id))) throw new Error('记忆输出引用了输入以外的消息。');
   }
-  function fact(v: unknown, personId: string, profileFact = false): void {
+  function fact(v: unknown, personId: string, profileFact = false, keepsInference = false): void {
     if (!record(v)) throw new Error('人物事实无效。');
     text(v.content, 4000);
     if (!['self', 'third_party', 'inference'].includes(String(v.sourceType))) throw new Error('人物来源类型无效。');
@@ -135,7 +135,8 @@ function validateExtractProposal(value: unknown, input: AutoMemoryTaskInput, mer
     for (const key of ['occurredAt', 'expiresAt']) if (v[key] != null && (typeof v[key] !== 'string' || !Number.isFinite(Date.parse(v[key])))) {
       throw new Error('人物事实时间无效。');
     }
-    const inherited = profileFact && Array.isArray(v.messageIds) && people.get(personId)?.facts.some(old => sameFact(old, v as unknown as ProfileFact));
+    const inherited = keepsInference || (profileFact && Array.isArray(v.messageIds)
+      && people.get(personId)?.facts.some(old => sameFact(old, v as unknown as ProfileFact)));
     // Retaining an already archived fact is not a new conversion of an old event.
     // A source message may contain both an old event and a legitimate stable fact.
     if (inherited) return;
@@ -201,9 +202,12 @@ function validateExtractProposal(value: unknown, input: AutoMemoryTaskInput, mer
       || updated.has(profile.personId) || profile.baseVersion !== people.get(profile.personId)!.baseVersion
       || !Array.isArray(profile.facts) || (!mergedProfile && profile.facts.length > 200)) throw new Error('人物画像版本或结构无效。');
     updated.add(profile.personId);
-    validateProfileUpdates(profile as unknown as PersonProfile,people.get(profile.personId)!,input,
+    const parsedProfile = profile as unknown as PersonProfile;
+    const baseline = people.get(profile.personId)!;
+    validateProfileUpdates(parsedProfile,baseline,input,
       Array.isArray(value.profileObservations) ? value.profileObservations as NonNullable<ValidatedExtract['profileObservations']> : []);
-    profile.facts.forEach(item => fact(item, profile.personId as string, true));
+    parsedProfile.facts.forEach((item,index) => fact(item,profile.personId as string,true,
+      inheritsBaselineInference(item,parsedProfile.updates?.find(update=>update.factIndex===index),baseline)));
     if (input.profileProtocol !== 2 && profile.pendingIds !== undefined && (!Array.isArray(profile.pendingIds) || new Set(profile.pendingIds).size !== profile.pendingIds.length
       || profile.pendingIds.some(id => {
         const pending = people.get(profile.personId as string)!.pending?.find(item => item.id === id);

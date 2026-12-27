@@ -244,6 +244,8 @@ function decodeCompleteProfile(value: unknown, input: AutoMemoryTaskInput, refs:
     }
     const inheritedIds = indices.flatMap(index => baseline.facts[index]!.messageIds);
     const ids = [...new Set([...(messageIds.length ? messageIds : inheritedIds), ...(sourceType === 'inference' ? observedSourceIds : [])])];
+    const previous = input.memoryVersion === 2 && sourceType === 'inference' && indices.length === 1 && !messageIds.length
+      ? baseline.facts[indices[0]!] : undefined;
     const evidence = sourceReferences.map(({id,pending: referencedPending}) => {
       const message = sources.get(id)!;
       if (message.personId === baseline.personId) return { messageId: id, factQuote: message.text, subjectKind: 'self' as const, subjectQuote: '我' };
@@ -252,7 +254,8 @@ function decodeCompleteProfile(value: unknown, input: AutoMemoryTaskInput, refs:
     });
     updates.push({ factIndex, baselineFactIndexes: indices,
       evidence: [...new Map(evidence.map(item=>[JSON.stringify(item),item])).values()] });
-    return { content: item.content, sourceType, messageIds: ids };
+    return previous?.sourceType === 'inference' ? { ...previous, content:item.content, messageIds:ids }
+      : { content:item.content, sourceType, messageIds:ids };
   });
   if (baseline.facts.some((_, index) => !retained.has(index))) return invalid();
   const discarded = new Set(strings(proposal.discardPending ?? []));

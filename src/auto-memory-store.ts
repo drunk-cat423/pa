@@ -10,9 +10,9 @@ import { assertProfileEvidenceStrength, assertLiveProfileProtocol, assertProfile
 import { assertMemorySourceRange, assertProcessedRanges, COMPACT_TOPIC_LIMITS } from './memory-work.js';
 import { memoryScheduleDue, memoryScheduleNextAt, noteMemoryContent, type MemoryScheduleActivity, type MemorySchedulePolicy } from './memory-schedule.js';
 import { inferPersonProfileEvidence, isVerifiedOwnProfileSource, resolveProfileSubject, type ProfileSubjectCandidate, type ProfileSubjectEvidence } from './profile-attribution.js';
-import { validateProfileUpdates } from './profile-updates.js';
+import { inheritsBaselineInference, validateProfileUpdates } from './profile-updates.js';
 import { materialProfileSources } from './material-profile-wire.js';
-import { normalizeProfileObservationContent, observationSceneCount, sameObservationContent, validateProfileObservationOperations } from './profile-observations.js';
+import { normalizeProfileObservationContent, sameObservationContent, validateProfileObservationOperations } from './profile-observations.js';
 import { MemoryProposalRejectedError, MemoryStatePersistenceError } from './memory-diagnostics.js';
 import { parseContextReferences, type ContextReference } from './context-references.js';
 import { messagePeople } from './context-people.js';
@@ -1338,10 +1338,11 @@ export class AutoMemoryStore {
           ...priorMessages].map(message=>[message.id,message]));
         const observedIds=new Set((input.profileObservations??[]).filter(item=>item.personId===profile.personId&&item.status==='open').flatMap(item=>item.sourceIds));
         const observedMessages=new Map(this.messages([...observedIds]).map(message=>[message.id,message]));
-        for(const fact of profile.facts) {
+        for(const [factIndex,fact] of profile.facts.entries()) {
           content(fact.content);
           if(!['self','third_party','inference'].includes(fact.sourceType)||!Array.isArray(fact.messageIds)) throw new Error('画像事实证据无效。');
-          const inherited=baseline.facts.some(old=>sameFact(old,fact));
+          const update=profile.updates?.find(item=>item.factIndex===factIndex);
+          const inherited=baseline.facts.some(old=>sameFact(old,fact))||inheritsBaselineInference(fact,update,baseline);
           if(!inherited) {
             assertProfileEvidenceStrength(fact,baseline,input);
             if(fact.field!==undefined) throw new Error('新画像事实不能输出旧分类字段。');
@@ -1350,16 +1351,6 @@ export class AutoMemoryStore {
             ||fact.messageIds.some(id=>(!allowed.has(id)&&(!observedIds.has(id)||observedMessages.get(id)?.role!=='user'||observedMessages.get(id)?.personId!==profile.personId))
               ||(allowed.has(id)&&allowed.get(id)!.role!=='user'))
             ||(fact.sourceType==='self'&&fact.messageIds.some(id=>!allowed.has(id)||allowed.get(id)!.personId!==profile.personId))) throw new Error('人物画像必须引用有效真人来源，且自述必须属于本人。');
-          if(input.memoryVersion===2 && fact.sourceType==='inference' && !inherited) {
-            const scenes=Math.max(0,...(input.profileObservations??[]).filter(item=>item.personId===profile.personId&&item.status==='open'
-              && item.sourceIds.every(id=>fact.messageIds.includes(id))
-              && observationOperations.some(operation=>operation.kind==='support' && operation.observationId===item.id
-                && operation.sourceIds.every(id=>fact.messageIds.includes(id))))
-              .map(item=>observationSceneCount(item,fact.messageIds,input.messages)));
-            if(scenes<2||fact.messageIds.some(id=>allowed.has(id)&&allowed.get(id)!.personId!==profile.personId)) {
-              throw new Error('推断画像必须由两个独立场景的本人原文支持。');
-            }
-          }
         }
         const current=this.profile(profile.personId);
         if(current.baseVersion!==baseline.baseVersion||JSON.stringify(current.facts)!==JSON.stringify(baseline.facts)) throw new Error('人物画像版本冲突，请重读后重试。');

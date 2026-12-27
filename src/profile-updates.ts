@@ -2,7 +2,7 @@ import type { AutoMemoryTaskInput, PersonProfile, ProfileFact, ProfileFactUpdate
 import { inferPersonProfileEvidence, resolveProfileSubject, type ProfileSubjectEvidence } from './profile-attribution.js';
 import { materialProfileSources } from './material-profile-wire.js';
 import { assertProfileClaimPriority } from './profile-pending.js';
-import { sameObservationContent } from './profile-observations.js';
+import { observationSceneCount, sameObservationContent } from './profile-observations.js';
 
 const same = (a: ProfileFact, b: ProfileFact) => a.content === b.content && a.sourceType === b.sourceType
   && (a.occurredAt ?? null) === (b.occurredAt ?? null) && (a.expiresAt ?? null) === (b.expiresAt ?? null)
@@ -10,6 +10,24 @@ const same = (a: ProfileFact, b: ProfileFact) => a.content === b.content && a.so
 const evidenceKey=(value:ProfileSubjectEvidence):string=>JSON.stringify([value.messageId,value.factQuote,value.subjectKind,value.subjectQuote]);
 const unique = (values: ProfileSubjectEvidence[]): ProfileSubjectEvidence[] => [...new Map(values.map(value => [evidenceKey(value), value])).values()];
 function invalid(): never { throw new Error('人物画像更新缺少有效的对象依据或已授权更新来源。'); }
+
+/** An unchanged inference or wording-only rewrite keeps one exact baseline fact and all its evidence. */
+export function inheritsBaselineInference(fact: ProfileFact, update: ProfileFactUpdate | undefined,
+  baseline: PersonProfile): boolean {
+  if (fact.sourceType !== 'inference' || !Array.isArray(fact.messageIds)) return false;
+  const sources = new Set(fact.messageIds);
+  if (sources.size !== fact.messageIds.length) return false;
+  const matches = (previous: ProfileFact, sameContent: boolean) => previous.sourceType === 'inference'
+    && (!sameContent || previous.content === fact.content)
+    && (previous.occurredAt ?? null) === (fact.occurredAt ?? null)
+    && (previous.expiresAt ?? null) === (fact.expiresAt ?? null)
+    && (previous.field ?? null) === (fact.field ?? null)
+    && previous.messageIds.length === sources.size && previous.messageIds.every(id=>sources.has(id));
+  if (!update) return baseline.facts.some(previous => matches(previous, true));
+  if (update.evidence.length !== 0 || update.baselineFactIndexes?.length !== 1) return false;
+  const previous = baseline.facts[update.baselineFactIndexes[0]!];
+  return !!previous && matches(previous, false);
+}
 
 /** The model proposes an object; both validation and the final store commit verify it independently. */
 export function validateProfileUpdates(profile: PersonProfile, baseline: PersonProfile, input: AutoMemoryTaskInput,
@@ -56,6 +74,18 @@ export function validateProfileUpdates(profile: PersonProfile, baseline: PersonP
       allowed.add(source.id);
     }
     if (!fact.messageIds.length || fact.messageIds.some(id => !allowed.has(id) && !(fact.sourceType === 'inference' && observationSources.has(id)))) invalid();
+  }
+  if (input.memoryVersion === 2) for (const [factIndex, fact] of profile.facts.entries()) {
+    if (fact.sourceType !== 'inference'
+      || inheritsBaselineInference(fact, updates.find(update => update.factIndex === factIndex), baseline)) continue;
+    const scenes = Math.max(0, ...(input.profileObservations ?? []).filter(item => item.personId === profile.personId && item.status === 'open'
+      && item.sourceIds.every(id => fact.messageIds.includes(id))
+      && observationOperations.some(operation => operation.kind === 'support' && operation.observationId === item.id
+        && operation.sourceIds.every(id => fact.messageIds.includes(id))))
+      .map(item => observationSceneCount(item, fact.messageIds, input.messages)));
+    if (scenes < 2 || fact.messageIds.some(id => sources.has(id) && sources.get(id)!.personId !== profile.personId)) {
+      throw new Error('推断画像必须由两个独立场景的本人原文支持。');
+    }
   }
   profile.facts.forEach((fact, index) => {
     if (!baseline.facts.some(previous => same(previous, fact)) && !seen.has(index)) invalid();
