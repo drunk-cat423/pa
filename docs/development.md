@@ -24,7 +24,7 @@ AI设定与个人偏好的纳入范围、模式与性格的关系及隔离回放
 | src/document-assets.ts | 私聊文档附件提取（.txt/.md/.pdf）与 `/doc` 分页检索 |
 | src/trending-*.ts | GitHub Trending 日报采集、AI 总结、08:50 定时推群与纯文本降级 |
 | src/web-search.ts / src/web-fetch*.ts | 按需联网搜索与宽容公网网页抓取（安全重定向/解码/隐藏节点防注入/代理 IPv4 回退） |
-| src/console-server.ts / src/console-data*.ts | 本机回环只读 Web 控制台（按内存/运维拆分子模块，原生 `json_extract` 统计指标） |
+| src/console-server.ts / src/console-app.ts / src/console/ | [手机与本地只读控制台](console/README.md)。数据查询由 console-data*.ts 和 console-pulse.ts 提供，设备审批由 console-devices.ts 单独管理。 |
 | src/reminder-tools.ts / src/reminder-service.ts / src/work-ledger-store.ts | 本人一次性提醒工具、持久到期台账、原会话主动通知、取消与未知投递隔离 |
 | src/research-tools.ts / src/research-service.ts | 模型研究工具、独立后台Pi循环、次数预算、受阻/恢复和正式报告投递 |
 | src/research-store.ts / src/research-types.ts | 研究台账、北京时间统计、报告FTS、不可变版本文件、批次证据与投递幂等 |

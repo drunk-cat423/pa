@@ -740,6 +740,12 @@
     },
     {
       "file": "test/console-server.test.mjs",
+      "name": "设备审批在读取数据前生效，编号不能代替凭证，撤销后立即失效",
+      "basis": "critical",
+      "reason": "禁止未批准或已撤销的远程设备访问 PA 私有数据，配对不能写入业务目录。"
+    },
+    {
+      "file": "test/console-server.test.mjs",
       "name": "只读控制台拒绝非回环地址监听并拦截非 GET/HEAD 请求",
       "basis": "critical",
       "reason": "只读 Web 控制台必须硬性限制仅本机回环地址监听且拒绝除 GET/HEAD 外的所有写请求，防止局域网暴露与未授权修改。"
