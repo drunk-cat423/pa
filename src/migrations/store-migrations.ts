@@ -18,7 +18,7 @@ import { dropSessionIntegrityTriggers, migrateSessionIntegrity } from '../sessio
 import { inImmediateTransaction } from '../sqlite-utils.js';
 import { migrateReminderDelivery, migrateWorkLedger } from '../work-ledger-store.js';
 
-export const SCHEMA_VERSION = 36;
+export const SCHEMA_VERSION = 37;
 const OWNER_ID = 'local-owner';
 
 export function ensureHotPathIndexes(db: DatabaseSync): void {
@@ -491,6 +491,11 @@ export function runStoreMigrations(db: DatabaseSync, databasePath: string, nowIs
     if (version < 34) dropSessionIntegrityTriggers(db);
     if (version < 35) migrateMemoryV35(db);
     if (version < 36) migrateProfileHistory(db);
+    if (version < 37) db.exec(`CREATE TABLE IF NOT EXISTS memory_topic_archives (
+      topic_id TEXT PRIMARY KEY REFERENCES memory_topics(id),
+      reason TEXT NOT NULL,
+      archived_at TEXT NOT NULL
+    ) WITHOUT ROWID;`);
     if (db.prepare('PRAGMA foreign_key_check').all().length > 0) throw new Error('数据库迁移后的外键校验失败。');
     ensureHotPathIndexes(db);
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);

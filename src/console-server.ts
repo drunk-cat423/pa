@@ -238,6 +238,15 @@ function renderConsoleHtml(): string {
       margin-bottom: 12px;
       flex-wrap: wrap;
     }
+    .toolbar select {
+      min-width: 128px;
+      padding: 7px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+    }
     input[type="search"] {
       flex: 1;
       min-width: 220px;
@@ -245,6 +254,16 @@ function renderConsoleHtml(): string {
       border: 1px solid var(--border);
       border-radius: 8px;
       font-size: 13px;
+    }
+    .topic-table-wrap { overflow-x: auto; }
+    .topic-table-wrap table { min-width: 620px; }
+    .topic-pagination {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 12px;
     }
     pre {
       background: #0f172a;
@@ -319,6 +338,10 @@ function renderConsoleHtml(): string {
         profiles: null,
         topics: null,
         topicQuery: '',
+        topicScope: 'active',
+        topicOffset: 0,
+        topicLimit: 50,
+        topicRequest: 0,
         research: null,
         selectedResearch: null,
         tasks: null,
@@ -464,7 +487,8 @@ function renderConsoleHtml(): string {
         var data = state.profiles;
         if (!data) { el.innerHTML = '<div class="empty">加载中…</div>'; return; }
         var sp = data.selfProfile || {};
-        var html = '<h2>AI 自我画像（版本 v' + escapeHtml(sp.version || 0) + '）</h2>';
+        var html = '<h2>AI 自我画像（' + escapeHtml(sp.stateCount || 0) + ' 个历史状态 · 当前 v' + escapeHtml(sp.version || 0) + '）</h2>';
+        html += '<p class="card-sub">连续版本的内容和来源都相同时，只计一个状态。所有原始版本均保留。</p>';
         html += '<div class="card" style="margin-bottom:14px">' +
           '<div class="card-sub">更新时间：' + escapeHtml(sp.updatedAt || '无') + '</div>' +
           '<div style="margin-top:8px;white-space:pre-wrap">' + escapeHtml(sp.content || '（暂无已归档自我画像正文）') + '</div>' +
@@ -489,7 +513,7 @@ function renderConsoleHtml(): string {
             var names = person.displayNames && person.displayNames.length ? '（' + person.displayNames.map(escapeHtml).join(' / ') + '）' : '';
             html += '<div class="card" style="margin-bottom:10px">' +
               '<div><strong>' + escapeHtml(person.personId) + '</strong> ' + names +
-              ' <span class="badge badge-muted">v' + escapeHtml(person.revision) + '</span>' +
+              ' <span class="badge badge-muted">' + escapeHtml(person.stateCount || 0) + ' 个历史状态 · 当前 v' + escapeHtml(person.revision) + '</span>' +
               ' <span class="card-sub">事实 ' + escapeHtml((person.facts || []).length) + ' 条 · 来源 ' + escapeHtml(person.sourceCount) + ' · 待整理 ' + escapeHtml(person.pendingCount) + '</span></div>';
             if (person.facts && person.facts.length) {
               html += '<ul style="margin:8px 0 0;padding-left:18px">';
@@ -512,25 +536,40 @@ function renderConsoleHtml(): string {
         var data = state.topics;
         var toolbar = '<div class="toolbar">' +
           '<input id="topic-search-input" type="search" placeholder="按话题摘要或房间 ID 过滤…" value="' + escapeHtml(state.topicQuery) + '" />' +
+          '<select id="topic-scope-select" aria-label="话题范围">' +
+          '<option value="active"' + (state.topicScope === 'active' ? ' selected' : '') + '>活跃话题</option>' +
+          '<option value="archived"' + (state.topicScope === 'archived' ? ' selected' : '') + '>已归档话题</option>' +
+          '<option value="all"' + (state.topicScope === 'all' ? ' selected' : '') + '>全部话题</option>' +
+          '</select>' +
           '<button id="topic-search-btn" class="primary" type="button">搜索</button>' +
           '</div>';
-        if (!data) { el.innerHTML = toolbar + '<div class="empty">加载中…</div>'; bindTopicEvents(); return; }
+        if (!data) { el.innerHTML = toolbar + '<div class="card-sub">归档话题不会自动带入聊天。</div><div class="empty">加载中…</div>'; bindTopicEvents(); return; }
         var items = data.items || [];
-        var html = toolbar + '<div class="card-sub" style="margin-bottom:8px">共 ' + escapeHtml(data.total || 0) + ' 条（展示最多 ' + escapeHtml(items.length) + ' 条）</div>';
+        var total = Number(data.total || 0);
+        var start = total ? Number(data.offset || 0) + 1 : 0;
+        var end = Math.min(Number(data.offset || 0) + items.length, total);
+        var html = toolbar + '<div class="card-sub" style="margin-bottom:8px">活跃 ' +
+          escapeHtml(data.activeCount || 0) + ' 条 · 归档 ' + escapeHtml(data.archivedCount || 0) +
+          ' 条。归档话题不会自动带入聊天。</div>';
         if (!items.length) {
           html += '<div class="empty">没有匹配的记忆话题。</div>';
         } else {
-          html += '<table><thead><tr><th>更新时间</th><th>房间</th><th>版本</th><th>话题摘要</th></tr></thead><tbody>';
+          html += '<div class="topic-table-wrap"><table><thead><tr><th>更新时间</th><th>房间</th><th>版本</th><th>话题摘要</th></tr></thead><tbody>';
           for (var i = 0; i < items.length; i++) {
             var t = items[i];
             var roomLabel = t.room ? (t.room.channel + '/' + t.room.roomType + ':' + t.room.roomId) : t.conversationId;
             html += '<tr><td class="mono">' + escapeHtml(t.updatedAt || t.createdAt) + '</td>' +
               '<td class="mono">' + escapeHtml(roomLabel) + '</td>' +
               '<td>v' + escapeHtml(t.version) + '</td>' +
-              '<td>' + escapeHtml(t.summary) + '</td></tr>';
+              '<td>' + (t.archived ? '<span class="badge badge-muted">已归档</span> ' : '') + escapeHtml(t.summary) + '</td></tr>';
           }
-          html += '</tbody></table>';
+          html += '</tbody></table></div>';
         }
+        html += '<div class="topic-pagination"><span class="card-sub">第 ' + escapeHtml(start) + '–' + escapeHtml(end) + ' 条，共 ' + escapeHtml(total) + ' 条</span>' +
+          '<div class="toolbar" style="margin:0">' +
+          '<button id="topic-prev-btn" type="button"' + (Number(data.offset || 0) <= 0 ? ' disabled' : '') + '>上一页</button>' +
+          '<button id="topic-next-btn" type="button"' + (Number(data.offset || 0) + items.length >= total ? ' disabled' : '') + '>下一页</button>' +
+          '</div></div>';
         el.innerHTML = html;
         bindTopicEvents();
       }
@@ -538,14 +577,38 @@ function renderConsoleHtml(): string {
       function bindTopicEvents() {
         var input = document.getElementById('topic-search-input');
         var btn = document.getElementById('topic-search-btn');
+        var scope = document.getElementById('topic-scope-select');
+        var prev = document.getElementById('topic-prev-btn');
+        var next = document.getElementById('topic-next-btn');
         if (btn && input) {
           var runSearch = function () {
             state.topicQuery = input.value || '';
+            state.topicOffset = 0;
             loadTopics();
           };
           btn.addEventListener('click', runSearch);
           input.addEventListener('keydown', function (ev) {
             if (ev.key === 'Enter') runSearch();
+          });
+        }
+        if (scope) {
+          scope.addEventListener('change', function () {
+            state.topicScope = scope.value;
+            if (input) state.topicQuery = input.value || '';
+            state.topicOffset = 0;
+            loadTopics();
+          });
+        }
+        if (prev) {
+          prev.addEventListener('click', function () {
+            state.topicOffset = Math.max(0, state.topicOffset - state.topicLimit);
+            loadTopics();
+          });
+        }
+        if (next) {
+          next.addEventListener('click', function () {
+            state.topicOffset += state.topicLimit;
+            loadTopics();
           });
         }
       }
@@ -689,8 +752,11 @@ function renderConsoleHtml(): string {
       }
 
       function loadTopics() {
-        var url = '/api/topics?limit=50' + (state.topicQuery ? '&query=' + encodeURIComponent(state.topicQuery) : '');
+        var request = ++state.topicRequest;
+        var url = '/api/topics?scope=' + encodeURIComponent(state.topicScope) + '&limit=' + state.topicLimit + '&offset=' + state.topicOffset +
+          (state.topicQuery ? '&query=' + encodeURIComponent(state.topicQuery) : '');
         return fetchJson(url).then(function (data) {
+          if (request !== state.topicRequest) return;
           state.topics = data;
           renderTopics();
         });
@@ -792,6 +858,11 @@ export async function startConsoleServer(options: ConsoleServerOptions): Promise
       return;
     }
     if (pathname === '/api/topics') {
+      const scope = url.searchParams.get('scope') ?? 'active';
+      if (scope !== 'active' && scope !== 'archived' && scope !== 'all') {
+        sendJson(res, 400, { error: '话题范围无效。' }, method);
+        return;
+      }
       const query = url.searchParams.get('query') ?? undefined;
       const limit = parseOptionalInt(url.searchParams.get('limit'));
       const offset = parseOptionalInt(url.searchParams.get('offset'));
@@ -799,6 +870,7 @@ export async function startConsoleServer(options: ConsoleServerOptions): Promise
         res,
         200,
         getTopics(dataDir, {
+          scope,
           ...(query !== undefined ? { query } : {}),
           ...(limit !== undefined ? { limit } : {}),
           ...(offset !== undefined ? { offset } : {}),

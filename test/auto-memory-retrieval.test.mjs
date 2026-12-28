@@ -55,4 +55,11 @@ test('deduplicated facts recalled through a Topic reveal only evidence from that
   const there=f.store.autoMemory.searchTopics(foreign.id,{text:'喝茶偏好'}).topics;
   assert.equal(here.length,1);assert.equal(there.length,1);
   assert.deepEqual(here[0].facts[0].messageIds,[sourceOne]);assert.deepEqual(there[0].facts[0].messageIds,[sourceTwo]);
+
+  f.inspect(db=>db.prepare('INSERT INTO memory_topic_archives VALUES (?,?,?)').run(here[0].id,'reviewed',new Date().toISOString()));
+  f.restart();
+  assert.deepEqual(f.store.autoMemory.searchTopics(f.conversation.id,{text:'喝茶偏好'}).topics,[]);
+  assert.deepEqual(f.store.autoMemory.searchTopics(foreign.id,{text:'喝茶偏好'}).topics,there);
+  assert.equal(f.inspect(db=>db.prepare('SELECT message_id FROM memory_topic_messages WHERE topic_id=?').get(here[0].id).message_id),sourceOne);
+  assert.equal(f.inspect(db=>db.prepare('SELECT COUNT(*) n FROM memory_topic_fts WHERE topic_id=?').get(here[0].id).n),1);
 });

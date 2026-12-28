@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { ConversationStore } from '../dist/store.js';
-import { readProfileRevision } from '../dist/profile-history.js';
+import { countProfileStates, readProfileRevision } from '../dist/profile-history.js';
 
 test('v34 升级保留全部画像版本与来源，复用相同条目，重开幂等并拒绝坏外键和未来版本', t => {
   const directory = mkdtempSync(join(tmpdir(), 'pa-memory-v35-'));
@@ -36,6 +36,7 @@ test('v34 升级保留全部画像版本与来源，复用相同条目，重开�
   db.prepare('UPDATE persons SET revision=3 WHERE id=?').run(person);
   db.exec(`DROP TABLE profile_history_sources;
     DROP TABLE profile_history_objects;
+    DROP TABLE memory_topic_archives;
     DROP TABLE memory_topic_outbox;
     DROP TABLE context_summary_versions;
     DROP TABLE memory_v2_jobs;
@@ -45,11 +46,12 @@ test('v34 升级保留全部画像版本与来源，复用相同条目，重开�
     PRAGMA user_version=34;`);
   store.close();
   store = new ConversationStore(path);
-  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 36);
+  assert.equal(store.db.prepare('PRAGMA user_version').get().user_version, 37);
   assert.deepEqual(store.db.prepare('PRAGMA foreign_key_check').all(), []);
   assert.equal(store.db.prepare('SELECT text FROM messages WHERE id=?').get(messageId).text, '保留的迁移原文');
   assert.equal(store.db.prepare('SELECT count(*) n FROM profile_history_objects').get().n,1);
   assert.deepEqual(store.autoMemory.profile(person).facts,legacy);
+  assert.equal(countProfileStates(store.db,person,true),1);
   for (const revision of [1,2,3]) {
     assert.deepEqual(readProfileRevision(store.db,person,revision),{facts:legacy,sources:[[messageId]]});
   }
@@ -82,7 +84,7 @@ test('v34 升级保留全部画像版本与来源，复用相同条目，重开�
 
   const future = new DatabaseSync(path);
   future.prepare('DELETE FROM message_quote_map WHERE reference_index=?').run('bad-ref');
-  future.exec('PRAGMA user_version=37;');
+  future.exec('PRAGMA user_version=38;');
   future.close();
   assert.throws(() => new ConversationStore(path), /高于当前支持版本/);
 });

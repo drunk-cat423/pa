@@ -88,6 +88,10 @@ systemctl disable --now mysql.service
   1. **压缩摘要长度约束**：自 `0324028` 起压缩摘要输出预算上限提高到 **8000 字**（`memoryOutputBudget`），而 `5c63e6e` 及更早版本按 `Math.min(2000, Math.floor(tokens * 0.23))`（默认 `PA_MEMORY_MAX_OUTPUT_TOKENS=8192` 下为 **1884 字**）校验续聊摘要上限；虽然旧版聊天读取 `conversation_context_state.summary` 正常，但下次触发压缩时可能因既有摘要偏长或沿用旧上限而拒收/缩水。回退前建议确认停机快照或在必要时按同一快照恢复数据。
   2. **`.env` 同步回滚约束**：若生产环境 `.env` 已配置 `PA_MODEL=deepseek-v4.1-flash-1214` 或通用 `PA_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1`，回滚到 `5c63e6e` 之前版本时必须同步回滚 `.env` 中对应的模型与工作空间地址——旧版 `bailianSearchEndpoint` 仅识别北京工作空间地址（开启 `PA_SEARCH_ENABLED=true` 时通用地址会直接启动报错），且旧版 `isBailianDeepSeek` 不识别 `1214` 后缀（会导致 `supportsDeveloperRole`、图片识别及百炼 payload 控制退化）。新增的 `PA_CHAT_THINKING` 与 `PA_MEMORY_COMPRESSION_INTERVAL_DAYS` 会被旧版 `readConfig` 静默忽略。
 
+### schema37 话题归档
+
+升级前先在副本验证旧数据、归档范围和查询结果，确认空表不影响原检索。停写、持存储锁并验证成套备份后，才可在生产副本升级并写入审核通过的归档标记。核对 `user_version=37`、完整性、外键、历史证据、归档数量和检索结果。v36 无法直接打开新库，回退同样遵守下方的成套恢复限制。旧文件整理另见[维护和验证](operations.md#维护和验证)。
+
 ### schema36 画像与记忆
 
 1. 切换前在隔离副本验证 从 v34 或 v35 升级、重复打开和旧版恢复。核对数据库完整性、外键、旧任务成员、冻结输入、失败记录、有效画像、旧摘要和历史话题。对已有缺口先登记，不能自动重放模型请求。
