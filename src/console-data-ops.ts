@@ -165,9 +165,9 @@ function extractUsageCounters(usage: unknown): {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
-} {
+} | undefined {
   if (!usage || typeof usage !== 'object' || Array.isArray(usage)) {
-    return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
+    return undefined;
   }
   const u = usage as Record<string, unknown>;
   if (typeof u.input === 'number') {
@@ -202,7 +202,7 @@ function extractUsageCounters(usage: unknown): {
     const outputTokens = nonNegativeInt(u.completion_tokens);
     return { inputTokens, outputTokens, cacheReadTokens };
   }
-  return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
+  return undefined;
 }
 
 function clipGoal(goal: string, maxChars = 120): string {
@@ -532,11 +532,12 @@ export function getTasksAndReminders(dataDir: string): TasksAndRemindersResult {
   };
 }
 
-export function getTokenMetrics(dataDir: string, days = 14): TokenMetricsResult {
-  const boundedDays = Number.isFinite(days)
-    ? Math.min(MAX_TOKEN_DAYS, Math.max(1, Math.trunc(days)))
-    : 14;
-  const empty: TokenMetricsResult = {
+function boundedTokenDays(days: number): number {
+  return Number.isFinite(days) ? Math.min(MAX_TOKEN_DAYS, Math.max(1, Math.trunc(days))) : 14;
+}
+
+function emptyTokenMetrics(): TokenMetricsResult {
+  return {
     days: [],
     totals: {
       calls: 0,
@@ -546,6 +547,17 @@ export function getTokenMetrics(dataDir: string, days = 14): TokenMetricsResult 
       cacheHitRate: 0,
     },
   };
+}
+
+function calendarDates(days: number, now = Date.now()): string[] {
+  const today = new Date(now + BEIJING_OFFSET_MS);
+  const firstDay = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - days + 1);
+  return Array.from({ length: days }, (_, index) => new Date(firstDay + index * 86_400_000).toISOString().slice(0, 10));
+}
+
+function readTokenMetrics(dataDir: string, days: number, calendar: boolean): TokenMetricsResult {
+  const boundedDays = boundedTokenDays(days);
+  const empty = emptyTokenMetrics();
   const diagPath = join(resolve(dataDir), 'diagnostics', 'index.sqlite');
 
   return (
@@ -576,7 +588,9 @@ export function getTokenMetrics(dataDir: string, days = 14): TokenMetricsResult 
         const day = toBeijingDay(row.ts);
         if (!day) continue;
         const usage = safeJsonParse<unknown>(row.usage_json, null);
-        const { inputTokens, outputTokens, cacheReadTokens } = extractUsageCounters(usage);
+        const counters = extractUsageCounters(usage);
+        if (!counters) continue;
+        const { inputTokens, outputTokens, cacheReadTokens } = counters;
         const bucket = byDay.get(day) ?? {
           calls: 0,
           inputTokens: 0,
@@ -590,16 +604,22 @@ export function getTokenMetrics(dataDir: string, days = 14): TokenMetricsResult 
         byDay.set(day, bucket);
       }
 
-      const sortedDates = [...byDay.keys()].sort();
-      const recentDates = sortedDates.slice(-boundedDays);
+      const selectedDates = calendar
+        ? calendarDates(boundedDays)
+        : [...byDay.keys()].sort().slice(-boundedDays);
 
       let totalCalls = 0;
       let totalInput = 0;
       let totalOutput = 0;
       let totalCacheRead = 0;
 
-      const resultDays: DailyTokenMetric[] = recentDates.map(date => {
-        const bucket = byDay.get(date)!;
+      const resultDays: DailyTokenMetric[] = selectedDates.map(date => {
+        const bucket = byDay.get(date) ?? {
+          calls: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+        };
         totalCalls += bucket.calls;
         totalInput += bucket.inputTokens;
         totalOutput += bucket.outputTokens;
@@ -633,4 +653,12 @@ export function getTokenMetrics(dataDir: string, days = 14): TokenMetricsResult 
       };
     }) ?? empty
   );
+}
+
+export function getTokenMetrics(dataDir: string, days = 14): TokenMetricsResult {
+  return readTokenMetrics(dataDir, days, false);
+}
+
+export function getCalendarTokenMetrics(dataDir: string, days: number): TokenMetricsResult {
+  return readTokenMetrics(dataDir, days, true);
 }

@@ -1,0 +1,36 @@
+[Unit]
+Description=PA private mobile console
+After=network.target
+
+[Service]
+Type=simple
+User=pa
+Group=pa
+WorkingDirectory=/opt/pa-console/current
+Environment=PA_CONSOLE_ORIGIN=https://linyouwei.top
+Environment=PA_CONSOLE_STATE_DIR=/var/lib/pa-console
+ExecStart=/opt/node-v24.15.0/bin/node dist/console-cli.js --host 127.0.0.1 --port 4321 --data-dir /var/lib/pa
+StateDirectory=pa-console
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/var/lib/pa
+InaccessiblePaths=-/etc/pa -/var/backups/pa
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=
+MemoryMax=192M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

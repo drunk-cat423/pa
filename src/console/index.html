@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#f4f6fc" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#101321" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="初号机">
+<title>初号机 · PA 控制台</title>
+<link rel="icon" type="image/png" href="./icon-192.png">
+<link rel="apple-touch-icon" href="./icon-192.png">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="stylesheet" href="./console.css">
+<script type="module" src="./console-app.js"></script>
+</head>
+<body>
+<div id="shell">
+  <header>
+    <a class="brand" href="#home"><img src="./icon-192.png" alt="" width="36" height="36">初号机 <small>PA</small></a>
+    <div class="tools">
+      <button id="reload" aria-label="刷新当前页" title="刷新当前页"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-1.9 6M20 5v6h-6"/></svg></button>
+      <button id="info" aria-label="设备与安装" title="设备与安装"><svg viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="3"/><path d="M11 18h2"/></svg></button>
+    </div>
+  </header>
+  <nav hidden aria-label="主导航"></nav>
+  <main id="view" aria-live="polite"><p class="empty">正在连接控制台…</p></main>
+  <noscript>请启用 JavaScript 后重新打开控制台。</noscript>
+</div>
+<dialog aria-labelledby="device-title">
+  <form method="dialog"><button class="close" aria-label="关闭">×</button></form>
+  <h2 id="device-title">设备与安装</h2>
+  <div id="account"></div>
+  <h3>添加到手机主屏幕</h3>
+  <p>iPhone 请用 Safari 打开，点分享，选择「添加到主屏幕」。安卓请在浏览器菜单中选择「安装应用」或「添加到主屏幕」。</p>
+  <p class="sub">建议先安装再配对。主屏幕应用可能需要单独审批。需要联网才能查看数据。</p>
+</dialog>
+</body></html>

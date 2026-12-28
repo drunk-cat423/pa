@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { request } from 'node:http';
+import { ConsoleDevices } from '../dist/console-devices.js';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
@@ -344,22 +346,26 @@ test('多库联调验证所有 7 个只读 API、HTML 安全头与 XSS 转义、
   assert.equal(htmlRes.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(htmlRes.headers.get('x-frame-options'), 'DENY');
   assert.equal(htmlRes.headers.get('cache-control'), 'no-store');
-  assert.equal(
-    htmlRes.headers.get('content-security-policy'),
-    "default-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'",
-  );
+  const policy = htmlRes.headers.get('content-security-policy');
+  assert.ok(policy.includes("script-src 'self'") && !policy.includes('unsafe-inline'));
   const html = await htmlRes.text();
-  assert.ok(html.includes('function escapeHtml'));
+  assert.ok(html.includes('./console-app.js'));
+  const app = await (await fetch(`${server.url}/console-app.js`)).text();
   assert.ok(html.includes('<svg'));
   assert.equal(/https?:\/\//i.test(html), false, 'UI must contain zero external CDN URLs');
   assert.equal(html.includes(xssPayload), false);
-  const escapeMatch = /function escapeHtml\(value\)\s*\{[\s\S]*?\n\s*\}/.exec(html);
-  assert.ok(escapeMatch, 'escapeHtml helper must be defined in HTML');
+  const escapeMatch = /function escapeHtml\(value\)\s*\{[\s\S]*?\n\s*\}/.exec(app);
+  assert.ok(escapeMatch, 'escapeHtml helper must be defined in client');
   const escapeFn = new Function(`${escapeMatch[0]}; return escapeHtml;`)();
   const escapedXss = escapeFn(xssPayload);
   assert.equal(escapedXss.includes('<'), false);
   assert.equal(escapedXss.includes('>'), false);
   assert.ok(escapedXss.includes('&lt;script&gt;'));
+
+  const pulse = await (await fetch(`${server.url}/api/pulse`)).json();
+  assert.equal(pulse.memory.activeTopics,1);
+  assert.equal(pulse.memory.archivedTopics,1);
+  assert.equal(pulse.days.length,7);
 
   // 2. /api/overview
   const overview = await (await fetch(`${server.url}/api/overview`)).json();
@@ -527,4 +533,47 @@ test('getTokenMetrics 通过 SQLite json_extract 跳过大 blocks 与损坏行�
   assert.equal(metrics.days[0].outputTokens, 120);
   assert.equal(metrics.days[0].cacheReadTokens, 700);
   assert.equal(metrics.totals.cacheHitRate, 0.7);
+});
+
+test('设备审批在读取数据前生效，编号不能代替凭证，撤销后立即失效', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pa-console-device-'));
+  const stateDir = join(root,'devices');
+  const dataDir = join(root,'pa');
+  const origin = 'https://console.example';
+  const server = await startConsoleServer({ dataDir, pairing: { origin, stateDir }, port: 0 });
+  const admin = new ConsoleDevices(stateDir);
+  t.after(async () => {
+    admin.close();
+    await server.close();
+    assert.equal(resolve(tmpdir()),resolve(root,'..'));
+    rmSync(root, { recursive:true });
+  });
+  const call = (path, method='GET', cookie='', from=origin) => new Promise((resolve,reject) => {
+    const req = request(server.url + path, {
+      method, headers: { Host:'console.example', Origin:from, Cookie:cookie, 'X-PA-Console':'1' },
+    }, res => {
+      let body='';
+      res.on('data',chunk=>{body+=chunk});
+      res.on('end',()=>resolve({status:res.statusCode, body, cookie:res.headers['set-cookie']?.[0]}));
+    });
+    req.on('error',reject);
+    req.end();
+  });
+  for (const route of ['overview','pulse','topics','research','research/R123','profiles','tasks','tokens']) {
+    assert.equal((await call('/api/'+route)).status,401);
+  }
+  assert.equal((await call('/device','POST','','https://other.example')).status,403);
+  const pair = await call('/device','POST');
+  assert.equal(pair.status,201);
+  assert.ok(['HttpOnly','Secure','SameSite=Strict','Path=/pa/'].every(attr=>pair.cookie.includes(attr)));
+  const cookie = pair.cookie.split(';')[0];
+  const {id} = JSON.parse(pair.body);
+  assert.equal((await call('/api/overview','GET',cookie)).status,401);
+  assert.ok(admin.approve(id));
+  assert.equal((await call('/api/overview','GET','__Secure-pa-device='+id)).status,401);
+  assert.equal((await call('/api/overview','GET',cookie)).status,200);
+  assert.equal((await call('/api/overview','POST',cookie)).status,405);
+  assert.equal((await call('/device','DELETE',cookie)).status,200);
+  assert.equal((await call('/api/overview','GET',cookie)).status,401);
+  assert.equal(existsSync(dataDir),false);
 });

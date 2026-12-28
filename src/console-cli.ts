@@ -74,14 +74,20 @@ export async function runConsoleCli(
     return 0;
   }
 
+  const origin = env.PA_CONSOLE_ORIGIN;
+  const stateDir = env.PA_CONSOLE_STATE_DIR;
+  if ((origin !== undefined || stateDir !== undefined) && (!origin || !stateDir)) {
+    throw new Error('设备审批必须同时配置站点地址和独立状态目录。');
+  }
   const handle = await startConsoleServer({
+    ...(origin && stateDir ? { pairing: { origin, stateDir } } : {}),
     dataDir: parsed.dataDir,
     host: parsed.host,
     port: parsed.port,
   });
 
   console.log(`PA 只读 Web 控制台已启动：${handle.url}`);
-  console.log('安全提示：仅监听本机回环地址，所有接口均为严格只读，不会写入或修改任何数据。');
+  console.log('安全提示：仅监听本机回环地址，PA 业务数据只读。');
 
   await new Promise<void>(resolveShutdown => {
     let settled = false;
