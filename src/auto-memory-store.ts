@@ -1945,6 +1945,7 @@ export class AutoMemoryStore {
     const rawCandidates = this.db.prepare(`SELECT t.*,bm25(memory_topic_fts) AS lexical_score
       FROM memory_topic_fts JOIN memory_topics t ON t.id=memory_topic_fts.topic_id
       WHERE t.conversation_id=? AND memory_topic_fts MATCH ?
+        AND NOT EXISTS (SELECT 1 FROM memory_topic_archives a WHERE a.topic_id=t.id)
       ORDER BY lexical_score,t.id LIMIT ?`).all(conversationId, match, candidateLimit);
     const sources = this.topicEvidence(conversationId,rawCandidates.map(row=>String(row.id)),query.beforeMessageId);
     const candidates:(TopicRecord & {score:number})[]=[];

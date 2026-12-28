@@ -1,4 +1,7 @@
-import { lstat, readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open } from 'node:fs/promises';
+import { promisify } from 'node:util';
+import { gunzip } from 'node:zlib';
 import type { SessionEntry } from '@earendil-works/pi-coding-agent';
 import { RESEARCH_TOOL_SPECS } from './research-tools.js';
 import { REMINDER_TOOL_SPECS } from './reminder-tools.js';
@@ -54,9 +57,25 @@ function missing(error: unknown): boolean {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT';
 }
 
-async function regularFile(path: string): Promise<void> {
+const decompress = promisify(gunzip);
+const MAX_ARCHIVED_SESSION_BYTES = 64 * 1024 * 1024;
+
+async function sessionText(path: string, compressed = false): Promise<string> {
   const stat = await lstat(path);
-  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`会话数据必须是普通文件：${path}`);
+  if (!stat.isFile() || stat.nlink !== 1) throw new Error('会话数据必须是独立普通文件。');
+  const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const current = await handle.stat();
+    if (current.dev !== stat.dev || current.ino !== stat.ino || !current.isFile() || current.nlink !== 1) {
+      throw new Error('会话文件在读取期间发生变化。');
+    }
+    if (!compressed) return await handle.readFile('utf8');
+    if (current.size > MAX_ARCHIVED_SESSION_BYTES) throw new Error('会话压缩包过大。');
+    const data = await decompress(await handle.readFile(), { maxOutputLength: MAX_ARCHIVED_SESSION_BYTES });
+    return data.toString('utf8');
+  } finally {
+    await handle.close();
+  }
 }
 
 function validMessageContent(role: string, content: unknown): boolean {
@@ -85,8 +104,12 @@ function validMessageContent(role: string, content: unknown): boolean {
 export async function readSessionEntries(file: string): Promise<SessionEntry[] | undefined> {
   let text: string;
   try {
-    await regularFile(file);
-    text = await readFile(file, 'utf8');
+    try {
+      text = await sessionText(file);
+    } catch (error) {
+      if (!missing(error)) throw error;
+      text = await sessionText(file + '.gz', true);
+    }
   } catch (error) {
     if (missing(error)) return undefined;
     throw new TranscriptIntegrityError('Pi 会话文件不可读取或不是普通文件。',{cause:error});

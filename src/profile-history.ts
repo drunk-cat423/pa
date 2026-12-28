@@ -20,6 +20,13 @@ function fact(item: unknown): ProfileFact {
   return item as ProfileFact;
 }
 
+function checkedManifest(data: unknown, personId: string, revision: number): number[] {
+  const manifest = data as Partial<Manifest> | null;
+  if (!Array.isArray(manifest?.objects) || !manifest.objects.every(id=>Number.isSafeInteger(id)&&id>0)
+    || manifest.checksum !== digest([personId,revision,manifest.objects])) throw new Error('画像历史版本清单无效。');
+  return manifest.objects;
+}
+
 function readRevision(db: DatabaseSync, personId: string, revision: number): (ProfileRevision & { archived: boolean }) | undefined {
   const row = db.prepare('SELECT facts_json FROM person_profile_revisions WHERE person_id=? AND revision=?').get(personId,revision);
   if (!row) return undefined;
@@ -36,13 +43,11 @@ function readRevision(db: DatabaseSync, personId: string, revision: number): (Pr
     }
     return {facts,sources,archived:false};
   }
-  const manifest = data as Partial<Manifest> | null;
-  if (!Array.isArray(manifest?.objects) || !manifest.objects.every(id=>Number.isSafeInteger(id)&&id>0)
-    || manifest.checksum !== digest([personId,revision,manifest.objects])) throw new Error('画像历史版本清单无效。');
+  const objects = checkedManifest(data,personId,revision);
   const rows = db.prepare(`SELECT obj.fact_json,obj.digest,
       (SELECT json_group_array(message_id ORDER BY message_id) FROM profile_history_sources WHERE object_id=obj.id) AS sources
     FROM json_each(?) ref LEFT JOIN profile_history_objects obj ON obj.id=ref.value AND obj.person_id=?
-    ORDER BY ref.key`).all(JSON.stringify(manifest.objects),personId);
+    ORDER BY ref.key`).all(JSON.stringify(objects),personId);
   const facts: ProfileFact[] = [], sources: string[][] = [];
   for (const stored of rows) {
     if (stored.fact_json == null) throw new Error('画像历史对象缺失或归属错误。');
@@ -59,6 +64,30 @@ export function readProfileRevision(db: DatabaseSync, personId: string, revision
   if (!Number.isSafeInteger(revision) || revision < 0) throw new Error('画像版本号无效。');
   const value = inReadSnapshot(db, () => readRevision(db,personId,revision));
   return value && {facts:value.facts,sources:value.sources};
+}
+
+export function countProfileStates(db: DatabaseSync, personId: string, hasSources: boolean): number {
+  const rows = db.prepare('SELECT revision,facts_json FROM person_profile_revisions WHERE person_id=? ORDER BY revision');
+  let previous: { revision: number; objects?: string; snapshot?: string } | undefined;
+  let count = 0;
+  for (const row of rows.iterate(personId)) {
+    const revision = Number(row.revision);
+    const data: unknown = JSON.parse(String(row.facts_json));
+    if (!Array.isArray(data)) {
+      // Object IDs include the full evidence. Expand only at the boundary with raw revisions.
+      const objects = JSON.stringify(checkedManifest(data,personId,revision));
+      if (previous?.objects !== objects) count++;
+      previous = {revision,objects};
+    } else {
+      const snapshot = JSON.stringify(hasSources ? readProfileRevision(db,personId,revision) : data);
+      const prior = previous?.objects
+        ? JSON.stringify(readProfileRevision(db,personId,previous.revision))
+        : previous?.snapshot;
+      if (snapshot !== prior) count++;
+      previous = {revision,snapshot};
+    }
+  }
+  return count;
 }
 
 /** The current revision stays directly readable. Only pack its predecessor after all evidence has been inherited. */

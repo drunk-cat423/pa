@@ -8,6 +8,7 @@ import {
   readSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { countProfileStates } from './profile-history.js';
 import { inReadSnapshot, isRegularNonSymlinkFile, safeCount, safeJsonParse, tableColumns, tableExists, withReadOnlyDatabase as withReadOnlyDb } from './sqlite-utils.js';
 
 const MAX_TOPIC_LIMIT = 100;
@@ -35,6 +36,7 @@ export interface ProfileFactView {
 export interface PersonProfileView {
   personId: string;
   revision: number;
+  stateCount: number;
   updatedAt: string | null;
   displayNames: string[];
   bindingsCount: number;
@@ -47,6 +49,7 @@ export interface ProfilesResult {
   selfProfile: {
     content: string;
     version: number;
+    stateCount: number;
     updatedAt: string | null;
     pending: SelfProfilePendingView[];
   };
@@ -60,6 +63,7 @@ export interface TopicItemView {
   version: number;
   createdAt: string;
   updatedAt: string;
+  archived: boolean;
   room: {
     channel: string;
     roomType: string;
@@ -68,7 +72,10 @@ export interface TopicItemView {
 }
 
 export interface TopicsResult {
+  scope: 'active' | 'archived' | 'all';
   total: number;
+  activeCount: number;
+  archivedCount: number;
   limit: number;
   offset: number;
   items: TopicItemView[];
@@ -184,6 +191,7 @@ export function getProfiles(dataDir: string): ProfilesResult {
     selfProfile: {
       content: '',
       version: 0,
+      stateCount: 0,
       updatedAt: null,
       pending: [],
     },
@@ -195,6 +203,7 @@ export function getProfiles(dataDir: string): ProfilesResult {
       const selfProfile: ProfilesResult['selfProfile'] = {
         content: '',
         version: 0,
+        stateCount: 0,
         updatedAt: null,
         pending: [],
       };
@@ -202,16 +211,26 @@ export function getProfiles(dataDir: string): ProfilesResult {
       if (tableExists(db, 'self_profile_revisions')) {
         const cols = tableColumns(db, 'self_profile_revisions');
         if (cols.has('revision') && cols.has('content')) {
-          const row = db
-            .prepare(
-              `SELECT revision, content${cols.has('created_at') ? ', created_at' : ''}
-               FROM self_profile_revisions ORDER BY revision DESC LIMIT 1`,
-            )
-            .get() as Record<string, unknown> | undefined;
-          if (row) {
+          const revisions = db.prepare(
+            `SELECT revision, content${cols.has('created_at') ? ', created_at' : ''}
+                    ${cols.has('source_message_ids_json') ? ', source_message_ids_json' : ''}
+             FROM self_profile_revisions ORDER BY revision`,
+          );
+          const sources = tableExists(db, 'self_profile_updates') && tableExists(db, 'self_profile_update_sources')
+            ? db.prepare(`SELECT s.message_id FROM self_profile_update_sources s
+                JOIN self_profile_updates u ON u.id=s.update_id
+                WHERE u.revision=? GROUP BY s.message_id ORDER BY MIN(s.id)`)
+            : undefined;
+          let previous: string | undefined;
+          for (const row of revisions.iterate()) {
             selfProfile.version = Number(row.revision);
             selfProfile.content = String(row.content ?? '');
             selfProfile.updatedAt = row.created_at != null ? String(row.created_at) : null;
+            const links = sources?.all(selfProfile.version).map(source => source.message_id);
+            const evidence: unknown = links?.length ? links : JSON.parse(String(row.source_message_ids_json ?? '[]'));
+            const state = JSON.stringify([selfProfile.content, evidence]);
+            if (state !== previous) selfProfile.stateCount++;
+            previous = state;
           }
         }
       }
@@ -267,8 +286,10 @@ export function getProfiles(dataDir: string): ProfilesResult {
           const revision = p.revision != null ? Number(p.revision) : 0;
           let updatedAt: string | null = p.created_at != null ? String(p.created_at) : null;
           let facts: ProfileFactView[] = [];
+          let stateCount = 0;
 
           if (hasRevisions && revCols.has('person_id') && revCols.has('revision') && revCols.has('facts_json')) {
+              stateCount = countProfileStates(db, personId, hasRevSources);
               const revRow = (revision > 0
                 ? db
                     .prepare(
@@ -355,6 +376,7 @@ export function getProfiles(dataDir: string): ProfilesResult {
           personProfiles.push({
             personId,
             revision,
+            stateCount,
             updatedAt,
             displayNames,
             bindingsCount,
@@ -372,7 +394,7 @@ export function getProfiles(dataDir: string): ProfilesResult {
 
 export function getTopics(
   dataDir: string,
-  options: { query?: string; limit?: number; offset?: number } = {},
+  options: { scope?: TopicsResult['scope']; query?: string; limit?: number; offset?: number } = {},
 ): TopicsResult {
   const rawLimit = options.limit ?? 50;
   const limit = Number.isFinite(rawLimit)
@@ -382,7 +404,9 @@ export function getTopics(
   const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0;
   const query = typeof options.query === 'string' ? options.query.trim() : '';
 
-  const empty: TopicsResult = { total: 0, limit, offset, items: [] };
+  const scope = options.scope ?? 'active';
+  if (scope !== 'active' && scope !== 'archived' && scope !== 'all') throw new Error('Topic scope 无效。');
+  const empty: TopicsResult = { scope, total: 0, activeCount: 0, archivedCount: 0, limit, offset, items: [] };
   const paPath = join(resolve(dataDir), 'pa.sqlite');
 
   return (
@@ -390,6 +414,10 @@ export function getTopics(
       if (!tableExists(db, 'memory_topics')) return empty;
       const topicCols = tableColumns(db, 'memory_topics');
       if (!['id', 'conversation_id', 'summary'].every(c => topicCols.has(c))) return empty;
+      const hasArchives = tableExists(db, 'memory_topic_archives');
+      const archivedExpr = hasArchives
+        ? 'EXISTS(SELECT 1 FROM memory_topic_archives ar WHERE ar.topic_id=t.id)'
+        : '0';
 
       const hasConversations = tableExists(db, 'conversations');
       const convCols = hasConversations ? tableColumns(db, 'conversations') : new Set<string>();
@@ -431,10 +459,17 @@ export function getTopics(
         }
       }
 
-      const totalRow = db
-        .prepare(`SELECT COUNT(*) AS count FROM memory_topics t ${joinSql} ${whereSql}`)
-        .get(...bindings) as { count?: unknown } | undefined;
-      const total = Number(totalRow?.count ?? 0);
+      const countRow = db
+        .prepare(`SELECT COUNT(*) AS total,
+                         SUM(${archivedExpr}) AS archived_count
+                  FROM memory_topics t ${joinSql} ${whereSql}`)
+        .get(...bindings);
+      const archivedCount = Number(countRow?.archived_count ?? 0);
+      const activeCount = Number(countRow?.total ?? 0) - archivedCount;
+      const total = scope === 'active' ? activeCount : scope === 'archived' ? archivedCount : activeCount + archivedCount;
+      const scopeWhere = scope === 'all'
+        ? ''
+        : `${whereSql ? ' AND' : ' WHERE'} ${scope === 'archived' ? '' : 'NOT '}${archivedExpr}`;
 
       const rows = db
         .prepare(
@@ -442,8 +477,8 @@ export function getTopics(
             ${topicCols.has('version') ? ', t.version' : ''}
             ${topicCols.has('created_at') ? ', t.created_at' : ''}
             ${topicCols.has('updated_at') ? ', t.updated_at' : ''}
-            ${roomSelect}
-           FROM memory_topics t ${joinSql} ${whereSql}
+            ${roomSelect}, ${archivedExpr} AS archived
+           FROM memory_topics t ${joinSql} ${whereSql}${scopeWhere}
            ORDER BY ${orderExpr} DESC, t.rowid DESC
            LIMIT ? OFFSET ?`,
         )
@@ -459,6 +494,7 @@ export function getTopics(
           version: row.version != null ? Number(row.version) : 1,
           createdAt,
           updatedAt,
+          archived: Number(row.archived) === 1,
           room:
             canJoinRoom && row.room_channel != null && row.room_external_id != null
               ? {
@@ -470,7 +506,7 @@ export function getTopics(
         };
       });
 
-      return { total, limit, offset, items };
+      return { scope, total, activeCount, archivedCount, limit, offset, items };
     }) ?? empty
   );
 }

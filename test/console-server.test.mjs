@@ -171,7 +171,7 @@ test('多库联调验证所有 7 个只读 API、HTML 安全头与 XSS 转义、
 
   const nowMs = Date.now();
   paDb.exec(`
-    PRAGMA user_version = 36;
+    PRAGMA user_version = 37;
     CREATE TABLE rooms (id TEXT PRIMARY KEY, channel TEXT NOT NULL, account TEXT NOT NULL, external_chat_id TEXT NOT NULL, room_type TEXT NOT NULL);
     CREATE TABLE conversations (id TEXT PRIMARY KEY, room_id TEXT NOT NULL, pi_session_file TEXT NOT NULL);
     CREATE TABLE actors (id TEXT PRIMARY KEY, kind TEXT NOT NULL, room_id TEXT, external_user_id TEXT);
@@ -208,6 +208,8 @@ test('多库联调验证所有 7 个只读 API、HTML 安全头与 XSS 转义、
     'job-1',
     '2026-12-09T02:00:00Z',
   );
+  paDb.exec(`INSERT INTO person_profile_revisions
+    SELECT person_id,1,facts_json,NULL,created_at FROM person_profile_revisions WHERE revision=2;`);
   paDb.prepare('INSERT INTO person_profile_pending VALUES (?,?,?,?,?,?,?,?)').run(
     'pp-1', 'person-1', '待确认偏好', 'msg-1', 'self', '2026-12-09T03:00:00Z', null, 'profile',
   );
@@ -227,6 +229,8 @@ test('多库联调验证所有 7 个只读 API、HTML 安全头与 XSS 转义、
     'topic-2', 'conv-1', 'job-1', '前端只读控制台设计', 2, 'h2', '2026-12-09T04:00:00Z',
   );
 
+  paDb.exec(`CREATE TABLE memory_topic_archives (topic_id TEXT PRIMARY KEY, reason TEXT, archived_at TEXT);
+    INSERT INTO memory_topic_archives VALUES ('topic-2','reviewed','2026-12-10T00:00:00Z');`);
   paDb.prepare('INSERT INTO research_tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
     researchId1, 'conv-1', 'msg-1', 'actor-1', 'person-1', 'k1', '{}',
     `深度调研 ${xssPayload}`, '调研 SQLite 只读模式', '["https://example.com"]', 0, 'completed', 1, 1, null,
@@ -359,7 +363,7 @@ test('多库联调验证所有 7 个只读 API、HTML 安全头与 XSS 转义、
 
   // 2. /api/overview
   const overview = await (await fetch(`${server.url}/api/overview`)).json();
-  assert.equal(overview.schemaVersion, 36);
+  assert.equal(overview.schemaVersion, 37);
   assert.equal(overview.databases.length, 6);
   assert.ok(overview.databases.every(d => d.exists && d.bytes > 0));
   assert.deepEqual(overview.counts, {
@@ -389,19 +393,25 @@ test('多库联调验证所有 7 个只读 API、HTML 安全头与 XSS 转义、
   assert.equal(profiles.personProfiles.length, 2);
   const p1 = profiles.personProfiles.find(p => p.personId === 'person-1');
   assert.equal(p1.revision, 2);
+  assert.equal(p1.stateCount, 1);
   assert.equal(p1.sourceCount, 2);
   assert.equal(p1.pendingCount, 1);
   assert.deepEqual(p1.displayNames, ['张三']);
 
   // 4. /api/topics (sorted newest first + query filter)
   const allTopics = await (await fetch(`${server.url}/api/topics?limit=150`)).json();
+  assert.equal(allTopics.activeCount, 1);
+  assert.equal(allTopics.archivedCount, 1);
+  assert.deepEqual(allTopics.items.map(t=>t.id), ['topic-1']);
+  const archived = await (await fetch(`${server.url}/api/topics?scope=archived`)).json();
+  assert.equal(archived.total, 1);
+  assert.equal(archived.items[0].id, 'topic-2');
+  assert.equal(archived.items[0].archived, true);
   assert.equal(allTopics.limit, 100);
-  assert.equal(allTopics.total, 2);
-  assert.equal(allTopics.items[0].id, 'topic-2');
   const filteredTopics = await (await fetch(`${server.url}/api/topics?query=${encodeURIComponent('SQLite')}`)).json();
   assert.equal(filteredTopics.total, 1);
   assert.equal(filteredTopics.items[0].id, 'topic-1');
-  const roomFiltered = await (await fetch(`${server.url}/api/topics?query=group-888`)).json();
+  const roomFiltered = await (await fetch(`${server.url}/api/topics?scope=all&query=group-888`)).json();
   assert.equal(roomFiltered.total, 2);
 
   // 5. /api/research & /api/research/:id
