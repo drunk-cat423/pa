@@ -173,7 +173,6 @@ function extractUsageCounters(usage: unknown): {
   if (typeof u.input === 'number') {
     const cacheReadTokens = nonNegativeInt(u.cacheRead);
     const cacheWriteTokens = nonNegativeInt(u.cacheWrite);
-    // Pi reports uncached input separately from cache reads and writes.
     const inputTokens = nonNegativeInt(u.input) + cacheReadTokens + cacheWriteTokens;
     const outputTokens = nonNegativeInt(u.output);
     return { inputTokens, outputTokens, cacheReadTokens };
@@ -193,7 +192,6 @@ function extractUsageCounters(usage: unknown): {
   if (typeof u.input_tokens === 'number') {
     const cacheReadTokens = nonNegativeInt(u.cache_read_input_tokens);
     const cacheWriteTokens = nonNegativeInt(u.cache_creation_input_tokens);
-    // Anthropic-compatible usage also reports cached input in separate fields.
     const inputTokens = nonNegativeInt(u.input_tokens) + cacheReadTokens + cacheWriteTokens;
     const outputTokens = nonNegativeInt(u.output_tokens);
     return { inputTokens, outputTokens, cacheReadTokens };

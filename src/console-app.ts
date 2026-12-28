@@ -37,6 +37,7 @@ const time = (input?: number | string | null) => {
   return dt.toLocaleString('zh-CN', {timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
 };
 const labels = new Map(Object.entries({
+  closed:'已结束', success:'成功', error:'失败', blocked:'受阻', delivered_partial:'部分送达',
   completed:'已完成', done:'已完成', failed:'失败', partial:'部分完成', interrupted:'中断', cancelled:'已取消',
   canceled:'已取消', running:'执行中', computing:'计算中', sending:'发送中', queued:'排队中', pending:'待处理',
   scheduled:'已安排', active:'进行中', delivered:'已送达', sent:'已发送', succeeded:'已成功', ready:'已就绪',
@@ -74,16 +75,16 @@ async function api<T>(path:string, method='GET'):Promise<T> {
 
 function dashboard(data:OverviewResult, pulse:Pulse) {
   const g = pulse.gateway;
-  const gatewayReady = g && g.pidAlive && g.state === 'ready';
-  const status = !g ? '无网关记录' : g.pidAlive === false ? '进程未运行' : gatewayReady ? 'QQ 网关就绪' : '状态待确认';
-  const tasks = g?.pidAlive ? `计算中 ${g.computing} · 排队中 ${g.queued}` : '当前仅展示本地数据';
+  const lastReady = g?.pidAlive && g.state === 'ready';
+  const status = !g ? '无网关记录' : g.pidAlive === false ? '进程未运行' : lastReady ? '上次记录 · QQ 就绪' : '状态待确认';
+  const tasks = g ? `处理 ${g.computing} · 排队 ${g.queued}<br>记录于 ${time(g.updatedAt)}` : '当前仅展示本地数据';
   const c = data.counts;
   const total = pulse.days.reduce((n,d)=>n+d.messages,0);
   const roomRows = pulse.rooms.map(r=>`<details><summary><span class="avatar">${room(r.kind)[0]}</span><span class="grow">${room(r.kind)}
     <small>最近消息 · ${time(r.lastAt)}</small></span><b>${num(r.messages)} 条</b></summary>
     ${row('活跃话题 / 已归档',num(r.activeTopics)+' / '+num(r.archivedTopics))}
     ${row('上下文摘要版本',num(r.revision))}${row('已整理至消息序号',num(r.completedSeq))}</details>`).join('');
-  return `<section class="hero"><div><span class="eyebrow"><i class="${gatewayReady?'on':''}"></i>${status}</span>
+  return `<section class="hero"><div><span class="eyebrow"><i class="${lastReady?'on':''}"></i>${status}</span>
     <h1>今日 ${num(pulse.days.at(-1)?.messages ?? 0)} 条</h1><p>${tasks}</p></div><img alt="" src="./companion.svg"></section>
     <div class="metrics panel">${metric('累计消息',num(c.messages))}${metric('活跃话题',num(pulse.memory.activeTopics),'memory')}${metric('人物画像',num(c.activePersonProfiles),'people')}</div>
     <div class="grid"><div>
@@ -136,8 +137,10 @@ function work(data:TasksAndRemindersResult) {
   return title('事务','任务与提醒')+`<div class="grid"><div>`+
     section('提醒',data.reminders.map(r=>row(h(r.goal)+`<small>${time(r.remindAtMs)} · ${room(r.roomType)}</small>`,badge(r.status))).join('')||empty('暂无待办提醒'))+
     section('近期已发送',data.reminderHistory.map(r=>row(h(r.goal),time(r.sentAtMs))).join('')||empty('暂无已发送的提醒'))+
-    '</div><div>'+section('后台任务',data.coordinatorTasks.map(t=>`<details><summary><span class="grow">${h(t.title||t.goalSnippet)}<small>${time(t.updatedAt)}</small></span>${badge(t.status)}</summary>
-      <p>${h(t.goalSnippet)}</p>${row('执行能力',h(t.capability))}${t.deliveryStatus?row('投递',badge(t.deliveryStatus)):''}</details>`).join('')||empty('暂无后台任务'))+
+    '</div><div>'+section('后台任务',data.coordinatorTasks.map(t=>`<details><summary><span class="grow">${h(t.title||t.goalSnippet)}<small>${time(t.updatedAt)}</small></span>${badge(t.conclusionStatus || t.status)}</summary>
+      <p>${h(t.goalSnippet)}</p>${row('执行能力',h(t.capability))}
+      ${row('任务阶段',badge(t.status))}${t.conclusionStatus?row('执行结论',badge(t.conclusionStatus)):''}
+      ${t.deliveryStatus?row('投递',badge(t.deliveryStatus)):''}</details>`).join('')||empty('暂无后台任务'))+
     section('文档附件',data.documents.map(d=>row(h(d.fileName),num(d.totalChars)+' 字')).join('')||empty('暂无文档'))+'</div></div>';
 }
 
